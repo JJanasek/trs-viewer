@@ -1,14 +1,18 @@
 // trs-cli: trs-viewer's analyses without the GUI. docs/cli.md.
 #include "cli_common.h"
+#include "leakage_model.h"
 #include "ta/dataset.h"
+#include "ta/target.h"
 #include "ta_cmd.h"
 #include "npz.h"
 #include "trs_file.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QString>
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -49,6 +53,41 @@ int cmdInfo(const Args& args) {
     return 0;
 }
 
+// python: targets — the script's get_classes() over the traces' named labels.
+bool runClassScript(const std::string& path, const TrsFile& file, const std::vector<int32_t>& traces,
+                    ta::ScriptClasses& out, std::string& err) {
+    QFile f(QString::fromStdString(path));
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) { err = "cannot read " + path; return false; }
+    const QString code = QString::fromUtf8(f.readAll());
+    std::vector<LeakageModel::LabelArray> labels;
+    for (const auto& [name, p] : file.header().param_map) {
+        LeakageModel::LabelArray l;
+        l.name = name;
+        l.type = p.type;
+        l.count = std::max<int>(1, p.count);
+        l.data.resize(traces.size() * p.length);
+        for (size_t t = 0; t < traces.size(); t++) {
+            const auto d = file.readData(traces[t]);
+            if (p.offset + p.length <= d.size())
+                std::copy_n(d.begin() + p.offset, p.length, l.data.begin() + static_cast<int64_t>(t * p.length));
+        }
+        labels.push_back(std::move(l));
+    }
+    if (labels.empty()) {   // a file without names: its data bytes as "data"
+        LeakageModel::LabelArray l;
+        l.name = "data";
+        l.count = std::max<int>(1, file.header().data_length);
+        l.data.resize(traces.size() * static_cast<size_t>(l.count));
+        for (size_t t = 0; t < traces.size(); t++) {
+            const auto d = file.readData(traces[t]);
+            std::copy_n(d.begin(), std::min<size_t>(d.size(), static_cast<size_t>(l.count)), l.data.begin() + static_cast<int64_t>(t * l.count));
+        }
+        labels.push_back(std::move(l));
+    }
+    return LeakageModel::classFunction(code, labels, static_cast<int>(traces.size()), out.classes, out.M, out.n_classes,
+                                       out.names, err);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -60,7 +99,12 @@ int main(int argc, char** argv) {
     if (cmd == "--version") { std::printf("trs-cli %s\n", TRS_VERSION); return 0; }
     installCancelHandler();
     if (cmd == "info") return cmdInfo(Args(argc, argv, 2));
-    if (cmd == "ta") return taCommand(argc, argv, 2);
+    if (cmd == "ta") {
+        ta::setClassScript(&runClassScript);
+        const int rc = taCommand(argc, argv, 2);
+        LeakageModel::globalShutdown();
+        return rc;
+    }
     std::fprintf(stderr, "trs-cli: unknown command '%s'\n\n%s", cmd.c_str(), kUsage);
     return 2;
 }

@@ -6,6 +6,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QTemporaryDir>
 
 #include <cmath>
@@ -280,6 +282,27 @@ TEST(TaRun, ProfileAndAttackACapture) {
     }
     EXPECT_GT(ok, 210);   // a 1.5σ bit: about 77 % expected
     EXPECT_EQ(post.meta.value("format").toString(), "trs-ta-posteriors");
+
+    // evaluate: the leaking bit is found, the others are near chance
+    ta::EvaluateStep ev;
+    ev.posteriors = a.out;
+    ev.report = dir.filePath("rep.json").toStdString();
+    ev.groups = "bytes,all";
+    std::vector<std::string> lines;
+    ASSERT_TRUE(ta::runEvaluate(ev, rs, {}, [&](const std::string& l) { lines.push_back(l); }, err)) << err;
+    QFile rep(QString::fromStdString(ev.report));
+    ASSERT_TRUE(rep.open(QIODevice::ReadOnly));
+    const QJsonObject r = QJsonDocument::fromJson(rep.readAll()).object();
+    const QJsonArray vars = r.value("variables").toArray();
+    ASSERT_EQ(vars.size(), 9);
+    EXPECT_EQ(vars[2].toObject().value("name").toString(), "key.b10");
+    EXPECT_GT(vars[2].toObject().value("accuracy").toDouble(), 0.7);
+    EXPECT_GT(vars[2].toObject().value("pi").toDouble(), 0.1);
+    EXPECT_LT(vars[0].toObject().value("accuracy").toDouble(), 0.62);
+    const QJsonArray groups = r.value("groups").toArray();
+    ASSERT_GE(groups.size(), 2);
+    EXPECT_EQ(groups[0].toObject().value("name").toString(), "key.B1");
+    EXPECT_EQ(groups[0].toObject().value("log2_rank").toArray().size(), 300);
 
     // llr format and a window that doesn't fit the model
     a.format = "llr";

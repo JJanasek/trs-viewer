@@ -174,6 +174,7 @@ add_library(trs-core STATIC
     src/ta/class_stats.cpp
     src/ta/poi.cpp
     src/ta/model.cpp
+    src/ta/metrics.cpp
     src/ta/config.cpp
     src/ta/io.cpp
     src/ta/run.cpp

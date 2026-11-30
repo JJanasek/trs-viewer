@@ -41,6 +41,7 @@ struct ProfileStep {
     int pre_k = 0;            // pca/lda: points before projecting; 0 = automatic
     FitConfig fit;
     std::string model;        // model .npz
+    int64_t null_seed = -1;   // ≥ 0: shuffle the labels first (a control: nothing should be learnt)
 };
 
 struct AttackStep {
@@ -48,6 +49,13 @@ struct AttackStep {
     std::string model;
     std::string out;          // posteriors .npz
     std::string format = "logpmf";   // logpmf, prob, llr
+};
+
+struct EvaluateStep {
+    std::string posteriors;           // from ta attack
+    std::string report;               // .json report (optional)
+    std::string groups = "auto";      // auto, words, bytes, all — comma-separated
+    int bins = 4000;                  // histogram resolution of the group rank
 };
 
 enum class KeyResult { Used, Unknown, Error };
@@ -58,6 +66,7 @@ KeyResult applyPoiKey(PoiStep& p, const std::string& key, const std::string& val
 
 KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::string& value, std::string& err);
 KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::string& value, std::string& err);
+KeyResult applyEvaluateKey(EvaluateStep& e, const std::string& key, const std::string& value, std::string& err);
 
 // "4G", "512M", "1000000" → bytes; false if malformed.
 bool parseSize(const std::string& s, int64_t& bytes);

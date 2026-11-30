@@ -41,6 +41,22 @@ public:
                   int n_traces, int key_guess,
                   std::vector<float>& out, std::string& error);
 
+    // One per-trace label for classFunction(): count values of `type`
+    // (TrsParamType) per trace, n × count, little-endian.
+    struct LabelArray {
+        std::string name;
+        uint8_t type = 0;
+        int count = 1;
+        std::vector<uint8_t> data;
+    };
+    // Runs a script defining get_classes(labels) — labels a dict of NumPy
+    // arrays by name, (n,) or (n, count) — which returns an int array (n,) or
+    // (n, M) of classes. Optional globals: n_classes (int or list of M) and
+    // names (list of M strings). out is n × M, row-major.
+    static bool classFunction(const QString& code, const std::vector<LabelArray>& labels, int n,
+                              std::vector<int64_t>& out, int& M, std::vector<int32_t>& n_classes,
+                              std::vector<std::string>& names, std::string& error);
+
 private:
     void*   ns_dict_  = nullptr;  // PyObject* dict, stored opaque to avoid Python.h in header
     bool    compiled_ = false;

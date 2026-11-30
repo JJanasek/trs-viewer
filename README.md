@@ -26,6 +26,8 @@ result — each in its own tab, several files at a time.
   harmonics, then excise, notch, subtract or demodulate them
 - **Export** — TRS, NPY, NPZ, plus a dataset export with labels
 - **Chains** — save a whole workflow and replay it with one click
+- **Template attacks** — `trs-cli ta`: profiled attacks from the command line
+  on the same data and preprocessing as the GUI ([docs](docs/features/template-attack.md))
 
 ## Quick start
 

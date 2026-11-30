@@ -1,6 +1,7 @@
 #include "ta/target.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 
 namespace ta {
@@ -34,9 +35,25 @@ const char* priorName(Prior p) {
     return "?";
 }
 
+namespace {
+ClassScript& classScript() {
+    static ClassScript fn;
+    return fn;
+}
+}  // namespace
+
+void setClassScript(ClassScript fn) { classScript() = std::move(fn); }
+
 bool parseTargetSpec(const std::string& text, TargetSpec& out, std::string& err) {
     out = TargetSpec{};
     out.text = text;
+    if (text.rfind("python:", 0) == 0) {
+        out.kind = Kind::Python;
+        out.source = "python";
+        out.script = text.substr(7);
+        if (out.script.empty()) { err = "target '" + text + "': python:path/to/script.py"; return false; }
+        return true;
+    }
     // source[sel]:kind — the selection may hold a colon itself, the kind may hold brackets.
     const auto first_colon = text.find(':');
     const auto lb = text.find('[');
@@ -188,6 +205,8 @@ void addVariables(const TargetSpec& s, int32_t spec_idx, const Source& src, cons
         case Kind::Hw32:
             add(base + ".w" + std::to_string(byte_in_label / 4) + ".hw", 33, range(33), Prior::Binomial);
             break;
+        case Kind::Python:
+            break;
         case Kind::Value: {
             const int nc = static_cast<int>(s.v_hi - s.v_lo + 1);
             std::vector<double> values(static_cast<size_t>(nc));
@@ -217,8 +236,9 @@ bool describeVariables(const std::vector<std::string>& specs, const TrsHeader& h
         TargetSpec s;
         Source src;
         Plan p;
-        if (!parseTargetSpec(specs[i], s, err) || !findSource(s, h, src, err) || !planSelection(s, src, p, err))
-            return false;
+        if (!parseTargetSpec(specs[i], s, err)) return false;
+        if (s.kind == Kind::Python) { err = "target '" + s.text + "': a Python target needs the traces"; return false; }
+        if (!findSource(s, h, src, err) || !planSelection(s, src, p, err)) return false;
         out.specs.push_back(s);
         addVariables(s, static_cast<int32_t>(i), src, p, out);
     }
@@ -226,47 +246,105 @@ bool describeVariables(const std::vector<std::string>& specs, const TrsHeader& h
     return true;
 }
 
+namespace {
+
+// One spec's variables and their classes (n × its variables).
+bool specColumns(const TargetSpec& s, int32_t spec_idx, const TrsFile& file, const std::vector<int32_t>& traces,
+                 std::vector<Variable>& vars, std::vector<uint16_t>& cols, std::string& err) {
+    const size_t n = traces.size();
+    if (s.kind == Kind::Python) {
+        if (!classScript()) { err = "target '" + s.text + "': Python targets need trs-cli"; return false; }
+        ScriptClasses sc;
+        if (!classScript()(s.script, file, traces, sc, err)) { err = "target '" + s.text + "': " + err; return false; }
+        const std::string stem = s.script.substr(s.script.find_last_of('/') + 1);
+        for (int m = 0; m < sc.M; m++) {
+            int64_t mx = -1;
+            for (size_t t = 0; t < n; t++) mx = std::max(mx, sc.classes[t * static_cast<size_t>(sc.M) + static_cast<size_t>(m)]);
+            int32_t nc = m < static_cast<int>(sc.n_classes.size()) && sc.n_classes[static_cast<size_t>(m)] > 0
+                ? sc.n_classes[static_cast<size_t>(m)] : static_cast<int32_t>(mx + 1);
+            if (nc < 2 || nc > 65535) { err = "target '" + s.text + "': each column needs 2 to 65535 classes"; return false; }
+            Variable v;
+            v.name = m < static_cast<int>(sc.names.size()) && !sc.names[static_cast<size_t>(m)].empty()
+                ? sc.names[static_cast<size_t>(m)] : stem + "[" + std::to_string(m) + "]";
+            v.n_classes = nc;
+            v.class_value = range(nc);
+            v.spec = spec_idx;
+            vars.push_back(std::move(v));
+        }
+        cols.assign(n * static_cast<size_t>(sc.M), kUnknownClass);
+        for (size_t t = 0; t < n; t++)
+            for (int m = 0; m < sc.M; m++) {
+                const int64_t c = sc.classes[t * static_cast<size_t>(sc.M) + static_cast<size_t>(m)];
+                if (c >= 0 && c < vars[static_cast<size_t>(m)].n_classes) cols[t * static_cast<size_t>(sc.M) + static_cast<size_t>(m)] = static_cast<uint16_t>(c);
+            }
+        return true;
+    }
+    Source src;
+    Plan p;
+    if (!findSource(s, file.header(), src, err) || !planSelection(s, src, p, err)) return false;
+    VariableSet tmp;
+    addVariables(s, spec_idx, src, p, tmp);
+    vars = std::move(tmp.vars);
+    const size_t V = vars.size();
+    cols.assign(n * V, kUnknownClass);
+    for (size_t t = 0; t < n; t++) {
+        const auto d = file.readData(traces[t]);
+        uint16_t* row = cols.data() + t * V;
+        size_t v = 0;
+        for (int64_t at : p.at) {
+            const bool have = at + std::max(p.width, src.elem) <= static_cast<int64_t>(d.size());
+            const uint8_t* q = have ? d.data() + at : nullptr;
+            switch (s.kind) {
+            case Kind::Bits:
+                for (int b = 0; b < 8; b++, v++) if (q) row[v] = (q[0] >> b) & 1;
+                continue;
+            case Kind::Byte:  if (q) row[v] = q[0]; break;
+            case Kind::LowK:  if (q) row[v] = static_cast<uint16_t>(q[0] & ((1 << s.k) - 1)); break;
+            case Kind::Hw:    if (q) row[v] = static_cast<uint16_t>(popcount(q[0])); break;
+            case Kind::Hw16:  if (q) row[v] = static_cast<uint16_t>(popcount(q[0] | (q[1] << 8))); break;
+            case Kind::Hw32: {
+                if (q) { uint32_t w; std::memcpy(&w, q, 4); row[v] = static_cast<uint16_t>(popcount(w)); }
+                break;
+            }
+            case Kind::Value:
+                if (q) {
+                    const int64_t x = readElement(q, src);
+                    if (x >= s.v_lo && x <= s.v_hi) row[v] = static_cast<uint16_t>(x - s.v_lo);
+                }
+                break;
+            case Kind::Python:
+                break;
+            }
+            v++;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 bool buildVariables(const std::vector<std::string>& specs, const TrsFile& file,
                     const std::vector<int32_t>& traces, VariableSet& out, std::string& err) {
-    if (!describeVariables(specs, file.header(), out, err)) return false;
-    const size_t V = out.vars.size();
-    out.classes.assign(traces.size() * V, kUnknownClass);
-    std::vector<Source> srcs(out.specs.size());
-    std::vector<Plan> plans(out.specs.size());
-    for (size_t i = 0; i < out.specs.size(); i++) {
-        findSource(out.specs[i], file.header(), srcs[i], err);
-        planSelection(out.specs[i], srcs[i], plans[i], err);
+    out = VariableSet{};
+    std::vector<std::vector<uint16_t>> cols(specs.size());
+    std::vector<size_t> width(specs.size());
+    for (size_t i = 0; i < specs.size(); i++) {
+        TargetSpec s;
+        if (!parseTargetSpec(specs[i], s, err)) return false;
+        std::vector<Variable> vars;
+        if (!specColumns(s, static_cast<int32_t>(i), file, traces, vars, cols[i], err)) return false;
+        width[i] = vars.size();
+        out.specs.push_back(s);
+        for (Variable& v : vars) out.vars.push_back(std::move(v));
     }
-    for (size_t t = 0; t < traces.size(); t++) {
-        const auto d = file.readData(traces[t]);
-        uint16_t* row = out.classes.data() + t * V;
-        size_t v = 0;
-        for (size_t i = 0; i < out.specs.size(); i++) {
-            const TargetSpec& s = out.specs[i];
-            for (int64_t at : plans[i].at) {
-                const bool have = at + std::max(plans[i].width, srcs[i].elem) <= static_cast<int64_t>(d.size());
-                const uint8_t* p = have ? d.data() + at : nullptr;
-                switch (s.kind) {
-                case Kind::Bits:
-                    for (int b = 0; b < 8; b++, v++) if (p) row[v] = (p[0] >> b) & 1;
-                    continue;
-                case Kind::Byte:  if (p) row[v] = p[0]; break;
-                case Kind::LowK:  if (p) row[v] = static_cast<uint16_t>(p[0] & ((1 << s.k) - 1)); break;
-                case Kind::Hw:    if (p) row[v] = static_cast<uint16_t>(popcount(p[0])); break;
-                case Kind::Hw16:  if (p) row[v] = static_cast<uint16_t>(popcount(p[0] | (p[1] << 8))); break;
-                case Kind::Hw32: {
-                    if (p) { uint32_t w; std::memcpy(&w, p, 4); row[v] = static_cast<uint16_t>(popcount(w)); }
-                    break;
-                }
-                case Kind::Value:
-                    if (p) {
-                        const int64_t x = readElement(p, srcs[i]);
-                        if (x >= s.v_lo && x <= s.v_hi) row[v] = static_cast<uint16_t>(x - s.v_lo);
-                    }
-                    break;
-                }
-                v++;
-            }
+    if (out.vars.empty()) { err = "No variables (give --target)."; return false; }
+    const size_t V = out.vars.size(), n = traces.size();
+    out.classes.resize(n * V);
+    for (size_t t = 0; t < n; t++) {
+        size_t at = 0;
+        for (size_t i = 0; i < specs.size(); i++) {
+            std::copy_n(cols[i].begin() + static_cast<int64_t>(t * width[i]), width[i], out.classes.begin() + static_cast<int64_t>(t * V + at));
+            at += width[i];
         }
     }
     return true;

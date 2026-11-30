@@ -25,4 +25,8 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
 bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                std::string& err);
 
+// Metrics of a posteriors file: per variable and per group of variables.
+bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
+                 std::string& err);
+
 }  // namespace ta

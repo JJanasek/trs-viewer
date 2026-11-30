@@ -52,5 +52,7 @@ nav:
       - Range editor: features/range-editor.md
       - Chain editor: features/chain.md
       - NPY/NPZ support: features/npy-npz.md
+      - Template attacks (CLI): features/template-attack.md
+  - Command line: cli.md
   - File formats: formats.md
   - Development: development.md

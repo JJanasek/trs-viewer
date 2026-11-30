@@ -5,8 +5,14 @@
 #include "cli_common.h"
 #include "ta/run.h"
 
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
 #include <cstdio>
 #include <string>
+#include <type_traits>
 
 namespace {
 
@@ -17,6 +23,9 @@ const char* kTaUsage =
     "  poi      statistics of the traces per class, point-of-interest scores\n"
     "  profile  templates from profiling traces → model .npz\n"
     "  attack   score traces with a model → posteriors .npz\n"
+    "  evaluate accuracy, guessing entropy, perceived information, group ranks\n"
+    "  run      a recipe: steps as JSON, keys named like the options (trs-cli ta run r.json\n"
+    "           [--set steps.1.k=40]); any command with --dump-recipe prints its recipe\n"
     "\n"
     "data:    --data FILE|FOLDER|LIST (repeatable)  --traces A:B  --window A:B (raw samples)\n"
     "         --shuffle SEED  --split-file idx.npy  --require LABEL  --chain pipeline.json\n"
@@ -30,6 +39,8 @@ const char* kTaUsage =
     "         --min-class-count 2  --model model.npz\n"
     "attack:  --model model.npz  --out post.npz  --format logpmf|prob|llr (the window and pipeline\n"
     "         come from the model; give the attack traces' own --shifts)\n"
+    "evaluate: --posteriors post.npz  --groups auto|words|bytes|all  --bins 4000  --report r.json\n"
+    "profile --null-labels SEED: shuffle the labels first (a control; nothing should be learnt)\n"
     "general: --threads 4  --mem 4G  --quiet\n";
 
 std::string keyOf(std::string flag) {
@@ -37,25 +48,179 @@ std::string keyOf(std::string flag) {
     return flag;
 }
 
-// Flags → a step through the step's key function, then run it.
-template <class Step, class ApplyFn, class RunFn>
-int runCmd(const char* name, const Args& args, ApplyFn apply, RunFn run) {
-    Step step;
-    ta::RunSettings rs;
-    for (const auto& [flag, value] : args.all()) {
-        const std::string key = keyOf(flag);
+bool isSettingsKey(const std::string& key) { return key == "threads" || key == "mem" || key == "quiet"; }
+
+// key/value pairs (flags or recipe entries) → a step, through the step's key function.
+template <class Step, class ApplyFn>
+bool applyPairs(const char* name, const std::vector<std::pair<std::string, std::string>>& pairs, Step& step,
+                ta::RunSettings& rs, ApplyFn apply) {
+    for (const auto& [key, value] : pairs) {
         std::string err;
         ta::KeyResult r = ta::applySettingsKey(rs, key, value, err);
         if (r == ta::KeyResult::Unknown) r = apply(step, key, value, err);
-        if (r == ta::KeyResult::Error) { std::fprintf(stderr, "ta %s: %s\n", name, err.c_str()); return 2; }
-        if (r == ta::KeyResult::Unknown) { std::fprintf(stderr, "ta %s: unknown option --%s\n", name, flag.c_str()); return 2; }
+        if (r == ta::KeyResult::Error) { std::fprintf(stderr, "ta %s: %s\n", name, err.c_str()); return false; }
+        if (r == ta::KeyResult::Unknown) {
+            std::fprintf(stderr, "ta %s: unknown option --%s\n", name, key.c_str());
+            return false;
+        }
     }
-    for (const std::string& p : args.positional()) step.data.files.push_back(p);
+    return true;
+}
+
+template <class Step, class RunFn>
+int runStep(const char* name, const Step& step, const ta::RunSettings& rs, RunFn run) {
     setQuiet(rs.quiet);
     std::string err;
     const bool ok = run(step, rs, &progress,
                         [&](const std::string& s) { if (!rs.quiet) std::fprintf(stdout, "%s\n", s.c_str()); }, err);
     if (!ok) { std::fprintf(stderr, "ta %s: %s\n", name, err.c_str()); return err == "Cancelled." ? 130 : 1; }
+    return 0;
+}
+
+// The flags as a one-step recipe.
+void dumpRecipe(const char* name, const std::vector<std::pair<std::string, std::string>>& pairs) {
+    QJsonObject step, settings;
+    step["kind"] = name;
+    for (const auto& [key, value] : pairs) {
+        QJsonObject& o = isSettingsKey(key) ? settings : step;
+        const QString k = QString::fromStdString(key);
+        if (key == "target" || key == "data") {
+            QJsonArray a = o.value(k).toArray();
+            a.append(QString::fromStdString(value));
+            o[k] = a;
+        } else {
+            o[k] = QString::fromStdString(value);
+        }
+    }
+    QJsonObject root;
+    root["version"] = 1;
+    if (!settings.isEmpty()) root["settings"] = settings;
+    root["steps"] = QJsonArray{step};
+    std::fputs(QJsonDocument(root).toJson(QJsonDocument::Indented).constData(), stdout);
+}
+
+std::vector<std::pair<std::string, std::string>> flagPairs(const Args& args, bool& dump) {
+    std::vector<std::pair<std::string, std::string>> out;
+    dump = false;
+    for (const auto& [flag, value] : args.all()) {
+        if (flag == "dump-recipe") { dump = true; continue; }
+        out.push_back({keyOf(flag), value});
+    }
+    return out;
+}
+
+template <class Step, class ApplyFn, class RunFn>
+int runCmd(const char* name, const Args& args, ApplyFn apply, RunFn run) {
+    bool dump = false;
+    auto pairs = flagPairs(args, dump);
+    if constexpr (!std::is_same_v<Step, ta::EvaluateStep>)
+        for (const std::string& p : args.positional()) pairs.push_back({"data", p});
+    Step step;
+    ta::RunSettings rs;
+    if (!applyPairs(name, pairs, step, rs, apply)) return 2;
+    if (dump) { dumpRecipe(name, pairs); return 0; }
+    return runStep(name, step, rs, run);
+}
+
+// A JSON value as option values: arrays repeat the key.
+void jsonPairs(const QString& key, const QJsonValue& v, std::vector<std::pair<std::string, std::string>>& out) {
+    if (v.isArray()) {
+        for (const QJsonValue& e : v.toArray()) jsonPairs(key, e, out);
+        return;
+    }
+    QString s;
+    if (v.isBool()) s = v.toBool() ? "true" : "false";
+    else if (v.isDouble()) {
+        const double d = v.toDouble();
+        s = d == static_cast<double>(static_cast<int64_t>(d)) ? QString::number(static_cast<qint64>(d)) : QString::number(d, 'g', 17);
+    } else s = v.toString();
+    out.push_back({key.toStdString(), s.toStdString()});
+}
+
+// "steps.1.k=40", "data.window=0:100", "settings.threads=2"
+bool applySet(QJsonObject& root, const std::string& expr, std::string& err) {
+    const auto eq = expr.find('=');
+    if (eq == std::string::npos) { err = "--set: expected path=value"; return false; }
+    const QStringList path = QString::fromStdString(expr.substr(0, eq)).split('.');
+    const QString value = QString::fromStdString(expr.substr(eq + 1));
+    if (path.size() == 3 && path[0] == "steps") {
+        QJsonArray steps = root.value("steps").toArray();
+        bool ok = false;
+        const int i = path[1].toInt(&ok);
+        if (!ok || i < 0 || i >= steps.size()) { err = "--set: no step " + path[1].toStdString(); return false; }
+        QJsonObject st = steps[i].toObject();
+        st[path[2]] = value;
+        steps[i] = st;
+        root["steps"] = steps;
+        return true;
+    }
+    if (path.size() == 2 && (path[0] == "data" || path[0] == "settings")) {
+        QJsonObject o = root.value(path[0]).toObject();
+        o[path[1]] = value;
+        root[path[0]] = o;
+        return true;
+    }
+    err = "--set: use steps.N.key=value, data.key=value or settings.key=value";
+    return false;
+}
+
+int runRecipe(const Args& args) {
+    if (args.positional().size() != 1) { std::fputs("ta run: give one recipe file\n", stderr); return 2; }
+    const std::string path = args.positional()[0];
+    QFile f(QString::fromStdString(path));
+    if (!f.open(QIODevice::ReadOnly)) { std::fprintf(stderr, "ta run: cannot read %s\n", path.c_str()); return 1; }
+    QJsonParseError perr;
+    QJsonObject root = QJsonDocument::fromJson(f.readAll(), &perr).object();
+    if (perr.error != QJsonParseError::NoError) {
+        std::fprintf(stderr, "ta run: %s: %s\n", path.c_str(), perr.errorString().toUtf8().constData());
+        return 1;
+    }
+    if (root.value("version").toInt(1) > 1) { std::fprintf(stderr, "ta run: made for a newer trs-cli\n"); return 1; }
+    for (const std::string& e : args.getAll("set")) {
+        std::string err;
+        if (!applySet(root, e, err)) { std::fprintf(stderr, "ta run: %s\n", err.c_str()); return 2; }
+    }
+    // Settings from the recipe, then the command line's.
+    std::vector<std::pair<std::string, std::string>> settings;
+    const QJsonObject set = root.value("settings").toObject();
+    for (auto it = set.begin(); it != set.end(); ++it) jsonPairs(it.key(), it.value(), settings);
+    for (const auto& [flag, value] : args.all())
+        if (isSettingsKey(keyOf(flag))) settings.push_back({keyOf(flag), value});
+        else if (flag != "set") { std::fprintf(stderr, "ta run: unknown option --%s\n", flag.c_str()); return 2; }
+    const QJsonObject data = root.value("data").toObject();
+    const QJsonArray steps = root.value("steps").toArray();
+    if (steps.isEmpty()) { std::fprintf(stderr, "ta run: the recipe has no steps\n"); return 2; }
+    for (int i = 0; i < steps.size(); i++) {
+        const QJsonObject st = steps[i].toObject();
+        const std::string kind = st.value("kind").toString().toStdString();
+        std::vector<std::pair<std::string, std::string>> pairs = settings;
+        // The recipe's data block: defaults for the steps that read traces.
+        if (kind != "evaluate")
+            for (auto it = data.begin(); it != data.end(); ++it)
+                if (!st.contains(it.key())) jsonPairs(it.key(), it.value(), pairs);
+        for (auto it = st.begin(); it != st.end(); ++it)
+            if (it.key() != "kind") jsonPairs(it.key(), it.value(), pairs);
+        std::fprintf(stdout, "== step %d: %s\n", i, kind.c_str());
+        std::fflush(stdout);
+        int rc = 2;
+        ta::RunSettings rs;
+        if (kind == "poi") {
+            ta::PoiStep s;
+            rc = applyPairs("poi", pairs, s, rs, ta::applyPoiKey) ? runStep("poi", s, rs, ta::runPoi) : 2;
+        } else if (kind == "profile") {
+            ta::ProfileStep s;
+            rc = applyPairs("profile", pairs, s, rs, ta::applyProfileKey) ? runStep("profile", s, rs, ta::runProfile) : 2;
+        } else if (kind == "attack") {
+            ta::AttackStep s;
+            rc = applyPairs("attack", pairs, s, rs, ta::applyAttackKey) ? runStep("attack", s, rs, ta::runAttack) : 2;
+        } else if (kind == "evaluate") {
+            ta::EvaluateStep s;
+            rc = applyPairs("evaluate", pairs, s, rs, ta::applyEvaluateKey) ? runStep("evaluate", s, rs, ta::runEvaluate) : 2;
+        } else {
+            std::fprintf(stderr, "ta run: step %d: unknown kind '%s' (poi, profile, attack, evaluate)\n", i, kind.c_str());
+        }
+        if (rc != 0) return rc;
+    }
     return 0;
 }
 
@@ -67,10 +232,12 @@ int taCommand(int argc, char** argv, int start) {
         return start >= argc ? 2 : 0;
     }
     const std::string cmd = argv[start];
-    const Args args(argc, argv, start + 1, {"quiet"});
+    const Args args(argc, argv, start + 1, {"quiet", "dump-recipe"});
+    if (cmd == "run") return runRecipe(args);
     if (cmd == "poi") return runCmd<ta::PoiStep>("poi", args, ta::applyPoiKey, ta::runPoi);
     if (cmd == "profile") return runCmd<ta::ProfileStep>("profile", args, ta::applyProfileKey, ta::runProfile);
     if (cmd == "attack") return runCmd<ta::AttackStep>("attack", args, ta::applyAttackKey, ta::runAttack);
+    if (cmd == "evaluate") return runCmd<ta::EvaluateStep>("evaluate", args, ta::applyEvaluateKey, ta::runEvaluate);
     std::fprintf(stderr, "trs-cli ta: unknown command '%s'\n\n%s", cmd.c_str(), kTaUsage);
     return 2;
 }

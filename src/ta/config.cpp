@@ -122,6 +122,7 @@ KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::str
         return KeyResult::Used;
     }
     if (key == "model") { p.model = value; return KeyResult::Used; }
+    if (key == "null_labels") return intKey(key, value, 0, INT64_MAX, p.null_seed, err);
     return KeyResult::Unknown;
 }
 
@@ -134,6 +135,23 @@ KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::strin
         a.format = value;
         return KeyResult::Used;
     }
+    return KeyResult::Unknown;
+}
+
+KeyResult applyEvaluateKey(EvaluateStep& e, const std::string& key, const std::string& value, std::string& err) {
+    int64_t v = 0;
+    if (key == "posteriors") { e.posteriors = value; return KeyResult::Used; }
+    if (key == "report")     { e.report = value; return KeyResult::Used; }
+    if (key == "groups") {
+        for (const std::string& g : splitList(value))
+            if (g != "auto" && g != "words" && g != "bytes" && g != "all") {
+                err = "groups: auto, words, bytes, all (comma-separated)";
+                return KeyResult::Error;
+            }
+        e.groups = value;
+        return KeyResult::Used;
+    }
+    if (key == "bins") { const KeyResult r = intKey(key, value, 100, 1000000, v, err); e.bins = static_cast<int>(v); return r; }
     return KeyResult::Unknown;
 }
 

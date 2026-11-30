@@ -17,7 +17,7 @@ extra=()
 [ -d build-tests/_deps/googletest-src ] && extra+=("-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=$root/build-tests/_deps/googletest-src")
 
 cmake -S . -B build-asan -DTRS_SANITIZE=address,undefined -DBUILD_TESTS=ON "${extra[@]}" > /dev/null
-cmake --build build-asan -j"$(nproc)"
+cmake --build build-asan -j"${TRS_JOBS:-2}"   # few jobs: an ASan build is memory-hungry
 
 export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1"
 export LSAN_OPTIONS="suppressions=$root/tools/lsan.supp:print_suppressions=0"

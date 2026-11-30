@@ -32,6 +32,7 @@ analyses over the result — each in its own tab, several files at a time.
 | **[Figures](features/figures.md)** | Publication-ready PDF / SVG / PNG of any plot, sized for papers (Springer, CHES/TCHES, IEEE), theses and slides |
 | **[Export](features/export.md)** · **[Dataset export](features/export-dataset.md)** | TRS, NPY and NPZ out |
 | **[Chain editor](features/chain.md)** | Save a whole workflow and replay it with one click |
+| **[Template attacks](features/template-attack.md)** | Profiled attacks from the [command line](cli.md): POI scores, PCA/LDA, pooled Gaussian templates, evaluation |
 
 ## Getting started
 

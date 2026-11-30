@@ -182,3 +182,80 @@ bool LeakageModel::evaluate(
     Py_DECREF(arr);
     return true;
 }
+
+bool LeakageModel::classFunction(const QString& code, const std::vector<LabelArray>& labels, int n,
+                                 std::vector<int64_t>& out, int& M, std::vector<int32_t>& n_classes,
+                                 std::vector<std::string>& names, std::string& error) {
+    if (!py_initialized_ && !globalInit(error)) return false;
+    PyObject* main_dict = PyModule_GetDict(PyImport_AddModule("__main__"));
+    PyObject* d = PyDict_Copy(main_dict);
+    if (!d) { error = "Failed to allocate Python namespace"; return false; }
+    struct Ref { PyObject* p; ~Ref() { Py_XDECREF(p); } } dref{d};
+    const std::string src = code.toStdString();
+    PyObject* res = PyRun_String(src.c_str(), Py_file_input, d, d);
+    if (!res) { error = pyErrStr(); return false; }
+    Py_DECREF(res);
+    PyObject* fn = PyDict_GetItemString(d, "get_classes");   // borrowed
+    if (!fn || !PyCallable_Check(fn)) { error = "the script defines no get_classes(labels)"; return false; }
+
+    PyObject* dict = PyDict_New();
+    Ref lref{dict};
+    for (const LabelArray& l : labels) {
+        int typenum = NPY_UINT8;
+        switch (l.type) {
+        case 0x02: typenum = NPY_INT16; break;
+        case 0x04: typenum = NPY_INT32; break;
+        case 0x08: typenum = NPY_INT64; break;
+        case 0x14: typenum = NPY_FLOAT32; break;
+        case 0x18: typenum = NPY_FLOAT64; break;
+        case 0x31: typenum = NPY_BOOL; break;
+        default:   typenum = NPY_UINT8; break;
+        }
+        npy_intp dims[2] = {n, l.count};
+        PyObject* a = PyArray_ZEROS(l.count > 1 ? 2 : 1, dims, typenum, 0);
+        if (!a) { PyErr_Clear(); error = "Failed to allocate a NumPy array"; return false; }
+        const size_t bytes = std::min(l.data.size(), static_cast<size_t>(PyArray_NBYTES(reinterpret_cast<PyArrayObject*>(a))));
+        memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject*>(a)), l.data.data(), bytes);
+        PyDict_SetItemString(dict, l.name.c_str(), a);
+        Py_DECREF(a);
+    }
+    Py_INCREF(fn);
+    PyObject* result = PyObject_CallFunctionObjArgs(fn, dict, nullptr);
+    Py_DECREF(fn);
+    if (!result) { error = pyErrStr(); return false; }
+    PyObject* arr = PyArray_FROM_OTF(result, NPY_INT64, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST);
+    Py_DECREF(result);
+    if (!arr) { error = pyErrStr(); if (error.empty()) error = "get_classes() did not return an integer array"; return false; }
+    Ref aref{arr};
+    const int nd = PyArray_NDIM(reinterpret_cast<PyArrayObject*>(arr));
+    npy_intp* sh = PyArray_SHAPE(reinterpret_cast<PyArrayObject*>(arr));
+    if ((nd != 1 && nd != 2) || sh[0] != n) {
+        error = "get_classes() must return shape (n,) or (n, M) with n = " + std::to_string(n);
+        return false;
+    }
+    M = nd == 1 ? 1 : static_cast<int>(sh[1]);
+    out.assign(static_cast<int64_t*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(arr))),
+               static_cast<int64_t*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(arr))) + static_cast<size_t>(n) * M);
+    n_classes.assign(static_cast<size_t>(M), 0);
+    if (PyObject* nc = PyDict_GetItemString(d, "n_classes")) {
+        if (PyLong_Check(nc)) n_classes.assign(static_cast<size_t>(M), static_cast<int32_t>(PyLong_AsLong(nc)));
+        else if (PySequence_Check(nc) && PySequence_Size(nc) == M)
+            for (int i = 0; i < M; i++) {
+                PyObject* it = PySequence_GetItem(nc, i);
+                n_classes[static_cast<size_t>(i)] = it ? static_cast<int32_t>(PyLong_AsLong(it)) : 0;
+                Py_XDECREF(it);
+            }
+        PyErr_Clear();
+    }
+    names.clear();
+    if (PyObject* nm = PyDict_GetItemString(d, "names"))
+        if (PySequence_Check(nm) && PySequence_Size(nm) == M)
+            for (int i = 0; i < M; i++) {
+                PyObject* it = PySequence_GetItem(nm, i);
+                const char* c = it ? PyUnicode_AsUTF8(it) : nullptr;
+                names.push_back(c ? c : "");
+                Py_XDECREF(it);
+            }
+    PyErr_Clear();
+    return true;
+}

@@ -25,6 +25,8 @@ trs-viewer/
     ├── main.cpp
     ├── mainwindow.cpp          # Main window, dialogs, NPY I/O
     ├── npz.cpp                 # NPZ archives, per-trace labels in them
+    ├── shifts_io.cpp           # alignment shift CSVs (GUI, Chain, trs-cli)
+    ├── ta/                     # template attacks: targets, statistics, POIs, templates, metrics, runs
     ├── bit_scan.cpp            # t-test on every bit of a label, one pass over the traces
     ├── trs_file.cpp            # TRS reader + openFromArray()
     ├── plot_widget.cpp         # Rendering, interaction, PDF export
@@ -40,7 +42,7 @@ trs-viewer/
     ├── cpa.cpp                 # Online-accumulator CPA engine
     ├── leakage_model.cpp       # Python C API wrapper
     ├── leakage_model_dialog.cpp
-    └── cli/                    # Shared NPY I/O for the trs-cli front-end
+    └── cli/                    # trs-cli: commands and option parsing
 ```
 
 ## Building
@@ -50,8 +52,13 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
 
-The binary is at `build/trs-viewer`. See [Installation](install.md) for the
-dependencies and per-distribution package names.
+The app is at `build/trs-viewer`, the [command-line tool](cli.md) at
+`build/trs-cli`. See [Installation](install.md) for the dependencies and
+per-distribution package names.
+
+Targets: `trs-core` (static library: trace files, processing, every analysis,
+template attacks; Qt Core only), `trs-python` (the embedded interpreter),
+`trs-viewer` and `trs-cli` on top of them. The headless tests link `trs-core`.
 
 ## Running the tests
 

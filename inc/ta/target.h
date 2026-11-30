@@ -13,7 +13,7 @@
 
 namespace ta {
 
-enum class Kind { Bits, Byte, LowK, Hw, Hw16, Hw32, Value };
+enum class Kind { Bits, Byte, LowK, Hw, Hw16, Hw32, Value, Python };
 enum class Prior { Uniform, Binomial, Empirical };
 
 struct TargetSpec {
@@ -23,6 +23,7 @@ struct TargetSpec {
     Kind kind = Kind::Byte;
     int  k = 0;                // lowK's K
     int64_t v_lo = 0, v_hi = 0;// value's range (inclusive)
+    std::string script;        // python: the script's path
 };
 
 // A class meaning: unknown label (the trace is left out).
@@ -45,6 +46,19 @@ struct VariableSet {
 };
 
 bool parseTargetSpec(const std::string& text, TargetSpec& out, std::string& err);
+
+// Classes from a user script ("python:file.py"): out n × M, n_classes per
+// column (0 = 1 + the largest class), names (may be empty). Set by trs-cli,
+// which embeds Python; the core itself has no Python.
+struct ScriptClasses {
+    std::vector<int64_t> classes;
+    int M = 0;
+    std::vector<int32_t> n_classes;
+    std::vector<std::string> names;
+};
+using ClassScript = std::function<bool(const std::string& path, const TrsFile& file,
+                                       const std::vector<int32_t>& traces, ScriptClasses& out, std::string& err)>;
+void setClassScript(ClassScript fn);
 
 // The variables of the specs, and their class for each of `traces`.
 bool buildVariables(const std::vector<std::string>& specs, const TrsFile& file,
