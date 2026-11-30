@@ -1,0 +1,52 @@
+#pragma once
+// Template attacks (trs-cli ta …): the traces to profile or attack, read the
+// way the GUI reads them — the same files and labels, a pipeline from a Chain
+// file and alignment shifts from a GUI "Export Shifts" CSV.
+
+#include "processing.h"
+#include "trs_file.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ta {
+
+struct DataSpec {
+    std::vector<std::string> files;   // trace files, capture folders, .trslist
+    std::string chain;                // Chain file: its Add Transform / Clear Pipeline steps
+    std::string shifts;               // CSV from the GUI's Export Shifts
+    std::string require;              // a label: traces where it is 0 are left out (e.g. "ok")
+    std::string traces;               // "A:B", "A:", ":B"; empty = all (after the filters, shuffle)
+    int64_t     shuffle_seed = -1;    // -1: file order
+    std::string split_file;           // .npy of trace numbers to use instead of traces/shuffle
+    std::string window;               // raw samples "A:B"; empty = whole trace
+};
+
+struct Dataset {
+    std::unique_ptr<TrsFile> file;
+    std::vector<std::shared_ptr<ITransform>> pipeline;
+    std::vector<int32_t> shifts;      // per trace of the file; empty = no shifts
+    std::vector<int32_t> traces;      // the trace numbers used, in order
+    int64_t first_sample = 0, raw_ns = 0;   // the raw window
+    int64_t L = 0;                    // its length after the pipeline
+    int32_t dropped_require = 0, dropped_shift = 0;
+};
+
+// "A:B" with either side optional, against a length: [lo, hi). False if malformed.
+bool parseRange(const std::string& s, int64_t n, int64_t& lo, int64_t& hi);
+
+// Files, folders and lists as the GUI opens them (one file, or one combined set).
+bool openTraces(const std::vector<std::string>& inputs, TrsFile& f, std::string& err);
+
+// A pipeline from a Chain file: its transform steps only.
+bool pipelineFromChain(const std::string& path, std::vector<std::shared_ptr<ITransform>>& out,
+                       std::string& err);
+
+bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err);
+
+// A deterministic shuffle, the same on every platform (splitmix64 + Fisher-Yates).
+void shuffleTraces(std::vector<int32_t>& v, uint64_t seed);
+
+}  // namespace ta

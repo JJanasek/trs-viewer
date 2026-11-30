@@ -1,0 +1,19 @@
+#pragma once
+// The trs-cli ta commands as library calls (no command-line or GUI code).
+
+#include "ta/config.h"
+
+#include <functional>
+#include <string>
+
+namespace ta {
+
+using Progress = std::function<bool(const char* what, int64_t done, int64_t total)>;
+using Log = std::function<void(const std::string&)>;
+
+// Statistics of the traces (merged with stats_in), POI scores and the top k
+// per variable and method. Writes out / stats_out if given.
+bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
+            std::string& err);
+
+}  // namespace ta

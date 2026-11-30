@@ -1,0 +1,59 @@
+#pragma once
+// What a template attack classifies: "variables" read from the per-trace
+// labels, given as text specs ("lam:bits", "lam[3]:byte", "lam[0:4]:hw32",
+// "inputs[0:256]:value[-3328..3328]"). One spec can give many variables (all
+// 256 bits of a key); several specs are fitted together in one pass.
+
+#include "trs_file.h"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ta {
+
+enum class Kind { Bits, Byte, LowK, Hw, Hw16, Hw32, Value };
+enum class Prior { Uniform, Binomial, Empirical };
+
+struct TargetSpec {
+    std::string text;          // as given
+    std::string source;        // a label name, or "data" for the raw data bytes
+    int64_t sel_lo = 0, sel_hi = -1;   // [lo, hi) bytes of the label (elements for value); -1 = all
+    Kind kind = Kind::Byte;
+    int  k = 0;                // lowK's K
+    int64_t v_lo = 0, v_hi = 0;// value's range (inclusive)
+};
+
+// A class meaning: unknown label (the trace is left out).
+constexpr uint16_t kUnknownClass = 0xFFFF;
+
+struct Variable {
+    std::string name;          // "lam.b37", "lam[3]", "lam.w0"
+    int32_t n_classes = 0;
+    std::vector<double> class_value;   // a number per class (for correlation scores)
+    int64_t value_offset = 0;  // class c is the value c + value_offset (value kind)
+    Prior prior = Prior::Uniform;
+    int32_t spec = 0;          // index of its spec
+};
+
+struct VariableSet {
+    std::vector<TargetSpec> specs;
+    std::vector<Variable> vars;
+    // classes[t * vars.size() + v] for the traces it was built for, in order
+    std::vector<uint16_t> classes;
+};
+
+bool parseTargetSpec(const std::string& text, TargetSpec& out, std::string& err);
+
+// The variables of the specs, and their class for each of `traces`.
+bool buildVariables(const std::vector<std::string>& specs, const TrsFile& file,
+                    const std::vector<int32_t>& traces, VariableSet& out, std::string& err);
+
+// Variables only (no classes): what a model file needs to describe itself.
+bool describeVariables(const std::vector<std::string>& specs, const TrsHeader& h,
+                       VariableSet& out, std::string& err);
+
+const char* priorName(Prior p);
+
+}  // namespace ta

@@ -1,5 +1,7 @@
 // trs-cli: trs-viewer's analyses without the GUI. docs/cli.md.
 #include "cli_common.h"
+#include "ta/dataset.h"
+#include "ta_cmd.h"
 #include "npz.h"
 #include "trs_file.h"
 
@@ -25,33 +27,11 @@ const char* kUsage =
     "\n"
     "See docs/cli.md.\n";
 
-// A trace file, a capture folder, a .trslist or several files, as the GUI opens them.
-bool openTraces(const std::vector<std::string>& inputs, TrsFile& f, std::string& err) {
-    std::vector<std::string> paths;
-    std::string list;
-    for (const std::string& in : inputs) {
-        const QString q = QString::fromStdString(in);
-        if (QFileInfo(q).isDir()) {
-            for (const QString& p : traceFilesInFolder(q)) paths.push_back(p.toStdString());
-        } else if (q.endsWith(".trslist", Qt::CaseInsensitive)) {
-            std::vector<std::string> listed;
-            if (!readTraceList(in, listed, err)) return false;
-            paths.insert(paths.end(), listed.begin(), listed.end());
-            list = in;
-        } else {
-            paths.push_back(in);
-        }
-    }
-    if (paths.empty()) { err = "No trace files found."; return false; }
-    if (paths.size() == 1) return openTraceFile(f, paths.front(), err);
-    return f.openCombined(paths, err, list, &openTraceFile);
-}
-
 int cmdInfo(const Args& args) {
     if (args.positional().empty()) { std::fputs("info: give a trace file or folder\n", stderr); return 2; }
     TrsFile f;
     std::string err;
-    if (!openTraces(args.positional(), f, err)) { std::fprintf(stderr, "info: %s\n", err.c_str()); return 1; }
+    if (!ta::openTraces(args.positional(), f, err)) { std::fprintf(stderr, "info: %s\n", err.c_str()); return 1; }
     const TrsHeader& h = f.header();
     static const char* coding[] = {"int8", "int16", "int32", "float32"};
     std::printf("traces   %d\nsamples  %d (%s)\ndata     %d bytes per trace\n", h.num_traces, h.num_samples,
@@ -80,6 +60,7 @@ int main(int argc, char** argv) {
     if (cmd == "--version") { std::printf("trs-cli %s\n", TRS_VERSION); return 0; }
     installCancelHandler();
     if (cmd == "info") return cmdInfo(Args(argc, argv, 2));
+    if (cmd == "ta") return taCommand(argc, argv, 2);
     std::fprintf(stderr, "trs-cli: unknown command '%s'\n\n%s", cmd.c_str(), kUsage);
     return 2;
 }

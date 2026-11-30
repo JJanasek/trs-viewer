@@ -169,6 +169,13 @@ add_library(trs-core STATIC
     src/align.cpp
     src/spectral.cpp
     src/chain.cpp
+    src/ta/dataset.cpp
+    src/ta/target.cpp
+    src/ta/class_stats.cpp
+    src/ta/poi.cpp
+    src/ta/config.cpp
+    src/ta/io.cpp
+    src/ta/run.cpp
 )
 target_include_directories(trs-core PUBLIC src inc)
 target_link_libraries(trs-core PUBLIC ${QT_LIBS_CORE} OpenMP::OpenMP_CXX Eigen3::Eigen ZLIB::ZLIB)
@@ -206,7 +213,8 @@ endif()
 # Command-line tools (template attacks), no GUI: docs/cli.md.
 option(BUILD_CLI "Build trs-cli" ON)
 if(BUILD_CLI)
-    add_executable(trs-cli src/cli/main.cpp src/cli/cli_common.cpp src/cli/cli_common.h)
+    add_executable(trs-cli src/cli/main.cpp src/cli/cli_common.cpp src/cli/cli_common.h
+                           src/cli/ta_cmd.cpp src/cli/ta_cmd.h)
     target_link_libraries(trs-cli PRIVATE trs-core trs-python)
     target_compile_options(trs-cli PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
     target_compile_definitions(trs-cli PRIVATE TRS_VERSION="${PROJECT_VERSION}")
