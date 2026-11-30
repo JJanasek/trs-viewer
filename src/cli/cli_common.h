@@ -1,47 +1,37 @@
 #pragma once
+// Shared helpers for trs-cli commands: flag parsing and progress output.
 
-// Shared helpers for trs-cli subcommands: flag parsing and trace-file I/O.
-// Deliberately minimal (no external CLI-parsing dependency) since each
-// subcommand's flag set is small and mostly disjoint.
-
-#include "trs_file.h"
-
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
-// Parses "--name value" pairs (and bare "--flag" boolean switches) from
-// argv[startIdx..argc). Unrecognised structure (a "--name" with no following
-// value and not registered as boolean) is simply stored with an empty value.
+// "--name value", "--name=value" and bare "--flag" switches from
+// argv[start..argc); anything else is a positional argument. A flag may be
+// given several times (getAll). Flags named in `switches` never take a value.
 class Args {
 public:
-    Args(int argc, char** argv, int startIdx);
+    Args(int argc, char** argv, int start, const std::set<std::string>& switches = {});
 
     bool        has(const std::string& name) const;
-    std::string getStr(const std::string& name, const std::string& def = "") const;
-    int64_t     getInt(const std::string& name, int64_t def) const;
-    double      getDouble(const std::string& name, double def) const;
-
-    // Prints an error to stderr and returns false if the flag is missing.
-    bool requireStr(const std::string& name, std::string& out) const;
-    bool requireInt(const std::string& name, int64_t& out) const;
+    std::string get(const std::string& name, const std::string& def = "") const;   // the last one given
+    std::vector<std::string> getAll(const std::string& name) const;
+    const std::vector<std::string>& positional() const { return positional_; }
+    // Every flag in the given order, for mapping them onto config keys.
+    const std::vector<std::pair<std::string, std::string>>& all() const { return values_; }
 
 private:
-    std::map<std::string, std::string> values_;
+    std::vector<std::pair<std::string, std::string>> values_;
+    std::vector<std::string> positional_;
 };
 
-// Opens `path` as a TrsFile: memory-mapped .trs, or memory-mapped 2-D
-// float32 .npy (via TrsFile::openNpy — no per-trace data bytes available
-// in that case, so ttest/snr/cpa require a .trs input instead).
-bool openTraceFile(const std::string& path, TrsFile& file, std::string& error);
+// Set by Ctrl+C (installCancelHandler); long runs check it through progress().
+extern std::atomic<bool> g_cancel;
+void installCancelHandler();
 
-// Reads data_bytes[byte_idx] for traces [first, first+count) as int32 labels.
-// Requires file.header().data_length > byte_idx.
-bool readByteLabels(TrsFile& file, int32_t first, int32_t count, int32_t byte_idx,
-                     std::vector<int32_t>& labels_out, std::string& error);
-
-// Shared CLI progress printer: prints "\rdone/total" to stderr, throttled to
-// avoid flooding output on fast loops. Always call once more with done==total
-// at the end (it prints a trailing newline then).
-void printProgress(int32_t done, int32_t total);
+// A progress line on stderr: rewritten in place on a terminal, every 10 %
+// otherwise. Returns false once cancelled. Off with setQuiet(true).
+bool progress(const char* what, int64_t done, int64_t total);
+void setQuiet(bool quiet);

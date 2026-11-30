@@ -83,3 +83,11 @@ QStringList traceFilesInFolder(const QString& folder);
 // <stem>_labels.npz, <stem>-labels.npz, <stem>.labels.npz, <stem>.npz and
 // labels.npz that exists. Empty if there is none.
 QString findLabelsNextTo(const QString& npy_path);
+
+// .npy files in memory (C order, NPY format 1.0), for saveNpz entries.
+std::vector<uint8_t> buildNpy1DBytes(const std::string& dtype, const void* data, int64_t n, size_t elem_size);
+std::vector<uint8_t> buildNpyBytes(const std::string& dtype, int64_t n_rows, int64_t n_cols,
+                                   const void* data, size_t data_bytes);
+// Any number of dimensions; an empty shape is a scalar. Empty on a header too big.
+std::vector<uint8_t> buildNpyBytesND(const std::string& dtype, const std::vector<int64_t>& shape,
+                                     const void* data, size_t data_bytes);

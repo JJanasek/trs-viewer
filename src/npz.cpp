@@ -622,3 +622,71 @@ QStringList traceFilesInFolder(const QString& folder) {
     }
     return found;
 }
+
+std::vector<uint8_t> buildNpy1DBytes(const std::string& dtype,
+                                     const void* data, int64_t n, size_t elem_size)
+{
+    std::string dict = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': ("
+                     + std::to_string(n) + ",), }";
+    size_t content_len = dict.size() + 1;
+    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
+    dict.resize(header_len - 1, ' ');
+    dict += '\n';
+    uint16_t hl = static_cast<uint16_t>(header_len);
+    size_t data_bytes = static_cast<size_t>(n) * elem_size;
+    std::vector<uint8_t> out;
+    out.reserve(10 + header_len + data_bytes);
+    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00,
+                              uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
+    out.insert(out.end(), magic, magic + 10);
+    out.insert(out.end(), dict.begin(), dict.end());
+    const auto* d = reinterpret_cast<const uint8_t*>(data);
+    out.insert(out.end(), d, d + data_bytes);
+    return out;
+}
+
+std::vector<uint8_t> buildNpyBytes(const std::string& dtype,
+                                   int64_t n_rows, int64_t n_cols,
+                                   const void* data, size_t data_bytes)
+{
+    std::string dict = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': ("
+                     + std::to_string(n_rows) + ", " + std::to_string(n_cols) + "), }";
+    size_t content_len = dict.size() + 1;
+    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
+    dict.resize(header_len - 1, ' ');
+    dict += '\n';
+
+    uint16_t hl = static_cast<uint16_t>(header_len);
+    std::vector<uint8_t> out;
+    out.reserve(10 + header_len + data_bytes);
+    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00,
+                              uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
+    out.insert(out.end(), magic, magic + 10);
+    out.insert(out.end(), dict.begin(), dict.end());
+    const auto* d = reinterpret_cast<const uint8_t*>(data);
+    out.insert(out.end(), d, d + data_bytes);
+    return out;
+}
+
+std::vector<uint8_t> buildNpyBytesND(const std::string& dtype, const std::vector<int64_t>& shape,
+                                     const void* data, size_t data_bytes)
+{
+    std::string dims;
+    for (int64_t d : shape) dims += std::to_string(d) + ", ";
+    if (shape.size() > 1) dims.resize(dims.size() - 2);   // a 1-D shape keeps its trailing comma
+    else if (!shape.empty()) dims.resize(dims.size() - 1);
+    std::string dict = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': (" + dims + "), }";
+    size_t header_len = ((dict.size() + 1 + 10 + 63) / 64) * 64 - 10;
+    dict.resize(header_len - 1, ' ');
+    dict += '\n';
+    std::vector<uint8_t> out;
+    if (header_len > 0xFFFF) return out;
+    out.reserve(10 + header_len + data_bytes);
+    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00,
+                             uint8_t(header_len & 0xFF), uint8_t(header_len >> 8)};
+    out.insert(out.end(), magic, magic + 10);
+    out.insert(out.end(), dict.begin(), dict.end());
+    const auto* d = static_cast<const uint8_t*>(data);
+    out.insert(out.end(), d, d + data_bytes);
+    return out;
+}

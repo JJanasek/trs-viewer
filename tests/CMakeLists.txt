@@ -23,54 +23,15 @@ include(GoogleTest)
 # Sanitizers: configure with -DTRS_SANITIZE=address,undefined (top-level
 # CMakeLists.txt), which covers the app and every target here.
 
-# ---------------------------------------------------------------------------
-# Non-GUI core object library shared by all test executables.
-# Excludes: main.cpp, all Qt widgets, leakage_model (Python-only), resources.
-# ---------------------------------------------------------------------------
-add_library(trs-core-test OBJECT
-    ${CMAKE_SOURCE_DIR}/src/trs_file.cpp
-    ${CMAKE_SOURCE_DIR}/src/npz.cpp
-    ${CMAKE_SOURCE_DIR}/src/processing.cpp
-    ${CMAKE_SOURCE_DIR}/src/snr.cpp
-    ${CMAKE_SOURCE_DIR}/src/ttest.cpp
-    ${CMAKE_SOURCE_DIR}/src/ttest_run.cpp
-    ${CMAKE_SOURCE_DIR}/src/ttest_bivariate.cpp
-    ${CMAKE_SOURCE_DIR}/src/dcor.cpp
-    ${CMAKE_SOURCE_DIR}/src/ttest_dcor.cpp
-    ${CMAKE_SOURCE_DIR}/src/pattern_align.cpp
-    ${CMAKE_SOURCE_DIR}/src/cpa.cpp
-    ${CMAKE_SOURCE_DIR}/src/bit_scan.cpp
-    ${CMAKE_SOURCE_DIR}/src/xcorr.cpp
-    ${CMAKE_SOURCE_DIR}/src/align.cpp
-    ${CMAKE_SOURCE_DIR}/src/spectral.cpp
-    ${CMAKE_SOURCE_DIR}/src/chain.cpp
-)
-
-target_include_directories(trs-core-test PUBLIC
-    ${CMAKE_SOURCE_DIR}/inc
-    ${CMAKE_SOURCE_DIR}/src
-)
-
-# chain.cpp needs Qt Core (QString, QJson*) — but only Core, not the widget
-# stack, which is exactly why chain.cpp keeps its step data model separate from
-# MainWindow's dialogs and so can be tested headlessly.
-target_link_libraries(trs-core-test PUBLIC
-    OpenMP::OpenMP_CXX
-    Eigen3::Eigen
-    ZLIB::ZLIB
-    ${QT_LIBS_CORE}
-)
-
-target_compile_options(trs-core-test PRIVATE
-    -O1 -Wall -Wextra -Wno-unused-parameter
-)
+# The headless tests link the core library itself (trs-core, top-level
+# CMakeLists.txt): no widgets, no Python.
 
 # ---------------------------------------------------------------------------
 # Helper: register a test executable and auto-discover its tests via ctest
 # ---------------------------------------------------------------------------
 function(add_trs_test name)
     add_executable(${name} ${name}.cpp)
-    target_link_libraries(${name} PRIVATE trs-core-test GTest::gtest_main)
+    target_link_libraries(${name} PRIVATE trs-core GTest::gtest_main)
     target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/inc)
     gtest_discover_tests(${name})
 endfunction()
@@ -93,19 +54,9 @@ add_trs_test(test_spectral)
 add_trs_test(test_chain)
 
 # Plain vs live t-test timing on a real TRS file — a manual benchmark, not a
-# test, so it is built but not registered with ctest. Uses -O2 core sources
-# rather than the -O1 trs-core-test objects so the numbers mean something.
-add_executable(bench_ttest_live bench_ttest_live.cpp
-    ${CMAKE_SOURCE_DIR}/src/trs_file.cpp
-    ${CMAKE_SOURCE_DIR}/src/processing.cpp
-    ${CMAKE_SOURCE_DIR}/src/spectral.cpp
-    ${CMAKE_SOURCE_DIR}/src/ttest.cpp
-    ${CMAKE_SOURCE_DIR}/src/ttest_run.cpp
-    ${CMAKE_SOURCE_DIR}/src/align.cpp
-    ${CMAKE_SOURCE_DIR}/src/xcorr.cpp)
-target_include_directories(bench_ttest_live PRIVATE ${CMAKE_SOURCE_DIR}/inc ${CMAKE_SOURCE_DIR}/src)
-target_compile_options(bench_ttest_live PRIVATE -O2 -march=native)
-target_link_libraries(bench_ttest_live PRIVATE OpenMP::OpenMP_CXX Eigen3::Eigen ZLIB::ZLIB ${QT_LIBS_CORE})
+# test, so it is built but not registered with ctest.
+add_executable(bench_ttest_live bench_ttest_live.cpp)
+target_link_libraries(bench_ttest_live PRIVATE trs-core)
 
 # HeatmapWidget is a QWidget, so unlike the rest of the suite this target needs
 # the Qt widget stack and a QApplication (created offscreen in the test's own

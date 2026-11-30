@@ -19,6 +19,7 @@
 #include "processing.h"
 #include "pattern_align.h"
 
+#include <QJsonObject>
 #include <QString>
 
 #include <cstdint>
@@ -139,6 +140,11 @@ struct ChainStep {
 
     QString summary() const;
 };
+
+// One step as stored in a chain file, for other files that embed steps
+// (trs-cli models and recipes). Unknown kind: false with err set.
+QJsonObject chainStepToJson(const ChainStep& s);
+bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err);
 
 bool saveChain(const QString& path, const std::vector<ChainStep>& steps, QString& err);
 bool loadChain(const QString& path, std::vector<ChainStep>& steps, QString& err);

@@ -117,12 +117,8 @@ set(SOURCES
     src/crash_handler.cpp
     inc/crash_handler.h
     src/mainwindow.cpp
-    src/trs_file.cpp
-    src/npz.cpp
     inc/npz.h
-    src/bit_scan.cpp
     inc/bit_scan.h
-    src/processing.cpp
     src/plot_widget.cpp
     src/theme.cpp
     src/figure.cpp
@@ -132,19 +128,10 @@ set(SOURCES
     src/combine_dialog.cpp
     inc/combine_dialog.h
     inc/theme.h
-    src/ttest.cpp
-    src/ttest_run.cpp
-    src/ttest_bivariate.cpp
-    src/dcor.cpp
     inc/dcor.h
-    src/ttest_dcor.cpp
     inc/ttest_dcor.h
     inc/ttest_run.h
-    src/xcorr.cpp
-    src/align.cpp
-    src/pattern_align.cpp
     inc/pattern_align.h
-    src/chain.cpp
     inc/chain.h
     src/flow_layout.cpp
     inc/flow_layout.h
@@ -154,32 +141,52 @@ set(SOURCES
     inc/mainwindow.h
     inc/plot_widget.h
     inc/heatmap_widget.h
-    src/leakage_model.cpp
-    src/cpa.cpp
-    src/snr.cpp
-    src/spectral.cpp
     inc/spectral.h
     src/leakage_model_dialog.cpp
-    inc/leakage_model.h
     inc/leakage_model_dialog.h
     inc/cpa.h
     inc/snr.h
 )
+
+# The core: trace files, processing and every analysis, with no GUI (Qt Core
+# only). Linked by the app, the tests and trs-cli, so all of them compute the
+# same way.
+add_library(trs-core STATIC
+    src/trs_file.cpp
+    src/npz.cpp
+    src/shifts_io.cpp
+    src/processing.cpp
+    src/snr.cpp
+    src/ttest.cpp
+    src/ttest_run.cpp
+    src/ttest_bivariate.cpp
+    src/dcor.cpp
+    src/ttest_dcor.cpp
+    src/pattern_align.cpp
+    src/cpa.cpp
+    src/bit_scan.cpp
+    src/xcorr.cpp
+    src/align.cpp
+    src/spectral.cpp
+    src/chain.cpp
+)
+target_include_directories(trs-core PUBLIC src inc)
+target_link_libraries(trs-core PUBLIC ${QT_LIBS_CORE} OpenMP::OpenMP_CXX Eigen3::Eigen ZLIB::ZLIB)
+target_compile_options(trs-core PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
+
+# The embedded Python interpreter (CPA leakage models, trs-cli class functions).
+add_library(trs-python STATIC src/leakage_model.cpp inc/leakage_model.h)
+target_include_directories(trs-python PUBLIC ${Python3_NumPy_INCLUDE_DIRS})
+target_link_libraries(trs-python PUBLIC trs-core Python3::Python Python3::NumPy)
+target_compile_options(trs-python PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
 
 # Everything but main() is one object library, linked into the app and into
 # the GUI soak test (tests/gui_soak.cpp), so it is compiled once.
 set(APP_SOURCES ${SOURCES})
 list(REMOVE_ITEM APP_SOURCES src/main.cpp)
 add_library(trs-viewer-objs OBJECT ${APP_SOURCES})
-target_link_libraries(trs-viewer-objs PUBLIC
-    ${QT_LIBS}
-    OpenMP::OpenMP_CXX
-    Eigen3::Eigen
-    Python3::Python
-    Python3::NumPy
-    ZLIB::ZLIB
-)
-target_include_directories(trs-viewer-objs PUBLIC src inc ${Python3_NumPy_INCLUDE_DIRS})
+target_link_libraries(trs-viewer-objs PUBLIC ${QT_LIBS} trs-core trs-python)
+target_include_directories(trs-viewer-objs PUBLIC src inc)
 target_compile_options(trs-viewer-objs PUBLIC
     ${TRS_OPT_FLAGS}
     -g
@@ -194,6 +201,15 @@ target_link_libraries(trs-viewer PRIVATE trs-viewer-objs)
 # Function names in the crash log's backtrace (src/crash_handler.cpp).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(trs-viewer PRIVATE -rdynamic)
+endif()
+
+# Command-line tools (template attacks), no GUI: docs/cli.md.
+option(BUILD_CLI "Build trs-cli" ON)
+if(BUILD_CLI)
+    add_executable(trs-cli src/cli/main.cpp src/cli/cli_common.cpp src/cli/cli_common.h)
+    target_link_libraries(trs-cli PRIVATE trs-core trs-python)
+    target_compile_options(trs-cli PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
+    target_compile_definitions(trs-cli PRIVATE TRS_VERSION="${PROJECT_VERSION}")
 endif()
 
 # ---------------------------------------------------------------------------

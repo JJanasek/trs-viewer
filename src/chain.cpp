@@ -300,106 +300,108 @@ static bool kindFromStr(const QString& s, ChainStep::Kind& out) {
     return false;
 }
 
+QJsonObject chainStepToJson(const ChainStep& s) {
+    QJsonObject o;
+    o["kind"] = kindToStr(s.kind);
+    switch (s.kind) {
+    case ChainStep::Kind::AddTransform:
+        o["transform_type"] = s.transform_type;
+        o["i_window"]  = s.i_window;
+        o["i_stride"]  = s.i_stride;
+        o["i_hop"]     = s.i_hop;
+        o["d_overlap"] = s.d_overlap;
+        o["d_value"]   = s.d_value;
+        o["d_q"]       = s.d_q;
+        o["d_cutoff"]  = s.d_cutoff;
+        o["i_choice"]  = s.i_choice;
+        o["zero_phase"]  = s.zero_phase;
+        o["odd_only"]    = s.odd_only;
+        o["n_harmonics"] = s.n_harmonics;
+        o["phase_mode"]  = s.phase_mode;
+        o["bands"]       = s.bands;
+        o["d_period"]      = s.d_period;
+        o["period_min"]    = static_cast<double>(s.period_min);
+        o["period_max"]    = static_cast<double>(s.period_max);
+        o["d_period_corr"] = s.d_period_corr;
+        o["d_bandwidth"]   = s.d_bandwidth;
+        break;
+    case ChainStep::Kind::ClearPipeline:
+    case ChainStep::Kind::Reload:
+        break; // no parameters
+    case ChainStep::Kind::Align:
+        o["align_method"]    = s.align_method;
+        o["first_trace"]     = s.first_trace;
+        o["trace_count"]     = s.trace_count;
+        o["ref_offset"]      = s.ref_offset;
+        o["ref_count"]       = s.ref_count;
+        o["ref_first"]       = static_cast<double>(s.ref_first);
+        o["ref_len"]         = static_cast<double>(s.ref_len);
+        o["search_half"]     = s.search_half;
+        o["peak_use_abs"]    = s.peak_use_abs;
+        o["discard_enabled"] = s.discard_enabled;
+        o["min_corr"]        = s.min_corr;
+        o["output_mode"]     = s.output_mode;
+        o["align_tile_size"]    = s.align_tile_size;
+        o["align_preview_tile"] = s.align_preview_tile;
+        break;
+    case ChainStep::Kind::Export:
+        o["export_format"]      = s.export_format;
+        o["exp_first"]          = s.exp_first;
+        o["exp_count"]          = s.exp_count;
+        o["use_last_alignment"] = s.use_last_alignment;
+        o["path"]                = s.path;
+        o["tile_idx"]             = s.tile_idx;
+        o["export_crop"]           = s.export_crop;
+        break;
+    case ChainStep::Kind::ExportShifts:
+    case ChainStep::Kind::LoadShifts:
+        o["path"] = s.path;
+        break;
+    case ChainStep::Kind::RunTTest:
+        o["first_trace"]        = s.first_trace;
+        o["trace_count"]        = s.trace_count;
+        o["use_last_alignment"] = s.use_last_alignment;
+        o["ttest_first_sample"] = static_cast<double>(s.ttest_first_sample);
+        o["ttest_n_samples"]    = static_cast<double>(s.ttest_n_samples);
+        o["ttest_byte_idx"]     = s.ttest_byte_idx;
+        o["ttest_bit_mask"]     = s.ttest_bit_mask;
+        o["ttest_abs"]          = s.ttest_abs;
+        o["tile_idx"]            = s.tile_idx;
+        o["ttest_order"]        = s.ttest_order;
+        o["ttest_integrate"]    = s.ttest_integrate;
+        o["ttest_sanity"]       = s.ttest_sanity;
+        o["ttest_show_first"]   = s.ttest_show_first;
+        o["ttest_use_patterns"] = s.ttest_use_patterns;
+        break;
+    case ChainStep::Kind::AlignPatterns: {
+        o["first_trace"]   = s.first_trace;
+        o["trace_count"]   = s.trace_count;
+        o["pattern_strip"] = s.pattern_strip;
+        QJsonArray pa;
+        for (const auto& d : s.pattern_defs) {
+            QJsonObject po;
+            po["name"]        = QString::fromStdString(d.name);
+            po["raw_start"]   = static_cast<double>(d.raw_start);
+            po["raw_end"]     = static_cast<double>(d.raw_end);
+            po["search_half"] = d.search_half;
+            po["method"]      = static_cast<int>(d.method);
+            po["peak_abs"]    = d.peak_abs;
+            po["min_corr"]    = d.min_corr;
+            po["ref_offset"]  = d.ref_offset;
+            po["ref_count"]   = d.ref_count;
+            po["refine_raw"]  = d.refine_raw;
+            pa.append(po);
+        }
+        o["patterns"] = pa;
+        break;
+    }
+    }
+    return o;
+}
+
 bool saveChain(const QString& path, const std::vector<ChainStep>& steps, QString& err) {
     QJsonArray arr;
-    for (const auto& s : steps) {
-        QJsonObject o;
-        o["kind"] = kindToStr(s.kind);
-        switch (s.kind) {
-        case ChainStep::Kind::AddTransform:
-            o["transform_type"] = s.transform_type;
-            o["i_window"]  = s.i_window;
-            o["i_stride"]  = s.i_stride;
-            o["i_hop"]     = s.i_hop;
-            o["d_overlap"] = s.d_overlap;
-            o["d_value"]   = s.d_value;
-            o["d_q"]       = s.d_q;
-            o["d_cutoff"]  = s.d_cutoff;
-            o["i_choice"]  = s.i_choice;
-            o["zero_phase"]  = s.zero_phase;
-            o["odd_only"]    = s.odd_only;
-            o["n_harmonics"] = s.n_harmonics;
-            o["phase_mode"]  = s.phase_mode;
-            o["bands"]       = s.bands;
-            o["d_period"]      = s.d_period;
-            o["period_min"]    = static_cast<double>(s.period_min);
-            o["period_max"]    = static_cast<double>(s.period_max);
-            o["d_period_corr"] = s.d_period_corr;
-            o["d_bandwidth"]   = s.d_bandwidth;
-            break;
-        case ChainStep::Kind::ClearPipeline:
-        case ChainStep::Kind::Reload:
-            break; // no parameters
-        case ChainStep::Kind::Align:
-            o["align_method"]    = s.align_method;
-            o["first_trace"]     = s.first_trace;
-            o["trace_count"]     = s.trace_count;
-            o["ref_offset"]      = s.ref_offset;
-            o["ref_count"]       = s.ref_count;
-            o["ref_first"]       = static_cast<double>(s.ref_first);
-            o["ref_len"]         = static_cast<double>(s.ref_len);
-            o["search_half"]     = s.search_half;
-            o["peak_use_abs"]    = s.peak_use_abs;
-            o["discard_enabled"] = s.discard_enabled;
-            o["min_corr"]        = s.min_corr;
-            o["output_mode"]     = s.output_mode;
-            o["align_tile_size"]    = s.align_tile_size;
-            o["align_preview_tile"] = s.align_preview_tile;
-            break;
-        case ChainStep::Kind::Export:
-            o["export_format"]      = s.export_format;
-            o["exp_first"]          = s.exp_first;
-            o["exp_count"]          = s.exp_count;
-            o["use_last_alignment"] = s.use_last_alignment;
-            o["path"]                = s.path;
-            o["tile_idx"]             = s.tile_idx;
-            o["export_crop"]           = s.export_crop;
-            break;
-        case ChainStep::Kind::ExportShifts:
-        case ChainStep::Kind::LoadShifts:
-            o["path"] = s.path;
-            break;
-        case ChainStep::Kind::RunTTest:
-            o["first_trace"]        = s.first_trace;
-            o["trace_count"]        = s.trace_count;
-            o["use_last_alignment"] = s.use_last_alignment;
-            o["ttest_first_sample"] = static_cast<double>(s.ttest_first_sample);
-            o["ttest_n_samples"]    = static_cast<double>(s.ttest_n_samples);
-            o["ttest_byte_idx"]     = s.ttest_byte_idx;
-            o["ttest_bit_mask"]     = s.ttest_bit_mask;
-            o["ttest_abs"]          = s.ttest_abs;
-            o["tile_idx"]            = s.tile_idx;
-            o["ttest_order"]        = s.ttest_order;
-            o["ttest_integrate"]    = s.ttest_integrate;
-            o["ttest_sanity"]       = s.ttest_sanity;
-            o["ttest_show_first"]   = s.ttest_show_first;
-            o["ttest_use_patterns"] = s.ttest_use_patterns;
-            break;
-        case ChainStep::Kind::AlignPatterns: {
-            o["first_trace"]   = s.first_trace;
-            o["trace_count"]   = s.trace_count;
-            o["pattern_strip"] = s.pattern_strip;
-            QJsonArray pa;
-            for (const auto& d : s.pattern_defs) {
-                QJsonObject po;
-                po["name"]        = QString::fromStdString(d.name);
-                po["raw_start"]   = static_cast<double>(d.raw_start);
-                po["raw_end"]     = static_cast<double>(d.raw_end);
-                po["search_half"] = d.search_half;
-                po["method"]      = static_cast<int>(d.method);
-                po["peak_abs"]    = d.peak_abs;
-                po["min_corr"]    = d.min_corr;
-                po["ref_offset"]  = d.ref_offset;
-                po["ref_count"]   = d.ref_count;
-                po["refine_raw"]  = d.refine_raw;
-                pa.append(po);
-            }
-            o["patterns"] = pa;
-            break;
-        }
-        }
-        arr.append(o);
-    }
+    for (const auto& s : steps) arr.append(chainStepToJson(s));
 
     QJsonObject root;
     root["version"] = 1;
@@ -412,6 +414,105 @@ bool saveChain(const QString& path, const std::vector<ChainStep>& steps, QString
     }
     f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
     f.close();
+    return true;
+}
+
+bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err) {
+    if (!kindFromStr(o.value("kind").toString(), s.kind)) {
+        err = "Unknown step kind \"" + o.value("kind").toString() + "\"";
+        return false;
+    }
+    switch (s.kind) {
+    case ChainStep::Kind::AddTransform:
+        s.transform_type = o.value("transform_type").toInt();
+        s.i_window  = o.value("i_window").toInt();
+        s.i_stride  = o.value("i_stride").toInt();
+        s.i_hop     = o.value("i_hop").toInt();
+        s.d_overlap = o.value("d_overlap").toDouble();
+        s.d_value   = o.value("d_value").toDouble();
+        s.d_q       = o.value("d_q").toDouble();
+        s.d_cutoff  = o.value("d_cutoff").toDouble();
+        s.i_choice  = o.value("i_choice").toInt();
+        s.zero_phase  = o.value("zero_phase").toBool(false);
+        s.odd_only    = o.value("odd_only").toBool(false);
+        s.n_harmonics = o.value("n_harmonics").toInt(1);
+        s.phase_mode  = o.value("phase_mode").toInt(0);
+        s.bands       = o.value("bands").toString();
+        s.d_period      = o.value("d_period").toDouble(0.0);
+        s.period_min    = static_cast<int64_t>(o.value("period_min").toDouble(8));
+        s.period_max    = static_cast<int64_t>(o.value("period_max").toDouble(100000));
+        s.d_period_corr = o.value("d_period_corr").toDouble(0.3);
+        s.d_bandwidth   = o.value("d_bandwidth").toDouble(0.0);
+        break;
+    case ChainStep::Kind::ClearPipeline:
+    case ChainStep::Kind::Reload:
+        break;
+    case ChainStep::Kind::Align:
+        s.align_method    = o.value("align_method").toInt();
+        s.first_trace     = o.value("first_trace").toInt();
+        s.trace_count     = o.value("trace_count").toInt();
+        s.ref_offset      = o.value("ref_offset").toInt();
+        s.ref_count       = o.value("ref_count").toInt(1); // pre-averaging chains: 1 trace
+        s.ref_first       = static_cast<int64_t>(o.value("ref_first").toDouble());
+        s.ref_len         = static_cast<int64_t>(o.value("ref_len").toDouble());
+        s.search_half     = o.value("search_half").toInt();
+        s.peak_use_abs    = o.value("peak_use_abs").toBool(true);
+        s.discard_enabled = o.value("discard_enabled").toBool(false);
+        s.min_corr        = o.value("min_corr").toDouble(0.5);
+        s.output_mode     = o.value("output_mode").toInt();
+        s.align_tile_size    = o.value("align_tile_size").toInt(0);
+        s.align_preview_tile = o.value("align_preview_tile").toInt(0);
+        break;
+    case ChainStep::Kind::Export:
+        s.export_format      = o.value("export_format").toInt();
+        s.exp_first           = o.value("exp_first").toInt();
+        s.exp_count            = o.value("exp_count").toInt();
+        s.use_last_alignment    = o.value("use_last_alignment").toBool(true);
+        s.path                    = o.value("path").toString();
+        s.tile_idx                 = o.value("tile_idx").toInt(-1);
+        s.export_crop               = o.value("export_crop").toBool(false);
+        break;
+    case ChainStep::Kind::ExportShifts:
+    case ChainStep::Kind::LoadShifts:
+        s.path = o.value("path").toString();
+        break;
+    case ChainStep::Kind::RunTTest:
+        s.first_trace        = o.value("first_trace").toInt();
+        s.trace_count        = o.value("trace_count").toInt();
+        s.use_last_alignment = o.value("use_last_alignment").toBool(true);
+        s.ttest_first_sample = static_cast<int64_t>(o.value("ttest_first_sample").toDouble());
+        s.ttest_n_samples    = static_cast<int64_t>(o.value("ttest_n_samples").toDouble());
+        s.ttest_byte_idx     = o.value("ttest_byte_idx").toInt();
+        s.ttest_bit_mask     = static_cast<uint8_t>(o.value("ttest_bit_mask").toInt(0xFF));
+        s.ttest_abs          = o.value("ttest_abs").toBool(false);
+        s.tile_idx           = o.value("tile_idx").toInt(-1);
+        s.ttest_order        = o.value("ttest_order").toInt(1);
+        s.ttest_integrate    = o.value("ttest_integrate").toInt(1);
+        s.ttest_sanity       = o.value("ttest_sanity").toBool(false);
+        s.ttest_show_first   = o.value("ttest_show_first").toBool(true);
+        s.ttest_use_patterns = o.value("ttest_use_patterns").toBool(false);
+        break;
+    case ChainStep::Kind::AlignPatterns:
+        s.first_trace   = o.value("first_trace").toInt();
+        s.trace_count   = o.value("trace_count").toInt();
+        s.pattern_strip = o.value("pattern_strip").toBool(true);
+        for (const auto& v : o.value("patterns").toArray()) {
+            const QJsonObject po = v.toObject();
+            PatternDef d;
+            d.name        = po.value("name").toString().toStdString();
+            d.raw_start   = static_cast<int64_t>(po.value("raw_start").toDouble());
+            d.raw_end     = static_cast<int64_t>(po.value("raw_end").toDouble());
+            d.search_half = po.value("search_half").toInt(100);
+            d.method      = static_cast<PatternDef::Method>(po.value("method").toInt(0));
+            d.peak_abs    = po.value("peak_abs").toBool(true);
+            d.min_corr    = static_cast<float>(po.value("min_corr").toDouble(-2.0));
+            d.ref_offset  = po.value("ref_offset").toInt(0);
+            d.ref_count   = po.value("ref_count").toInt(1);
+            d.refine_raw  = po.value("refine_raw").toBool(true);
+            s.pattern_defs.push_back(d);
+        }
+        break;
+    }
     return true;
 }
 
@@ -435,102 +536,10 @@ bool loadChain(const QString& path, std::vector<ChainStep>& steps, QString& err)
     std::vector<ChainStep> out;
     out.reserve(static_cast<size_t>(arr.size()));
     for (const auto& v : arr) {
-        QJsonObject o = v.toObject();
         ChainStep s;
-        if (!kindFromStr(o.value("kind").toString(), s.kind)) {
-            err = "Unknown step kind \"" + o.value("kind").toString() + "\" in:\n" + path;
+        if (!chainStepFromJson(v.toObject(), s, err)) {
+            err += " in:\n" + path;
             return false;
-        }
-        switch (s.kind) {
-        case ChainStep::Kind::AddTransform:
-            s.transform_type = o.value("transform_type").toInt();
-            s.i_window  = o.value("i_window").toInt();
-            s.i_stride  = o.value("i_stride").toInt();
-            s.i_hop     = o.value("i_hop").toInt();
-            s.d_overlap = o.value("d_overlap").toDouble();
-            s.d_value   = o.value("d_value").toDouble();
-            s.d_q       = o.value("d_q").toDouble();
-            s.d_cutoff  = o.value("d_cutoff").toDouble();
-            s.i_choice  = o.value("i_choice").toInt();
-            s.zero_phase  = o.value("zero_phase").toBool(false);
-            s.odd_only    = o.value("odd_only").toBool(false);
-            s.n_harmonics = o.value("n_harmonics").toInt(1);
-            s.phase_mode  = o.value("phase_mode").toInt(0);
-            s.bands       = o.value("bands").toString();
-            s.d_period      = o.value("d_period").toDouble(0.0);
-            s.period_min    = static_cast<int64_t>(o.value("period_min").toDouble(8));
-            s.period_max    = static_cast<int64_t>(o.value("period_max").toDouble(100000));
-            s.d_period_corr = o.value("d_period_corr").toDouble(0.3);
-            s.d_bandwidth   = o.value("d_bandwidth").toDouble(0.0);
-            break;
-        case ChainStep::Kind::ClearPipeline:
-        case ChainStep::Kind::Reload:
-            break;
-        case ChainStep::Kind::Align:
-            s.align_method    = o.value("align_method").toInt();
-            s.first_trace     = o.value("first_trace").toInt();
-            s.trace_count     = o.value("trace_count").toInt();
-            s.ref_offset      = o.value("ref_offset").toInt();
-            s.ref_count       = o.value("ref_count").toInt(1); // pre-averaging chains: 1 trace
-            s.ref_first       = static_cast<int64_t>(o.value("ref_first").toDouble());
-            s.ref_len         = static_cast<int64_t>(o.value("ref_len").toDouble());
-            s.search_half     = o.value("search_half").toInt();
-            s.peak_use_abs    = o.value("peak_use_abs").toBool(true);
-            s.discard_enabled = o.value("discard_enabled").toBool(false);
-            s.min_corr        = o.value("min_corr").toDouble(0.5);
-            s.output_mode     = o.value("output_mode").toInt();
-            s.align_tile_size    = o.value("align_tile_size").toInt(0);
-            s.align_preview_tile = o.value("align_preview_tile").toInt(0);
-            break;
-        case ChainStep::Kind::Export:
-            s.export_format      = o.value("export_format").toInt();
-            s.exp_first           = o.value("exp_first").toInt();
-            s.exp_count            = o.value("exp_count").toInt();
-            s.use_last_alignment    = o.value("use_last_alignment").toBool(true);
-            s.path                    = o.value("path").toString();
-            s.tile_idx                 = o.value("tile_idx").toInt(-1);
-            s.export_crop               = o.value("export_crop").toBool(false);
-            break;
-        case ChainStep::Kind::ExportShifts:
-        case ChainStep::Kind::LoadShifts:
-            s.path = o.value("path").toString();
-            break;
-        case ChainStep::Kind::RunTTest:
-            s.first_trace        = o.value("first_trace").toInt();
-            s.trace_count        = o.value("trace_count").toInt();
-            s.use_last_alignment = o.value("use_last_alignment").toBool(true);
-            s.ttest_first_sample = static_cast<int64_t>(o.value("ttest_first_sample").toDouble());
-            s.ttest_n_samples    = static_cast<int64_t>(o.value("ttest_n_samples").toDouble());
-            s.ttest_byte_idx     = o.value("ttest_byte_idx").toInt();
-            s.ttest_bit_mask     = static_cast<uint8_t>(o.value("ttest_bit_mask").toInt(0xFF));
-            s.ttest_abs          = o.value("ttest_abs").toBool(false);
-            s.tile_idx           = o.value("tile_idx").toInt(-1);
-            s.ttest_order        = o.value("ttest_order").toInt(1);
-            s.ttest_integrate    = o.value("ttest_integrate").toInt(1);
-            s.ttest_sanity       = o.value("ttest_sanity").toBool(false);
-            s.ttest_show_first   = o.value("ttest_show_first").toBool(true);
-            s.ttest_use_patterns = o.value("ttest_use_patterns").toBool(false);
-            break;
-        case ChainStep::Kind::AlignPatterns:
-            s.first_trace   = o.value("first_trace").toInt();
-            s.trace_count   = o.value("trace_count").toInt();
-            s.pattern_strip = o.value("pattern_strip").toBool(true);
-            for (const auto& v : o.value("patterns").toArray()) {
-                const QJsonObject po = v.toObject();
-                PatternDef d;
-                d.name        = po.value("name").toString().toStdString();
-                d.raw_start   = static_cast<int64_t>(po.value("raw_start").toDouble());
-                d.raw_end     = static_cast<int64_t>(po.value("raw_end").toDouble());
-                d.search_half = po.value("search_half").toInt(100);
-                d.method      = static_cast<PatternDef::Method>(po.value("method").toInt(0));
-                d.peak_abs    = po.value("peak_abs").toBool(true);
-                d.min_corr    = static_cast<float>(po.value("min_corr").toDouble(-2.0));
-                d.ref_offset  = po.value("ref_offset").toInt(0);
-                d.ref_count   = po.value("ref_count").toInt(1);
-                d.refine_raw  = po.value("refine_raw").toBool(true);
-                s.pattern_defs.push_back(d);
-            }
-            break;
         }
         out.push_back(s);
     }
