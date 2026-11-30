@@ -631,7 +631,7 @@ TEST(TrsFile, ClosingForgetsAttachedData) {
 
 TEST(TrsFile, ParameterMapIsWrittenAsTheHeaderReadsIt) {
     std::map<std::string, TrsTraceParam> params;
-    TrsTraceParam lam;  lam.offset = 8;  lam.length = 32; lam.count = 32; lam.type = TrsParamType::BYTE;
+    TrsTraceParam lam;  lam.offset = 8;  lam.length = 32; lam.count = 32; lam.type = TrsParamType::BYTE; lam.is_unsigned = true;
     TrsTraceParam when; when.offset = 0; when.length = 8; when.count = 1; when.type = TrsParamType::DOUBLE;
     params["lam"] = lam;
     params["t_unix"] = when;

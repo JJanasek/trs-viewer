@@ -50,7 +50,26 @@ QJsonObject statsIdentity(const PoiStep& step, const Dataset& ds, const Variable
     m["samples"] = static_cast<double>(ds.L);
     m["pipeline"] = pipelineJson(step.data.chain);
     m["shifts"] = !step.data.shifts.empty();
+    m["shift_source"] = QString::fromStdString(ds.shift_source);
     return m;
+}
+
+// The labels' memory (classes and a copy while packing), before building them.
+bool labelsFit(const std::vector<std::string>& targets, const Dataset& ds, int64_t budget, std::string& err) {
+    VariableSet probe;
+    std::string e;
+    if (!describeVariables(targets, ds.file->header(), probe, e)) return true;   // python: known only once built
+    const int64_t need = static_cast<int64_t>(ds.traces.size()) * static_cast<int64_t>(probe.vars.size()) * 2 * 2;
+    if (need > budget) {
+        err = "The labels of " + std::to_string(ds.traces.size()) + " traces × " + std::to_string(probe.vars.size())
+            + " variables need " + formatBytes(need) + ", more than the memory budget of " + formatBytes(budget) + ".";
+        return false;
+    }
+    return true;
+}
+
+void logDrops(const Log& log, const DropCounts& d) {
+    if (d.total()) log("left out while reading: " + d.describe());
 }
 
 std::string fmt(const char* f, double a, double b = 0, double c = 0) {
@@ -69,10 +88,11 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
     if (step.targets.empty()) { err = "Give at least one --target."; return false; }
     Dataset ds;
     if (!openDataset(step.data, ds, err)) return false;
+    const int64_t budget = memBudget(rs);
+    if (!labelsFit(step.targets, ds, budget, err)) return false;
     VariableSet vs;
     if (!buildVariables(step.targets, *ds.file, ds.traces, vs, err)) return false;
 
-    const int64_t budget = memBudget(rs);
     const int64_t need = ClassStats::bytes(vs.vars, ds.L);
     log("traces " + std::to_string(ds.traces.size()) + ", samples " + std::to_string(ds.L)
         + ", variables " + std::to_string(vs.vars.size()) + ", statistics " + formatBytes(need)
@@ -88,14 +108,16 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
 
     const QJsonObject ident = statsIdentity(step, ds, vs);
     ClassStats st(vs.vars, ds.L);
+    DropCounts drops;
     if (!accumulate(ds, vs, st, budget - need,
-                    [&](int64_t d, int64_t t) { return !progress || progress("reading traces", d, t); }, err))
+                    [&](int64_t d, int64_t t) { return !progress || progress("reading traces", d, t); }, drops, err))
         return false;
+    logDrops(log, drops);
     if (!step.stats_in.empty()) {
         ClassStats old;
         QJsonObject old_meta;
         if (!loadStats(step.stats_in, old, old_meta, err)) return false;
-        for (const char* key : {"variables", "first_sample", "raw_ns", "samples", "pipeline", "shifts"})
+        for (const char* key : {"variables", "first_sample", "raw_ns", "samples", "pipeline", "shifts", "shift_source"})
             if (old_meta.value(key) != ident.value(key)) {
                 err = step.stats_in + ": made with a different " + key + " than this run.";
                 return false;
@@ -165,14 +187,30 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
 
 }  // namespace ta
 
+
 namespace ta {
 
 namespace {
 
-// The rows of a block, gathered at the given window indices.
 void gather(const float* row, const std::vector<int32_t>& idx, std::vector<float>& out) {
     out.resize(idx.size());
     for (size_t i = 0; i < idx.size(); i++) out[i] = row[idx[i]];
+}
+
+// The model's pipeline, from its Chain steps.
+bool modelPipeline(const QJsonObject& mm, std::vector<std::shared_ptr<ITransform>>& out, std::string& err) {
+    out.clear();
+    for (const QJsonValue& j : mm.value("pipeline").toArray()) {
+        ChainStep s;
+        QString qerr;
+        if (!chainStepFromJson(j.toObject(), s, qerr)) { err = "model pipeline: " + qerr.toStdString(); return false; }
+        if (s.kind == ChainStep::Kind::ClearPipeline) { out.clear(); continue; }
+        if (s.kind != ChainStep::Kind::AddTransform) continue;
+        auto t = buildTransformFromStep(s);
+        if (!t) { err = "model pipeline: a transform this build doesn't know"; return false; }
+        out.push_back(std::move(t));
+    }
+    return true;
 }
 
 }  // namespace
@@ -186,11 +224,18 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     if (step.model.empty()) { err = "Give --model, the file to write."; return false; }
     Dataset ds;
     if (!openDataset(step.data, ds, err)) return false;
+    const int64_t budget = memBudget(rs);
+    if (!labelsFit(step.targets, ds, budget, err)) return false;
     VariableSet vs;
     if (!buildVariables(step.targets, *ds.file, ds.traces, vs, err)) return false;
     const size_t V = vs.vars.size();
-    const int64_t budget = memBudget(rs);
     const int64_t n = static_cast<int64_t>(ds.traces.size());
+    if (step.linear)
+        for (const Variable& v : vs.vars)
+            if (!v.numeric) {
+                err = v.name + ": a linear model needs values (bits, byte, lowK, value targets); HW and Python classes have none";
+                return false;
+            }
     if (step.null_seed >= 0) {
         // Labels of other traces: whatever the model then "learns" is chance.
         std::vector<int32_t> perm(static_cast<size_t>(n));
@@ -203,9 +248,11 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         vs.classes.swap(shuffled);
         log("null control: labels shuffled (seed " + std::to_string(step.null_seed) + ")");
     }
+    DropCounts drops;
 
     // Pass 1: statistics → each variable's points.
     std::vector<std::vector<int32_t>> pois(V);
+    int auto_pre_k = 0;
     if (step.linear) {
         if (step.fit.reduce != Reduce::Samples) { err = "a linear model works on the points themselves (--reduce samples)"; return false; }
         if (step.poi_given && step.poi != PoiMethod::R2) { err = "a linear model picks its points by R² (--poi r2)"; return false; }
@@ -219,7 +266,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         }
         LinearStats st(vs.vars, step.basis, step.basis_bits, ds.L);
         if (!accumulateLinear(ds, vs, st, budget - need,
-                              [&](int64_t d, int64_t t) { return !progress || progress("pass 1 (regression)", d, t); }, err))
+                              [&](int64_t d, int64_t t) { return !progress || progress("pass 1 (regression)", d, t); }, drops, err))
             return false;
         for (size_t v = 0; v < V; v++) pois[v] = topK(st.r2(v), step.k, step.min_dist);
     } else {
@@ -233,13 +280,15 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         }
         ClassStats st(vs.vars, ds.L);
         if (!accumulate(ds, vs, st, budget - need,
-                        [&](int64_t d, int64_t t) { return !progress || progress("pass 1 (statistics)", d, t); }, err))
+                        [&](int64_t d, int64_t t) { return !progress || progress("pass 1 (statistics)", d, t); }, drops, err))
             return false;
         for (size_t v = 0; v < V; v++) {
             int P = step.k;
             if (step.fit.reduce != Reduce::Samples) {
-                P = step.pre_k > 0 ? step.pre_k
-                                   : std::max(step.k, static_cast<int>(std::min<int64_t>(100, n / (4 * vs.vars[v].n_classes))));
+                // Enough degrees of freedom for a P×P scatter: about 10 traces per point.
+                const int64_t dof = st.total() - vs.vars[v].n_classes;
+                P = step.pre_k > 0 ? step.pre_k : static_cast<int>(std::clamp<int64_t>(dof / 10, step.k, 200));
+                auto_pre_k = std::max(auto_pre_k, step.pre_k > 0 ? 0 : P);
             }
             std::vector<float> s;
             if (!scoreVariable(st, v, step.poi, step.fit.min_class_count, vs.vars[v].class_value, s, err)) {
@@ -248,6 +297,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
             }
             pois[v] = topK(s, P, step.min_dist);
         }
+        if (auto_pre_k) log("pre-k (points before " + std::string(reduceName(step.fit.reduce)) + "): " + std::to_string(auto_pre_k));
     }
 
     // Pass 2: class sums and scatter at the points → templates.
@@ -257,9 +307,11 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         return false;
     }
     PoiGram gram(vs.vars, pois);
+    DropCounts drops2;
     if (!accumulatePois(ds, vs, gram, budget - need2,
-                        [&](int64_t d, int64_t t) { return !progress || progress("pass 2 (templates)", d, t); }, err))
+                        [&](int64_t d, int64_t t) { return !progress || progress("pass 2 (templates)", d, t); }, drops2, err))
         return false;
+    logDrops(log, drops);
     ModelFile mf;
     mf.vars = vs.vars;
     mf.templates.resize(V);
@@ -276,10 +328,17 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         else why[vi] = e;
     }
     int fitted = 0, jitter = 0;
+    std::map<std::string, int> notes;
     for (size_t v = 0; v < V; v++) {
-        if (mf.fitted[v]) { fitted++; if (mf.templates[v].jitter_steps) jitter++; }
-        else log("  not templated: " + vs.vars[v].name + " (" + why[v] + ")");
+        if (mf.fitted[v]) {
+            fitted++;
+            if (mf.templates[v].jitter_steps) jitter++;
+            if (!mf.templates[v].note.empty()) notes[mf.templates[v].note]++;
+        } else {
+            log("  not templated: " + vs.vars[v].name + " (" + why[v] + ")");
+        }
     }
+    for (const auto& [note, count] : notes) log("  " + std::to_string(count) + " variables: " + note);
     log("templates: " + std::to_string(fitted) + " of " + std::to_string(V) + " variables"
         + (jitter ? ", " + std::to_string(jitter) + " needed a nudge to the covariance" : ""));
     if (fitted == 0) { err = "No variable could be templated."; return false; }
@@ -291,6 +350,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     meta["samples"] = static_cast<double>(ds.L);
     meta["pipeline"] = pipelineJson(step.data.chain);
     meta["shifts"] = !step.data.shifts.empty();
+    meta["shift_source"] = QString::fromStdString(ds.shift_source);
     meta["model_kind"] = step.linear ? "linear" : "gaussian_pooled";
     if (step.linear) {
         meta["basis"] = basisName(step.basis);
@@ -300,15 +360,17 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     poi["method"] = step.linear ? "r2" : poiMethodName(step.poi);
     poi["k"] = step.k;
     poi["min_dist"] = step.min_dist;
-    poi["pre_k"] = step.pre_k;
+    poi["pre_k"] = step.pre_k > 0 ? step.pre_k : auto_pre_k;
     meta["poi"] = poi;
     QJsonObject fit;
     fit["reduce"] = reduceName(step.fit.reduce);
     fit["dims"] = step.fit.dims;
     fit["shrink"] = QString::fromStdString(step.fit.shrink);
     fit["ridge"] = step.fit.ridge;
+    fit["beta_ridge"] = step.fit.beta_ridge;
     fit["prior"] = QString::fromStdString(step.fit.prior);
     fit["min_class_count"] = step.fit.min_class_count;
+    fit["missing"] = QString::fromStdString(step.fit.missing);
     meta["fit"] = fit;
     QJsonObject prof;
     prof["files"] = strings(step.data.files);
@@ -317,9 +379,11 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     prof["split_file"] = QString::fromStdString(step.data.split_file);
     prof["require"] = QString::fromStdString(step.data.require);
     prof["n"] = static_cast<double>(n);
+    prof["dropped"] = QString::fromStdString(drops.describe());
     prof["null_labels"] = static_cast<double>(step.null_seed);
     meta["profile"] = prof;
     mf.meta = meta;
+    mf.profile_traces = ds.traces;
     return saveModel(step.model, mf, err);
 }
 
@@ -338,31 +402,39 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
     const int64_t m_L = static_cast<int64_t>(mm.value("samples").toDouble());
 
     DataSpec spec = step.data;
-    if (!spec.chain.empty()) log("note: the pipeline comes from the model; --chain is ignored");
-    spec.chain.clear();
+    if (!spec.chain.empty()) { err = "the pipeline comes from the model; leave --chain out"; return false; }
     if (spec.window.empty()) spec.window = std::to_string(m_first) + ":" + std::to_string(m_first + m_raw);
-    Dataset ds;
-    if (!openDataset(spec, ds, err)) return false;
-    // The model's pipeline, rebuilt from its Chain steps.
-    ds.pipeline.clear();
-    for (const QJsonValue& j : mm.value("pipeline").toArray()) {
-        ChainStep s;
-        QString qerr;
-        if (!chainStepFromJson(j.toObject(), s, qerr)) { err = "model pipeline: " + qerr.toStdString(); return false; }
-        if (s.kind == ChainStep::Kind::ClearPipeline) { ds.pipeline.clear(); continue; }
-        if (s.kind != ChainStep::Kind::AddTransform) continue;
-        auto t = buildTransformFromStep(s);
-        if (!t) { err = "model pipeline: a transform this build doesn't know"; return false; }
-        ds.pipeline.push_back(std::move(t));
-    }
-    ds.L = processedLength(ds.pipeline, ds.raw_ns);
-    if (ds.raw_ns != m_raw || ds.L != m_L) {
-        err = "The window has " + std::to_string(ds.L) + " samples after the pipeline; the model was made on "
-            + std::to_string(m_L) + ". Use the model's window (leave --window out).";
+    if (mm.value("shifts").toBool() && spec.shifts.empty() && !step.allow_unaligned) {
+        err = "the model was profiled on aligned traces (" + mm.value("shift_source").toString().toStdString()
+            + "); give these traces' --shifts (or --allow-unaligned)";
         return false;
     }
-    if (mm.value("shifts").toBool() && spec.shifts.empty())
-        log("warning: the model was profiled on aligned traces, but no --shifts were given for these");
+    Dataset ds;
+    if (!openDataset(spec, ds, err)) return false;
+    if (!modelPipeline(mm, ds.pipeline, err)) return false;
+    ds.L = processedLength(ds.pipeline, ds.raw_ns);
+    if (ds.first_sample != m_first || ds.raw_ns != m_raw || ds.L != m_L) {
+        err = "the window " + std::to_string(ds.first_sample) + ":" + std::to_string(ds.first_sample + ds.raw_ns)
+            + " isn't the model's " + std::to_string(m_first) + ":" + std::to_string(m_first + m_raw)
+            + "; leave --window out";
+        return false;
+    }
+    // The model's own traces would score far too well.
+    if (!mf.profile_traces.empty() && !step.allow_overlap) {
+        QStringList pf, af;
+        for (const QJsonValue& v : mm.value("profile").toObject().value("files").toArray()) pf << v.toString();
+        for (const std::string& f : spec.files) af << QString::fromStdString(f);
+        if (pf == af) {
+            std::vector<uint8_t> used(static_cast<size_t>(ds.file->header().num_traces), 0);
+            for (int32_t t : mf.profile_traces) if (t >= 0 && t < ds.file->header().num_traces) used[static_cast<size_t>(t)] = 1;
+            int64_t overlap = 0;
+            for (int32_t t : ds.traces) overlap += used[static_cast<size_t>(t)];
+            if (overlap) {
+                err = std::to_string(overlap) + " of these traces were used to fit the model; pick others (or --allow-overlap)";
+                return false;
+            }
+        }
+    }
 
     const size_t V = mf.vars.size();
     int32_t Cmax = 1;
@@ -370,11 +442,10 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
     for (const Variable& v : mf.vars) { Cmax = std::max(Cmax, v.n_classes); binary = binary && v.n_classes == 2; }
     if (step.format == "llr" && !binary) { err = "--format llr needs two-class variables only"; return false; }
     const int64_t n = static_cast<int64_t>(ds.traces.size());
-    // Dense formats keep every class; topk only the K best per variable.
     const bool topk = step.format == "topk";
     const int K = topk ? std::min(step.topk, Cmax) : 0;
-    const int64_t per = topk ? int64_t(K) * 6 : int64_t(Cmax) * (step.format == "prob" ? 8 : 4);
-    const int64_t out_bytes = n * static_cast<int64_t>(V) * (per + 8);
+    const int64_t per = topk ? int64_t(K) * 8 + 4 : int64_t(Cmax) * (step.format == "prob" ? 12 : 4);
+    const int64_t out_bytes = n * static_cast<int64_t>(V) * (per + 12);
     const int64_t budget = memBudget(rs);
     if (out_bytes > budget) {
         err = "The posteriors need " + formatBytes(out_bytes) + ", more than the memory budget of " + formatBytes(budget)
@@ -382,138 +453,137 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
         return false;
     }
 
-    // The true classes, if these traces carry the labels.
+    Posteriors P;
+    P.kind = topk ? "topk" : step.format;
+    P.n = n;
+    P.V = static_cast<int64_t>(V);
+    P.C = Cmax;
+    P.K = K;
+    for (const Variable& v : mf.vars) P.n_classes.push_back(v.n_classes);
+    P.truth.assign(static_cast<size_t>(n) * V, -1);
+    P.truth_rank.assign(P.truth.size(), -1);
+    P.truth_logp.assign(P.truth.size(), 0.0f);
+    P.valid.assign(static_cast<size_t>(n), 0);
+    P.traces = ds.traces;
+    P.log_prior.assign(V * static_cast<size_t>(Cmax), -std::numeric_limits<double>::infinity());
+    for (size_t v = 0; v < V; v++) {
+        P.fitted.push_back(mf.fitted[v]);
+        for (int32_t c = 0; c < mf.vars[v].n_classes; c++)
+            P.log_prior[v * static_cast<size_t>(Cmax) + static_cast<size_t>(c)] =
+                mf.fitted[v] ? mf.templates[v].log_prior(c) : -std::log(static_cast<double>(mf.vars[v].n_classes));
+    }
+
+    // The true classes, if these traces carry the labels; matched by name and size.
     std::vector<std::string> targets;
     for (const QJsonValue& t : mm.value("targets").toArray()) targets.push_back(t.toString().toStdString());
     VariableSet truth;
     std::string terr;
-    const bool have_truth = buildVariables(targets, *ds.file, ds.traces, truth, terr) && truth.vars.size() == V;
-    std::vector<int32_t> truth_out(static_cast<size_t>(n) * V, -1);
-    if (have_truth)
-        for (size_t i = 0; i < truth.classes.size(); i++)
-            truth_out[i] = truth.classes[i] == kUnknownClass ? -1 : truth.classes[i];
-
-    std::vector<float> logp;                // dense: n × V × Cmax
-    std::vector<int32_t> top_idx;           // topk: n × V × K
-    std::vector<uint16_t> top_val;          // topk: probabilities as float16
-    if (topk) { top_idx.assign(static_cast<size_t>(n) * V * K, -1); top_val.assign(top_idx.size(), 0); }
-    else logp.assign(static_cast<size_t>(n) * V * static_cast<size_t>(Cmax), -std::numeric_limits<float>::infinity());
-    // For the summary: per trace and variable, whether the best class is the
-    // truth and log p(truth).
-    std::vector<uint8_t> hit(static_cast<size_t>(n) * V, 0);
-    std::vector<float> lp_true(static_cast<size_t>(n) * V, 0.0f);
-    auto toHalf = [](float f) -> uint16_t {
-        uint32_t x;
-        std::memcpy(&x, &f, 4);
-        const uint32_t sign = (x >> 16) & 0x8000;
-        const int32_t e = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
-        if (e <= 0) return static_cast<uint16_t>(sign);   // tiny: 0
-        if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00);
-        return static_cast<uint16_t>(sign | (e << 10) | ((x >> 13) & 0x3FF));
-    };
-    const int64_t L = ds.L;
-    const int64_t block = std::clamp<int64_t>((budget - out_bytes) / std::max<int64_t>(1, L * 4 * 2), 16, 4096);
-    std::vector<float> buf;
-    for (int64_t b0 = 0; b0 < n; b0 += block) {
-        const int64_t nb = std::min(block, n - b0);
-        buf.assign(static_cast<size_t>(nb * L), 0.0f);
-        const std::vector<int32_t> slice(ds.traces.begin() + b0, ds.traces.begin() + b0 + nb);
-        if (!loadSampleBlock(ds.file.get(), ds.pipeline, 0, slice, ds.shifts, ds.first_sample, ds.raw_ns, L, 0, L,
-                             buf.data(), [&](int64_t d) { return !progress || progress("scoring", b0 + d, n); })) {
-            err = "Cancelled.";
-            return false;
-        }
-        #pragma omp parallel for schedule(dynamic)
-        for (int64_t i = 0; i < nb; i++) {
-            std::vector<float> x;
-            std::vector<double> lp(static_cast<size_t>(Cmax));
-            std::vector<int32_t> order;
-            const size_t t = static_cast<size_t>(b0 + i);
-            for (size_t v = 0; v < V; v++) {
-                const int32_t C = mf.vars[v].n_classes;
-                if (mf.fitted[v]) {
-                    gather(buf.data() + i * L, mf.templates[v].pois, x);
-                    mf.templates[v].score(x.data(), lp.data());
-                } else {   // no template: the prior's ignorance
-                    for (int32_t c = 0; c < C; c++) lp[static_cast<size_t>(c)] = -std::log(static_cast<double>(C));
-                }
-                const size_t at = t * V + v;
-                const int32_t y = truth_out[at];
-                if (y >= 0) {
-                    lp_true[at] = static_cast<float>(lp[static_cast<size_t>(y)]);
-                    hit[at] = std::max_element(lp.begin(), lp.begin() + C) - lp.begin() == y;
-                }
-                if (topk) {
-                    order.resize(static_cast<size_t>(C));
-                    for (int32_t c = 0; c < C; c++) order[static_cast<size_t>(c)] = c;
-                    const int k = std::min(K, C);
-                    std::partial_sort(order.begin(), order.begin() + k, order.end(),
-                                      [&](int32_t a, int32_t b) { return lp[static_cast<size_t>(a)] > lp[static_cast<size_t>(b)]; });
-                    for (int j = 0; j < k; j++) {
-                        top_idx[at * static_cast<size_t>(K) + static_cast<size_t>(j)] = order[static_cast<size_t>(j)];
-                        top_val[at * static_cast<size_t>(K) + static_cast<size_t>(j)] =
-                            toHalf(static_cast<float>(std::exp(lp[static_cast<size_t>(order[static_cast<size_t>(j)])])));
-                    }
-                } else {
-                    float* dst = logp.data() + at * static_cast<size_t>(Cmax);
-                    for (int32_t c = 0; c < C; c++) dst[c] = static_cast<float>(lp[static_cast<size_t>(c)]);
-                }
+    bool have_truth = buildVariables(targets, *ds.file, ds.traces, truth, terr) && truth.vars.size() == V;
+    if (!have_truth && !terr.empty()) log("no true classes: " + terr);
+    int64_t out_of_range = 0;
+    if (have_truth) {
+        for (size_t v = 0; v < V; v++)
+            if (truth.vars[v].name != mf.vars[v].name) { have_truth = false; log("no true classes: the variables differ from the model's"); break; }
+        if (have_truth)
+            for (size_t i = 0; i < truth.classes.size(); i++) {
+                const uint16_t c = truth.classes[i];
+                if (c == kUnknownClass) continue;
+                if (c >= mf.vars[i % V].n_classes) { out_of_range++; continue; }
+                P.truth[i] = c;
             }
-        }
+        if (out_of_range) log("warning: " + std::to_string(out_of_range) + " true classes are outside the model's classes (left unknown)");
     }
-
-    NpzEntries e;
-    const int64_t Vi = static_cast<int64_t>(V);
-    if (step.format == "logpmf") {
-        e.push_back({"logp.npy", buildNpyBytesND("<f4", {n, Vi, Cmax}, logp.data(), logp.size() * 4)});
-    } else if (topk) {
-        if (Cmax <= 32767) {
-            std::vector<int16_t> idx16(top_idx.begin(), top_idx.end());
-            e.push_back({"idx.npy", buildNpyBytesND("<i2", {n, Vi, K}, idx16.data(), idx16.size() * 2)});
-        } else {
-            e.push_back({"idx.npy", buildNpyBytesND("<i4", {n, Vi, K}, top_idx.data(), top_idx.size() * 4)});
-        }
-        e.push_back({"val.npy", buildNpyBytesND("<f2", {n, Vi, K}, top_val.data(), top_val.size() * 2)});
-    } else if (step.format == "prob") {
-        std::vector<double> p(logp.size());
-        for (size_t i = 0; i < p.size(); i++) p[i] = std::exp(static_cast<double>(logp[i]));
-        e.push_back({"prob.npy", buildNpyBytesND("<f8", {n, Vi, Cmax}, p.data(), p.size() * 8)});
+    if (topk) {
+        P.idx.assign(static_cast<size_t>(n) * V * static_cast<size_t>(K), -1);
+        P.top_logp.assign(P.idx.size(), -std::numeric_limits<float>::infinity());
+        P.log_rest.assign(static_cast<size_t>(n) * V, -std::numeric_limits<float>::infinity());
     } else {
-        std::vector<float> llr(static_cast<size_t>(n) * V);
-        for (size_t i = 0; i < llr.size(); i++) llr[i] = logp[i * 2 + 1] - logp[i * 2];
-        e.push_back({"llr.npy", buildNpyBytesND("<f4", {n, Vi}, llr.data(), llr.size() * 4)});
+        P.logp.assign(static_cast<size_t>(n) * V * static_cast<size_t>(Cmax), -std::numeric_limits<float>::infinity());
     }
-    e.push_back({"truth.npy", buildNpyBytesND("<i4", {n, Vi}, truth_out.data(), truth_out.size() * 4)});
-    {
-        std::vector<double> lp(V * static_cast<size_t>(Cmax), -std::numeric_limits<double>::infinity());
-        for (size_t v = 0; v < V; v++) {
-            const int32_t C = mf.vars[v].n_classes;
-            for (int32_t c = 0; c < C; c++)
-                lp[v * static_cast<size_t>(Cmax) + static_cast<size_t>(c)] =
-                    mf.fitted[v] ? mf.templates[v].log_prior(c) : -std::log(static_cast<double>(C));
+    // Rows of traces that can't be read stay the prior (and invalid).
+    auto writeRow = [&](size_t t, size_t v, const double* lp) {
+        const int32_t C = mf.vars[v].n_classes;
+        const size_t at = t * V + v;
+        const int32_t y = P.truth[at];
+        if (y >= 0) {
+            const double py = lp[y];
+            double above = 0, ties = 0;
+            for (int32_t c = 0; c < C; c++) {
+                if (c == y) continue;
+                if (lp[c] > py) above++;
+                else if (lp[c] == py) ties++;
+            }
+            P.truth_rank[at] = static_cast<int32_t>(above + std::floor(ties / 2));
+            P.truth_logp[at] = static_cast<float>(py);
         }
-        e.push_back({"log_prior.npy", buildNpyBytesND("<f8", {Vi, Cmax}, lp.data(), lp.size() * 8)});
-        std::vector<int32_t> fitted(mf.fitted.begin(), mf.fitted.end());
-        e.push_back({"fitted.npy", buildNpyBytesND("<i4", {Vi}, fitted.data(), fitted.size() * 4)});
+        if (!topk) {
+            float* dst = P.logp.data() + at * static_cast<size_t>(Cmax);
+            for (int32_t c = 0; c < C; c++) dst[c] = static_cast<float>(lp[c]);
+            return;
+        }
+        std::vector<int32_t> order(static_cast<size_t>(C));
+        for (int32_t c = 0; c < C; c++) order[static_cast<size_t>(c)] = c;
+        const int k = std::min(K, C);
+        std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                          [&](int32_t a, int32_t b) { return lp[a] > lp[b]; });
+        double kept = 0;
+        for (int j = 0; j < k; j++) {
+            const int32_t c = order[static_cast<size_t>(j)];
+            P.idx[at * static_cast<size_t>(K) + static_cast<size_t>(j)] = c;
+            P.top_logp[at * static_cast<size_t>(K) + static_cast<size_t>(j)] = static_cast<float>(lp[c]);
+            if (std::isfinite(lp[c])) kept += std::exp(lp[c]);
+        }
+        P.log_rest[at] = static_cast<float>(kept < 1 ? std::log1p(-std::min(kept, 1.0)) : -std::numeric_limits<double>::infinity());
+    };
+    {
+        std::vector<double> lp(static_cast<size_t>(Cmax));
+        for (int64_t t = 0; t < n; t++)
+            for (size_t v = 0; v < V; v++) {
+                for (int32_t c = 0; c < mf.vars[v].n_classes; c++) lp[static_cast<size_t>(c)] = P.log_prior[v * static_cast<size_t>(Cmax) + static_cast<size_t>(c)];
+                writeRow(static_cast<size_t>(t), v, lp.data());
+            }
     }
-    e.push_back({"traces.npy", buildNpyBytesND("<i4", {n}, ds.traces.data(), ds.traces.size() * 4)});
+    std::vector<int64_t> pos(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; i++) pos[static_cast<size_t>(i)] = i;
+    DropCounts drops;
+    if (!streamRows(ds, pos, budget - out_bytes,
+                    [&](int64_t d, int64_t t) { return !progress || progress("scoring", d, t); },
+                    [&](const float* x, int64_t nb, const int64_t* at) {
+                        #pragma omp parallel for schedule(dynamic)
+                        for (int64_t i = 0; i < nb; i++) {
+                            std::vector<float> g;
+                            std::vector<double> lp(static_cast<size_t>(Cmax));
+                            const size_t t = static_cast<size_t>(at[i]);
+                            for (size_t v = 0; v < V; v++) {
+                                if (!mf.fitted[v]) continue;   // keeps the prior's row
+                                gather(x + i * ds.L, mf.templates[v].pois, g);
+                                mf.templates[v].score(g.data(), lp.data());
+                                writeRow(t, v, lp.data());
+                            }
+                            P.valid[t] = 1;
+                        }
+                        return true;
+                    },
+                    drops, err))
+        return false;
+    logDrops(log, drops);
+
     QJsonObject meta;
-    meta["format"] = "trs-ta-posteriors";
-    meta["version"] = 1;
-    meta["kind"] = QString::fromStdString(step.format);
-    if (topk) meta["topk"] = K;
     meta["model"] = QString::fromStdString(step.model);
+    meta["model_kind"] = mm.value("model_kind");
     meta["variables"] = mm.value("variables");
     meta["targets"] = mm.value("targets");
+    meta["evidence"] = "posterior";   // logp includes the model's log_prior
     QJsonObject att;
     att["files"] = strings(spec.files);
     att["traces"] = QString::fromStdString(spec.traces);
     att["shuffle"] = static_cast<double>(spec.shuffle_seed);
-    att["shifts"] = QString::fromStdString(spec.shifts);
+    att["shifts"] = QString::fromStdString(ds.shift_source);
     att["n"] = static_cast<double>(n);
+    att["dropped"] = QString::fromStdString(drops.describe());
     meta["attack"] = att;
-    addMeta(e, meta);
-    if (!writeNpz(step.out, e, err)) return false;
+    P.meta = meta;
+    if (!writePosteriors(step.out, P, err)) return false;
 
     if (!have_truth) {
         log("scored " + std::to_string(n) + " traces (no labels to check against)");
@@ -529,9 +599,9 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
         double lps = 0;
         for (int64_t t = 0; t < n; t++) {
             const size_t at = static_cast<size_t>(t) * V + v;
-            if (truth_out[at] < 0) continue;
-            ok += hit[at];
-            lps += std::max(-30.0, static_cast<double>(lp_true[at])) / std::log(2.0);
+            if (P.truth[at] < 0 || !P.valid[static_cast<size_t>(t)]) continue;
+            ok += P.truth_rank[at] == 0;
+            lps += std::max(-30.0, static_cast<double>(P.truth_logp[at])) / std::log(2.0);
             k++;
         }
         if (!k) continue;
@@ -553,75 +623,66 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
 
 namespace ta {
 
+namespace {
+
+std::vector<std::string> variableNames(const Posteriors& P) {
+    std::vector<std::string> names;
+    const QJsonArray vars = P.meta.value("variables").toArray();
+    for (int64_t v = 0; v < P.V; v++)
+        names.push_back(v < vars.size() ? vars[static_cast<int>(v)].toObject().value("name").toString().toStdString()
+                                        : "v" + std::to_string(v));
+    return names;
+}
+
+std::vector<double> priorOf(const Posteriors& P, int64_t v) {
+    const int32_t C = P.n_classes[static_cast<size_t>(v)];
+    if (static_cast<int64_t>(P.log_prior.size()) >= (v + 1) * P.C)
+        return std::vector<double>(P.log_prior.begin() + v * P.C, P.log_prior.begin() + v * P.C + C);
+    return std::vector<double>(static_cast<size_t>(C), -std::log(static_cast<double>(C)));
+}
+
+}  // namespace
+
 bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                  std::string& err) {
+    (void)rs;
     if (step.posteriors.empty()) { err = "Give --posteriors (from ta attack)."; return false; }
-    NpzFile f;
-    if (!readNpz(step.posteriors, f, err)) return false;
-    if (f.meta.value("format").toString() != "trs-ta-posteriors") { err = step.posteriors + ": not a trs-cli posteriors file"; return false; }
-    std::vector<double> d;
-    std::vector<int64_t> shape, truth64, tshape, fit64, fshape;
-    std::vector<float> logp;
-    int64_t n = 0, V = 0, Cmax = 0;
-    const QString kind = f.meta.value("kind").toString();
-    if (kind == "topk") { err = "evaluate needs dense posteriors (attack with --format logpmf)"; return false; }
-    if (kind == "llr") {
-        if (!getArray(f, "llr", d, shape, err)) return false;
-        n = shape[0]; V = shape[1]; Cmax = 2;
-        logp.resize(static_cast<size_t>(n * V * 2));
-        for (size_t i = 0; i < d.size(); i++) {   // log p1 − log p0 → normalised pair
-            const double l = d[i];
-            logp[i * 2 + 1] = static_cast<float>(-std::log1p(std::exp(-l)));
-            logp[i * 2] = static_cast<float>(-std::log1p(std::exp(l)));
-        }
-    } else {
-        if (!getArray(f, kind == "prob" ? "prob" : "logp", d, shape, err)) return false;
-        if (shape.size() != 3) { err = "posteriors: expected (traces, variables, classes)"; return false; }
-        n = shape[0]; V = shape[1]; Cmax = shape[2];
-        logp.resize(d.size());
-        for (size_t i = 0; i < d.size(); i++) logp[i] = static_cast<float>(kind == "prob" ? std::log(d[i]) : d[i]);
-    }
-    if (!getArray(f, "truth", truth64, tshape, err)) return false;
-    std::vector<int32_t> truth(truth64.begin(), truth64.end());
-    std::vector<double> lprior;
-    std::vector<int64_t> pshape;
-    getArray(f, "log_prior", lprior, pshape, err);
-    getArray(f, "fitted", fit64, fshape, err);
-    const QJsonArray vars = f.meta.value("variables").toArray();
-    if (vars.size() != V) { err = "posteriors: variables don't match"; return false; }
-    std::vector<std::string> names(static_cast<size_t>(V));
-    std::vector<int32_t> C(static_cast<size_t>(V));
-    for (int64_t v = 0; v < V; v++) {
-        names[static_cast<size_t>(v)] = vars[static_cast<int>(v)].toObject().value("name").toString().toStdString();
-        C[static_cast<size_t>(v)] = vars[static_cast<int>(v)].toObject().value("n_classes").toInt();
-    }
+    Posteriors P;
+    if (!readPosteriors(step.posteriors, P, err)) return false;
+    const int64_t n = P.n, V = P.V;
+    const bool topk = P.kind == "topk";
+    if (topk && P.truth_rank.empty()) { err = "these top-K posteriors carry no ranks of the truth; attack again"; return false; }
+    const std::vector<std::string> names = variableNames(P);
+    const auto& C = P.n_classes;
     bool any_truth = false;
-    for (int32_t y : truth) any_truth = any_truth || y >= 0;
+    for (int32_t y : P.truth) any_truth = any_truth || y >= 0;
     if (!any_truth) { err = "The posteriors have no true classes (the attack traces had no labels)."; return false; }
+    int64_t invalid = 0;
+    for (uint8_t ok : P.valid) invalid += !ok;
+    if (invalid) log(std::to_string(invalid) + " traces couldn't be read in the attack; left out");
 
-    // Per variable
+    // Per variable; variables without a template are the prior and left out.
     std::vector<VarMetrics> vm(static_cast<size_t>(V));
     std::vector<uint8_t> constant(static_cast<size_t>(V), 0);
     for (int64_t v = 0; v < V; v++) {
-        std::vector<double> pr;
-        if (!lprior.empty()) pr.assign(lprior.begin() + v * Cmax, lprior.begin() + v * Cmax + C[static_cast<size_t>(v)]);
-        else pr.assign(static_cast<size_t>(C[static_cast<size_t>(v)]), -std::log(static_cast<double>(C[static_cast<size_t>(v)])));
-        vm[static_cast<size_t>(v)] = evalVariable(logp.data() + v * Cmax, n, V * Cmax, C[static_cast<size_t>(v)],
-                                                 truth.data() + v, V, pr);
+        const size_t vi = static_cast<size_t>(v);
+        const std::vector<double> pr = priorOf(P, v);
+        vm[vi] = topk ? evalRanks(P.truth_rank.data() + v, P.truth_logp.data() + v, n, V, C[vi], P.truth.data() + v, pr, P.valid.data())
+                      : evalVariable(P.logp.data() + v * P.C, n, V * P.C, C[vi], P.truth.data() + v, V, pr, P.valid.data());
         int32_t first = -1;
         bool same = true;
         int64_t k = 0;
         for (int64_t t = 0; t < n; t++) {
-            const int32_t y = truth[static_cast<size_t>(t * V + v)];
+            const int32_t y = P.truth[static_cast<size_t>(t * V + v)];
             if (y < 0) continue;
             if (first < 0) first = y;
             same = same && y == first;
             k++;
         }
-        constant[static_cast<size_t>(v)] = k >= 2 && same;
+        constant[vi] = k >= 2 && same;
     }
 
-    // Groups of variables
+    // Groups of variables (need every class's probability: dense posteriors).
     struct Group { std::string name; std::vector<int64_t> vars; };
     std::vector<Group> groups;
     auto bitIndex = [](const std::string& name, std::string& src) -> int64_t {
@@ -637,19 +698,29 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
     for (const std::string& nm : names) { std::string src; have_bits = have_bits || bitIndex(nm, src) >= 0; }
     std::vector<std::string> kinds;
     {
-        std::string g = step.groups, item;
-        std::stringstream ss(g);
+        std::stringstream ss(step.groups);
+        std::string item;
         while (std::getline(ss, item, ',')) {
             if (item == "auto") {
                 if (have_bits) kinds.push_back("words");
                 kinds.push_back("all");
-            } else kinds.push_back(item);
+            } else if (item == "none") {
+            } else if (item == "all" || item == "words" || item == "bytes") {
+                kinds.push_back(item);
+            } else {
+                err = "--groups: auto, words, bytes, all or none";
+                return false;
+            }
         }
+    }
+    if (topk && !kinds.empty()) {
+        log("group ranks need every class's probability; these posteriors keep the top " + std::to_string(P.K) + " (skipped)");
+        kinds.clear();
     }
     for (const std::string& kname : kinds) {
         if (kname == "all") {
             Group g{"all", {}};
-            for (int64_t v = 0; v < V; v++) if (!constant[static_cast<size_t>(v)]) g.vars.push_back(v);
+            for (int64_t v = 0; v < V; v++) if (P.fitted[static_cast<size_t>(v)]) g.vars.push_back(v);
             groups.push_back(g);
             continue;
         }
@@ -658,7 +729,7 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
         for (int64_t v = 0; v < V; v++) {
             std::string src;
             const int64_t b = bitIndex(names[static_cast<size_t>(v)], src);
-            if (b < 0 || constant[static_cast<size_t>(v)]) continue;
+            if (b < 0 || !P.fitted[static_cast<size_t>(v)]) continue;
             auto& g = by[{src, b / width}];
             g.name = src + (width == 32 ? ".w" : ".B") + std::to_string(b / width);
             g.vars.push_back(v);
@@ -668,54 +739,62 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
 
     struct GroupResult { std::string name; size_t nvars; double bits; std::vector<RankBounds> ranks; };
     std::vector<GroupResult> gres;
-    int64_t done = 0, total = static_cast<int64_t>(groups.size()) * n;
+    int64_t done = 0;
+    const int64_t total = static_cast<int64_t>(groups.size()) * n;
     for (const Group& g : groups) {
         if (g.vars.empty()) continue;
         double bits = 0;
         for (int64_t v : g.vars) bits += std::log2(static_cast<double>(C[static_cast<size_t>(v)]));
         GroupResult r{g.name, g.vars.size(), bits, {}};
         for (int64_t t = 0; t < n; t++, done++) {
+            if (progress && done % 64 == 0 && !progress("group ranks", done, total)) { err = "Cancelled."; return false; }
+            if (!P.valid[static_cast<size_t>(t)]) continue;
             std::vector<const float*> lp;
             std::vector<int32_t> cs, tr;
             bool known = true;
             for (int64_t v : g.vars) {
-                const int32_t y = truth[static_cast<size_t>(t * V + v)];
+                const int32_t y = P.truth[static_cast<size_t>(t * V + v)];
                 if (y < 0) { known = false; break; }
-                lp.push_back(logp.data() + (t * V + v) * Cmax);
+                lp.push_back(P.logp.data() + (t * V + v) * P.C);
                 cs.push_back(C[static_cast<size_t>(v)]);
                 tr.push_back(y);
             }
             if (known) r.ranks.push_back(groupRank(lp, cs, tr, step.bins));
-            if (progress && done % 64 == 0 && !progress("group ranks", done, total)) { err = "Cancelled."; return false; }
         }
         gres.push_back(std::move(r));
     }
-    if (progress) progress("group ranks", total, total);
+    if (progress && total) progress("group ranks", total, total);
 
     // Report
-    double acc = 0, ge = 0, pi = 0;
-    int counted = 0;
+    double acc = 0, l2r = 0, pi = 0, chance_acc = 0, chance_l2r = 0;
+    int counted = 0, unfitted = 0;
     std::vector<int64_t> order;
     for (int64_t v = 0; v < V; v++) {
-        if (constant[static_cast<size_t>(v)] || vm[static_cast<size_t>(v)].n == 0) continue;
-        acc += vm[static_cast<size_t>(v)].accuracy;
-        ge += vm[static_cast<size_t>(v)].ge;
-        pi += vm[static_cast<size_t>(v)].pi;
+        const size_t vi = static_cast<size_t>(v);
+        if (!P.fitted[vi]) { unfitted++; continue; }
+        if (vm[vi].n == 0) continue;
+        acc += vm[vi].accuracy;
+        l2r += vm[vi].mean_log2_rank;
+        pi += vm[vi].pi;
+        chance_acc += 1.0 / C[vi];
+        chance_l2r += chanceLog2Rank(C[vi]);
         counted++;
         order.push_back(v);
     }
     std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
         return vm[static_cast<size_t>(a)].pi > vm[static_cast<size_t>(b)].pi;
     });
-    log("traces " + std::to_string(n) + ", variables " + std::to_string(counted)
-        + (counted < V ? " (" + std::to_string(V - counted) + " constant, left out)" : ""));
-    log("mean accuracy " + fmt("%.4f", counted ? acc / counted : 0) + ", mean GE " + fmt("%.3f", counted ? ge / counted : 0)
-        + " bits, perceived information " + fmt("%.3f", pi) + " bits per trace in total");
-    log("strongest variables (accuracy [95 % interval], GE, PI):");
+    log("traces " + std::to_string(n - invalid) + ", variables " + std::to_string(counted)
+        + (unfitted ? " (" + std::to_string(unfitted) + " without a template, left out)" : ""));
+    const double cn = counted ? counted : 1;
+    log("mean accuracy " + fmt("%.4f (chance %.4f)", acc / cn, chance_acc / cn) + ", mean log2(rank+1) "
+        + fmt("%.3f (chance %.3f)", l2r / cn, chance_l2r / cn) + ", perceived information " + fmt("%.3f", pi)
+        + " bits per trace in total");
+    log("strongest variables (accuracy [95 % interval], mean log2(rank+1), PI):");
     for (size_t i = 0; i < std::min<size_t>(order.size(), 10); i++) {
         const VarMetrics& m = vm[static_cast<size_t>(order[i])];
         log("  " + names[static_cast<size_t>(order[i])] + fmt("  %.4f [%.4f, ", m.accuracy, m.wilson_lo)
-            + fmt("%.4f]  GE %.3f", m.wilson_hi, m.ge) + fmt("  PI %.4f", m.pi));
+            + fmt("%.4f]  %.3f", m.wilson_hi, m.mean_log2_rank) + fmt("  PI %.4f", m.pi));
     }
     auto median = [](std::vector<double> v) {
         if (v.empty()) return 0.0;
@@ -734,21 +813,27 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
     if (!step.report.empty()) {
         QJsonObject rep;
         rep["posteriors"] = QString::fromStdString(step.posteriors);
-        rep["traces"] = static_cast<double>(n);
+        rep["traces"] = static_cast<double>(n - invalid);
+        rep["invalid_traces"] = static_cast<double>(invalid);
+        rep["kind"] = QString::fromStdString(P.kind);
         QJsonArray jv;
         for (int64_t v = 0; v < V; v++) {
-            const VarMetrics& m = vm[static_cast<size_t>(v)];
+            const size_t vi = static_cast<size_t>(v);
+            const VarMetrics& m = vm[vi];
             QJsonObject o;
-            o["name"] = QString::fromStdString(names[static_cast<size_t>(v)]);
+            o["name"] = QString::fromStdString(names[vi]);
+            o["n_classes"] = C[vi];
             o["n"] = static_cast<double>(m.n);
-            o["constant"] = constant[static_cast<size_t>(v)] != 0;
-            o["fitted"] = fit64.empty() ? true : fit64[static_cast<size_t>(v)] != 0;
+            o["constant"] = constant[vi] != 0;
+            o["fitted"] = P.fitted[vi] != 0;
             o["accuracy"] = m.accuracy;
             o["accuracy_lo"] = m.wilson_lo;
             o["accuracy_hi"] = m.wilson_hi;
+            o["chance_accuracy"] = 1.0 / C[vi];
             o["top5"] = m.top5;
             o["mean_rank"] = m.mean_rank;
-            o["ge"] = m.ge;
+            o["mean_log2_rank"] = m.mean_log2_rank;
+            o["chance_log2_rank"] = chanceLog2Rank(C[vi]);
             o["mean_log2p"] = m.mean_log2p;
             o["pi"] = m.pi;
             o["clamped"] = static_cast<double>(m.clamped);
@@ -760,6 +845,7 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
             QJsonObject o;
             o["name"] = QString::fromStdString(g.name);
             o["n_variables"] = static_cast<double>(g.nvars);
+            o["bits"] = g.bits;
             QJsonArray lo, est, hi;
             for (const RankBounds& r : g.ranks) { lo.append(r.lo); est.append(r.est); hi.append(r.hi); }
             o["log2_rank_lo"] = lo;
@@ -772,67 +858,38 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
         if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) { err = "Cannot write " + step.report; return false; }
         out.write(QJsonDocument(rep).toJson(QJsonDocument::Indented));
     }
-    (void)rs;
     return true;
 }
-
-}  // namespace ta
-
-namespace ta {
 
 namespace {
 
-// Dense posteriors as natural logs: (n, V, Cmax), with the class counts.
-bool readDense(const std::string& path, std::vector<float>& logp, int64_t& n, int64_t& V, int64_t& Cmax,
-               std::vector<int32_t>& truth, std::vector<int32_t>& C, NpzFile& f, std::string& err) {
-    if (!readNpz(path, f, err)) return false;
-    if (f.meta.value("format").toString() != "trs-ta-posteriors") { err = path + ": not a trs-cli posteriors file"; return false; }
-    const QString kind = f.meta.value("kind").toString();
-    std::vector<double> d;
-    std::vector<int64_t> shape, t64, tsh;
-    if (kind == "llr") {
-        if (!getArray(f, "llr", d, shape, err)) return false;
-        n = shape[0]; V = shape[1]; Cmax = 2;
-        logp.resize(static_cast<size_t>(n * V * 2));
-        for (size_t i = 0; i < d.size(); i++) {
-            logp[i * 2 + 1] = static_cast<float>(-std::log1p(std::exp(-d[i])));
-            logp[i * 2] = static_cast<float>(-std::log1p(std::exp(d[i])));
-        }
-    } else if (kind == "logpmf" || kind == "prob") {
-        if (!getArray(f, kind == "prob" ? "prob" : "logp", d, shape, err) || shape.size() != 3) return false;
-        n = shape[0]; V = shape[1]; Cmax = shape[2];
-        logp.resize(d.size());
-        for (size_t i = 0; i < d.size(); i++) logp[i] = static_cast<float>(kind == "prob" ? std::log(d[i]) : d[i]);
-    } else {
-        err = path + ": needs dense posteriors (logpmf, prob or llr)";
-        return false;
-    }
-    if (!getArray(f, "truth", t64, tsh, err)) return false;
-    truth.assign(t64.begin(), t64.end());
-    const QJsonArray vars = f.meta.value("variables").toArray();
-    C.resize(static_cast<size_t>(V));
-    for (int64_t v = 0; v < V; v++) C[static_cast<size_t>(v)] = vars[static_cast<int>(v)].toObject().value("n_classes").toInt();
-    return true;
-}
-
-// Mean negative log2-likelihood of the truth with logp scaled by 1/T.
-double nllAt(const std::vector<float>& logp, int64_t n, int64_t V, int64_t Cmax, const std::vector<int32_t>& truth,
-             const std::vector<int32_t>& C, const std::vector<int64_t>& vars, double T) {
+// Mean negative log2-likelihood of the truth when the likelihood part of logp
+// (logp − log prior) is scaled by 1/T and the prior added back.
+double nllAt(const Posteriors& P, const std::vector<int64_t>& vars, double T) {
     double sum = 0;
     int64_t k = 0;
-    for (int64_t v : vars)
+    const int64_t n = P.n, V = P.V, Cm = P.C;
+    std::vector<double> z(static_cast<size_t>(Cm));
+    for (int64_t v : vars) {
+        const int32_t C = P.n_classes[static_cast<size_t>(v)];
+        const double* pr = P.log_prior.data() + v * Cm;
         for (int64_t t = 0; t < n; t++) {
-            const int32_t y = truth[static_cast<size_t>(t * V + v)];
-            if (y < 0) continue;
-            const float* p = logp.data() + (t * V + v) * Cmax;
-            double m = -1e300;
-            for (int32_t c = 0; c < C[static_cast<size_t>(v)]; c++) if (std::isfinite(p[c])) m = std::max(m, p[c] / T);
+            const int32_t y = P.truth[static_cast<size_t>(t * V + v)];
+            if (y < 0 || !P.valid[static_cast<size_t>(t)]) continue;
+            const float* p = P.logp.data() + (t * V + v) * Cm;
+            double m = -std::numeric_limits<double>::infinity();
+            for (int32_t c = 0; c < C; c++) {
+                const bool ok = std::isfinite(p[c]) && std::isfinite(pr[c]);
+                z[static_cast<size_t>(c)] = ok ? (p[c] - pr[c]) / T + pr[c] : -std::numeric_limits<double>::infinity();
+                if (ok) m = std::max(m, z[static_cast<size_t>(c)]);
+            }
             double s = 0;
-            for (int32_t c = 0; c < C[static_cast<size_t>(v)]; c++) if (std::isfinite(p[c])) s += std::exp(p[c] / T - m);
-            const double ly = std::isfinite(p[y]) ? p[y] / T - m - std::log(s) : -27.6;
+            for (int32_t c = 0; c < C; c++) if (std::isfinite(z[static_cast<size_t>(c)])) s += std::exp(z[static_cast<size_t>(c)] - m);
+            const double ly = std::isfinite(z[static_cast<size_t>(y)]) ? z[static_cast<size_t>(y)] - m - std::log(s) : -27.6;
             sum -= std::max(-27.6, ly);
             k++;
         }
+    }
     return k ? sum / static_cast<double>(k) / std::log(2.0) : 0;
 }
 
@@ -859,24 +916,36 @@ bool runCalibrate(const CalibrateStep& step, const RunSettings& rs, const Progre
         err = "Give --posteriors (validation traces), --model and --out.";
         return false;
     }
-    std::vector<float> logp;
-    int64_t n = 0, V = 0, Cmax = 0;
-    std::vector<int32_t> truth, C;
-    NpzFile f;
-    if (!readDense(step.posteriors, logp, n, V, Cmax, truth, C, f, err)) return false;
+    Posteriors P;
+    if (!readPosteriors(step.posteriors, P, err)) return false;
+    if (P.kind == "topk") { err = "calibrate needs dense posteriors (attack with --format logpmf)"; return false; }
     ModelFile mf;
     if (!loadModel(step.model, mf, err)) return false;
+    const int64_t V = P.V;
     if (static_cast<int64_t>(mf.vars.size()) != V) { err = "the posteriors aren't from this model"; return false; }
+    for (int64_t v = 0; v < V; v++)
+        if (mf.vars[static_cast<size_t>(v)].n_classes != P.n_classes[static_cast<size_t>(v)]) {
+            err = "the posteriors aren't from this model";
+            return false;
+        }
+    if (static_cast<int64_t>(P.log_prior.size()) != V * P.C) {
+        // Version 1 files: the model's prior.
+        P.log_prior.assign(static_cast<size_t>(V * P.C), -std::numeric_limits<double>::infinity());
+        for (int64_t v = 0; v < V; v++)
+            for (int32_t c = 0; c < P.n_classes[static_cast<size_t>(v)]; c++)
+                P.log_prior[static_cast<size_t>(v * P.C + c)] = mf.fitted[static_cast<size_t>(v)]
+                    ? mf.templates[static_cast<size_t>(v)].log_prior(c) : -std::log(double(P.n_classes[static_cast<size_t>(v)]));
+    }
     std::vector<double> T(static_cast<size_t>(V), 1.0);
     double before = 0, after = 0;
     int counted = 0;
     if (step.global) {
         std::vector<int64_t> all;
         for (int64_t v = 0; v < V; v++) if (mf.fitted[static_cast<size_t>(v)]) all.push_back(v);
-        const double t = bestTemperature([&](double x) { return nllAt(logp, n, V, Cmax, truth, C, all, x); });
+        const double t = bestTemperature([&](double x) { return nllAt(P, all, x); });
         std::fill(T.begin(), T.end(), t);
-        before = nllAt(logp, n, V, Cmax, truth, C, all, 1.0);
-        after = nllAt(logp, n, V, Cmax, truth, C, all, t);
+        before = nllAt(P, all, 1.0);
+        after = nllAt(P, all, t);
         counted = 1;
         log("one temperature for all variables: " + fmt("%.3f", t));
     } else {
@@ -884,9 +953,9 @@ bool runCalibrate(const CalibrateStep& step, const RunSettings& rs, const Progre
         for (int64_t v = 0; v < V; v++) {
             if (!mf.fitted[static_cast<size_t>(v)]) continue;
             const std::vector<int64_t> one{v};
-            T[static_cast<size_t>(v)] = bestTemperature([&](double x) { return nllAt(logp, n, V, Cmax, truth, C, one, x); });
-            before += nllAt(logp, n, V, Cmax, truth, C, one, 1.0);
-            after += nllAt(logp, n, V, Cmax, truth, C, one, T[static_cast<size_t>(v)]);
+            T[static_cast<size_t>(v)] = bestTemperature([&](double x) { return nllAt(P, one, x); });
+            before += nllAt(P, one, 1.0);
+            after += nllAt(P, one, T[static_cast<size_t>(v)]);
             counted++;
         }
         if (progress) progress("calibrating", V, V);
@@ -902,18 +971,19 @@ bool runCalibrate(const CalibrateStep& step, const RunSettings& rs, const Progre
 bool runCrossfit(const CrossfitStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                  std::string& err) {
     if (step.out.empty()) { err = "Give --out, the posteriors file to write."; return false; }
+    if (step.folds < 2) { err = "--folds: at least 2"; return false; }
     // The traces the folds share out: the profile's data after its filters.
-    Dataset ds;
-    if (!openDataset(step.profile.data, ds, err)) return false;
-    const std::vector<int32_t> all = ds.traces;
-    ds = Dataset{};
+    std::vector<int32_t> all;
+    {
+        Dataset ds;
+        if (!openDataset(step.profile.data, ds, err)) return false;
+        all = ds.traces;
+    }
     const int64_t n = static_cast<int64_t>(all.size());
     if (n < 2 * step.folds) { err = "Too few traces for " + std::to_string(step.folds) + " folds."; return false; }
     std::string stem = step.out;
     if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".npz") == 0) stem.resize(stem.size() - 4);
-    struct Part { std::vector<float> logp; std::vector<int64_t> truth; std::vector<int32_t> traces; int64_t C = 0, V = 0; };
-    std::vector<Part> parts;
-    QJsonObject first_meta;
+    Posteriors M;
     for (int k = 0; k < step.folds; k++) {
         const int64_t lo = n * k / step.folds, hi = n * (k + 1) / step.folds;
         ProfileStep p = step.profile;
@@ -921,6 +991,7 @@ bool runCrossfit(const CrossfitStep& step, const RunSettings& rs, const Progress
         for (int64_t i = 0; i < n; i++) if (i < lo || i >= hi) p.data.explicit_traces.push_back(all[static_cast<size_t>(i)]);
         p.data.traces.clear();
         p.data.shuffle_seed = -1;
+        p.data.split_file.clear();
         p.model = stem + ".fold" + std::to_string(k) + ".model.npz";
         log("== fold " + std::to_string(k + 1) + " of " + std::to_string(step.folds) + ": profile on "
             + std::to_string(p.data.explicit_traces.size()) + ", attack " + std::to_string(hi - lo));
@@ -931,67 +1002,47 @@ bool runCrossfit(const CrossfitStep& step, const RunSettings& rs, const Progress
         a.data.window.clear();
         a.data.traces.clear();
         a.data.shuffle_seed = -1;
+        a.data.split_file.clear();
         a.data.explicit_traces.assign(all.begin() + lo, all.begin() + hi);
         a.model = p.model;
         a.format = "logpmf";
         a.out = stem + ".fold" + std::to_string(k) + ".post.npz";
         if (!runAttack(a, rs, progress, log, err)) return false;
-        NpzFile f;
-        if (!readNpz(a.out, f, err)) return false;
-        Part part;
-        std::vector<double> d;
-        std::vector<int64_t> sh, sh2, tr;
-        if (!getArray(f, "logp", d, sh, err) || !getArray(f, "truth", part.truth, sh2, err) || !getArray(f, "traces", tr, sh2, err))
-            return false;
-        part.logp.assign(d.begin(), d.end());
-        part.traces.assign(tr.begin(), tr.end());
-        part.V = sh[1];
-        part.C = sh[2];
-        if (k == 0) first_meta = f.meta;
-        parts.push_back(std::move(part));
+        Posteriors F;
+        if (!readPosteriors(a.out, F, err)) return false;
         QFile::remove(QString::fromStdString(a.out));
+        if (k == 0) {
+            M = F;
+            M.logp.clear(); M.truth.clear(); M.truth_rank.clear(); M.truth_logp.clear();
+            M.valid.clear(); M.traces.clear(); M.fold.clear(); M.n = 0;
+            M.meta.remove("model");
+            M.meta.remove("attack");
+            M.fitted.assign(static_cast<size_t>(F.V), 1);
+        } else if (F.V != M.V || F.C != M.C || F.n_classes != M.n_classes) {
+            err = "the folds' models have different variables";
+            return false;
+        }
+        // A variable counts as templated only if every fold's model templated it;
+        // the prior is the folds' own (kept from the first, they differ little).
+        for (size_t v = 0; v < M.fitted.size(); v++) M.fitted[v] = M.fitted[v] && F.fitted[v];
+        M.logp.insert(M.logp.end(), F.logp.begin(), F.logp.end());
+        M.truth.insert(M.truth.end(), F.truth.begin(), F.truth.end());
+        M.truth_rank.insert(M.truth_rank.end(), F.truth_rank.begin(), F.truth_rank.end());
+        M.truth_logp.insert(M.truth_logp.end(), F.truth_logp.begin(), F.truth_logp.end());
+        M.valid.insert(M.valid.end(), F.valid.begin(), F.valid.end());
+        M.traces.insert(M.traces.end(), F.traces.begin(), F.traces.end());
+        M.fold.insert(M.fold.end(), static_cast<size_t>(F.n), k);
+        M.n += F.n;
     }
-    // One file, the traces in the order they were given.
-    const int64_t V = parts[0].V;
-    int64_t C = 0;
-    for (const Part& p : parts) {
-        if (p.V != V) { err = "the folds' models have different variables"; return false; }
-        C = std::max(C, p.C);
-    }
-    std::vector<float> logp;
-    std::vector<int32_t> truth, traces;
-    for (const Part& p : parts) {
-        const int64_t m = static_cast<int64_t>(p.traces.size());
-        for (int64_t t = 0; t < m; t++)
-            for (int64_t v = 0; v < V; v++)
-                for (int64_t c = 0; c < C; c++)
-                    logp.push_back(c < p.C ? p.logp[static_cast<size_t>((t * V + v) * p.C + c)] : -std::numeric_limits<float>::infinity());
-        truth.insert(truth.end(), p.truth.begin(), p.truth.end());
-        traces.insert(traces.end(), p.traces.begin(), p.traces.end());
-    }
-    const int64_t N = static_cast<int64_t>(traces.size());
-    NpzEntries e;
-    if (step.format == "logpmf") {
-        e.push_back({"logp.npy", buildNpyBytesND("<f4", {N, V, C}, logp.data(), logp.size() * 4)});
-    } else if (step.format == "prob") {
-        std::vector<double> pr(logp.size());
-        for (size_t i = 0; i < pr.size(); i++) pr[i] = std::exp(static_cast<double>(logp[i]));
-        e.push_back({"prob.npy", buildNpyBytesND("<f8", {N, V, C}, pr.data(), pr.size() * 8)});
-    } else {
-        if (C != 2) { err = "--format llr needs two-class variables only"; return false; }
-        std::vector<float> llr(static_cast<size_t>(N * V));
-        for (size_t i = 0; i < llr.size(); i++) llr[i] = logp[i * 2 + 1] - logp[i * 2];
-        e.push_back({"llr.npy", buildNpyBytesND("<f4", {N, V}, llr.data(), llr.size() * 4)});
-    }
-    e.push_back({"truth.npy", buildNpyBytesND("<i4", {N, V}, truth.data(), truth.size() * 4)});
-    e.push_back({"traces.npy", buildNpyBytesND("<i4", {N}, traces.data(), traces.size() * 4)});
-    QJsonObject meta = first_meta;
-    meta["kind"] = QString::fromStdString(step.format);
-    meta["crossfit_folds"] = step.folds;
-    meta.remove("model");
-    addMeta(e, meta);
-    if (!writeNpz(step.out, e, err)) return false;
-    log("wrote " + step.out + ": " + std::to_string(N) + " traces, each scored by the model of the folds without it");
+    M.kind = step.format;
+    if (M.kind == "llr" && M.C != 2) { err = "--format llr needs two-class variables only"; return false; }
+    M.meta["crossfit_folds"] = step.folds;
+    QJsonObject cf;
+    cf["files"] = strings(step.profile.data.files);
+    cf["n"] = static_cast<double>(M.n);
+    M.meta["crossfit"] = cf;
+    if (!writePosteriors(step.out, M, err)) return false;
+    log("wrote " + step.out + ": " + std::to_string(M.n) + " traces, each scored by the model of the folds without it");
     return true;
 }
 

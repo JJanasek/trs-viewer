@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace ta {
@@ -122,11 +123,15 @@ bool scoreVariable(const ClassStats& st, size_t v, PoiMethod m, int min_count,
 }
 
 std::vector<int32_t> topK(const std::vector<float>& score, int k, int min_dist) {
-    std::vector<int32_t> order(score.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-        return score[static_cast<size_t>(a)] > score[static_cast<size_t>(b)];
-    });
+    // NaN or ±inf scores (a constant sample, too few traces) never win.
+    auto key = [&](int32_t i) {
+        const float s = score[static_cast<size_t>(i)];
+        return std::isfinite(s) ? s : -std::numeric_limits<float>::infinity();
+    };
+    std::vector<int32_t> order;
+    order.reserve(score.size());
+    for (int32_t i = 0; i < static_cast<int32_t>(score.size()); i++) if (std::isfinite(score[static_cast<size_t>(i)])) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return key(a) > key(b); });
     std::vector<int32_t> out;
     for (int32_t s : order) {
         if (static_cast<int>(out.size()) >= k) break;

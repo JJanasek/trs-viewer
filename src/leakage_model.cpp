@@ -203,9 +203,10 @@ bool LeakageModel::classFunction(const QString& code, const std::vector<LabelArr
     for (const LabelArray& l : labels) {
         int typenum = NPY_UINT8;
         switch (l.type) {
-        case 0x02: typenum = NPY_INT16; break;
-        case 0x04: typenum = NPY_INT32; break;
-        case 0x08: typenum = NPY_INT64; break;
+        case 0x01: typenum = l.is_unsigned ? NPY_UINT8 : NPY_INT8; break;
+        case 0x02: typenum = l.is_unsigned ? NPY_UINT16 : NPY_INT16; break;
+        case 0x04: typenum = l.is_unsigned ? NPY_UINT32 : NPY_INT32; break;
+        case 0x08: typenum = l.is_unsigned ? NPY_UINT64 : NPY_INT64; break;
         case 0x14: typenum = NPY_FLOAT32; break;
         case 0x18: typenum = NPY_FLOAT64; break;
         case 0x31: typenum = NPY_BOOL; break;

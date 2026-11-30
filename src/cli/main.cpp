@@ -46,7 +46,8 @@ int cmdInfo(const Args& args) {
     if (!h.param_map.empty()) {
         std::printf("labels\n");
         for (const auto& [name, p] : h.param_map)
-            std::printf("  %-16s %-7s x %-5u at data byte %u\n", name.c_str(), trsParamTypeName(p.type),
+            std::printf("  %-16s %-7s x %-5u at data byte %u\n", name.c_str(),
+                        (std::string(p.is_unsigned && p.type != TrsParamType::BOOL ? "u" : "") + trsParamTypeName(p.type)).c_str(),
                         static_cast<unsigned>(p.count), static_cast<unsigned>(p.offset));
     }
     if (!f.openNotes().empty()) std::printf("notes    %s\n", f.openNotes().c_str());
@@ -64,6 +65,7 @@ bool runClassScript(const std::string& path, const TrsFile& file, const std::vec
         LeakageModel::LabelArray l;
         l.name = name;
         l.type = p.type;
+        l.is_unsigned = p.is_unsigned;
         l.count = std::max<int>(1, p.count);
         l.data.resize(traces.size() * p.length);
         for (size_t t = 0; t < traces.size(); t++) {

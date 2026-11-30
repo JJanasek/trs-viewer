@@ -34,6 +34,7 @@ struct NpyArray {
     int     elem_size     = 0;
     uint8_t param_type    = 0;       // TrsParamType
     bool    fortran_order = false;
+    bool    is_unsigned   = false;
     std::vector<uint8_t> payload;
 };
 // Supports |u1 |i1 |b1 <u2 <i2 <u4 <i4 <u8 <i8 <f4 <f8.

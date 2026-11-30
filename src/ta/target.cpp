@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <map>
 #include <cstring>
 
 namespace ta {
@@ -112,7 +113,20 @@ bool parseTargetSpec(const std::string& text, TargetSpec& out, std::string& err)
 
 namespace {
 
-struct Source { uint16_t offset = 0, length = 0; uint8_t type = TrsParamType::BYTE; int elem = 1; };
+// Two variables with one name would be indistinguishable in every output.
+bool uniqueNames(const std::vector<Variable>& vars, std::string& err) {
+    std::map<std::string, size_t> seen;
+    for (size_t i = 0; i < vars.size(); i++) {
+        const auto [it, fresh] = seen.emplace(vars[i].name, i);
+        if (!fresh) {
+            err = "variable '" + vars[i].name + "' comes from two targets; overlapping targets aren't allowed";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Source { uint16_t offset = 0, length = 0; uint8_t type = TrsParamType::BYTE; int elem = 1; bool is_unsigned = true; };
 
 bool findSource(const TargetSpec& s, const TrsHeader& h, Source& src, std::string& err) {
     if (s.source == "data") {
@@ -135,6 +149,7 @@ bool findSource(const TargetSpec& s, const TrsHeader& h, Source& src, std::strin
         src.length = it->second.length;
         src.type = it->second.type;
         src.elem = trsParamElemSize(it->second.type);
+        src.is_unsigned = it->second.is_unsigned;
     }
     if (src.length == 0) { err = "target '" + s.text + "': the label is empty"; return false; }
     return true;
@@ -156,8 +171,8 @@ bool planSelection(const TargetSpec& s, const Source& src, Plan& p, std::string&
     int width = 1;
     if (s.kind == Kind::Hw16) width = 2;
     if (s.kind == Kind::Hw32) width = 4;
-    if ((hi - lo) % width != 0) {
-        err = "target '" + s.text + "': the selection must be a whole number of " + std::to_string(width) + "-byte words";
+    if ((hi - lo) % width != 0 || lo % width != 0) {
+        err = "target '" + s.text + "': " + std::to_string(width) + "-byte words must start on a word boundary and be whole";
         return false;
     }
     p.width = width;
@@ -174,6 +189,8 @@ void addVariables(const TargetSpec& s, int32_t spec_idx, const Source& src, cons
     const std::string base = s.source;
     auto add = [&](const std::string& name, int nc, std::vector<double> values, Prior prior, int64_t off = 0) {
         Variable v;
+        v.numeric = s.kind == Kind::Bits || s.kind == Kind::Byte || s.kind == Kind::LowK || s.kind == Kind::Value;
+        v.elem_bits = s.kind == Kind::Value ? src.elem * 8 : s.kind == Kind::Bits ? 1 : s.kind == Kind::LowK ? s.k : 8;
         v.name = name;
         v.n_classes = nc;
         v.class_value = std::move(values);
@@ -219,11 +236,12 @@ void addVariables(const TargetSpec& s, int32_t spec_idx, const Source& src, cons
 }
 
 int64_t readElement(const uint8_t* p, const Source& src) {
+    if (src.type == TrsParamType::BOOL) return p[0] != 0;
     switch (src.elem) {
-    case 1: return src.type == TrsParamType::BOOL ? int64_t(p[0] != 0) : int64_t(static_cast<int8_t>(p[0]));
-    case 2: { int16_t x; std::memcpy(&x, p, 2); return x; }
-    case 4: { int32_t x; std::memcpy(&x, p, 4); return x; }
-    default: { int64_t x; std::memcpy(&x, p, 8); return x; }
+    case 1: return src.is_unsigned ? int64_t(p[0]) : int64_t(static_cast<int8_t>(p[0]));
+    case 2: { uint16_t x; std::memcpy(&x, p, 2); return src.is_unsigned ? int64_t(x) : int64_t(static_cast<int16_t>(x)); }
+    case 4: { uint32_t x; std::memcpy(&x, p, 4); return src.is_unsigned ? int64_t(x) : int64_t(static_cast<int32_t>(x)); }
+    default: { int64_t x; std::memcpy(&x, p, 8); return x; }   // u8 above 2^63 can't be a class anyway
     }
 }
 
@@ -243,7 +261,7 @@ bool describeVariables(const std::vector<std::string>& specs, const TrsHeader& h
         addVariables(s, static_cast<int32_t>(i), src, p, out);
     }
     if (out.vars.empty()) { err = "No variables (give --target)."; return false; }
-    return true;
+    return uniqueNames(out.vars, err);
 }
 
 namespace {
@@ -338,6 +356,7 @@ bool buildVariables(const std::vector<std::string>& specs, const TrsFile& file,
         for (Variable& v : vars) out.vars.push_back(std::move(v));
     }
     if (out.vars.empty()) { err = "No variables (give --target)."; return false; }
+    if (!uniqueNames(out.vars, err)) return false;
     const size_t V = out.vars.size(), n = traces.size();
     out.classes.resize(n * V);
     for (size_t t = 0; t < n; t++) {

@@ -46,6 +46,7 @@ public:
     struct LabelArray {
         std::string name;
         uint8_t type = 0;
+        bool is_unsigned = false;
         int count = 1;
         std::vector<uint8_t> data;
     };

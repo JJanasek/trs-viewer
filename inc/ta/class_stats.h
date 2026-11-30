@@ -65,6 +65,9 @@ private:
 
 // Streams the dataset through `stats` (one pass). progress(done, total) → false cancels.
 bool accumulate(const Dataset& ds, const VariableSet& vs, ClassStats& stats, int64_t mem_budget,
-                const std::function<bool(int64_t, int64_t)>& progress, std::string& err);
+                const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err);
+
+// Positions (into ds.traces) of the traces with every label known.
+std::vector<int64_t> knownRows(const VariableSet& vs, size_t n);
 
 }  // namespace ta

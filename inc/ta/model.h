@@ -26,7 +26,11 @@ struct FitConfig {
     std::string shrink = "none";// none, oas, or a number α in [0, 1]
     double ridge = 0;           // added to the covariance's diagonal, × tr/d
     std::string prior = "auto"; // auto, uniform, binomial, empirical
-    int min_class_count = 2;    // classes with fewer traces aren't templated
+    int min_class_count = 2;    // classes with fewer traces aren't templated as such
+    // Those classes: "shrink" their means towards the grand mean (a class
+    // with no trace gets the grand mean), or "exclude" them (probability 0).
+    std::string missing = "shrink";
+    double beta_ridge = 0;      // linear models: ridge on the regression (× tr/K), not the intercept
 };
 
 // Per variable: its points (indices into the window), class sums and scatter.
@@ -64,15 +68,17 @@ struct Template {
     std::vector<int64_t> count;     // C
     double shrink_alpha = 0;
     int jitter_steps = 0;
-    double temperature = 1;         // logp / T, renormalised (ta calibrate)
+    double temperature = 1;         // the likelihood's logits / T (ta calibrate); the prior is not tempered
     // Linear (stochastic) model: means = basis × beta, kept instead of means in files.
     Eigen::MatrixXd beta;           // (1 + basis size) × d; empty for class templates
     int basis = -1;                 // -1 none, 0 bits, 1 hw
     int basis_bits = 0;
     int64_t value_offset = 0;
-    // logp(c | x) ∝ z·A.col(c) + b(c), z = projᵀ (x − center)
+    std::string note;               // what fitting adjusted (dims clamped, classes shrunk)
+    int32_t trained_classes = 0;    // with at least min_class_count traces
+    // logp(c | x) ∝ (z·A.col(c) + b(c)) / T + log_prior(c), z = projᵀ (x − center)
     Eigen::MatrixXd A;              // d × C
-    Eigen::VectorXd b;              // C
+    Eigen::VectorXd b;              // C: the likelihood's constant, no prior
     int32_t classes() const { return static_cast<int32_t>(means.rows()); }
     int32_t dims() const { return static_cast<int32_t>(proj.cols()); }
     // Recomputes A and b from means, cov and log_prior.
@@ -117,17 +123,17 @@ private:
 };
 
 bool accumulateLinear(const Dataset& ds, const VariableSet& vs, LinearStats& st, int64_t mem_budget,
-                      const std::function<bool(int64_t, int64_t)>& progress, std::string& err);
+                      const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err);
 
 // The linear template from pass 2's class sums and scatter at the points.
 bool fitLinearTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const Variable& var,
                        Basis b, int bits_override, const FitConfig& cfg, Template& t, std::string& err);
 // Means from beta (for a template loaded from a file).
-void linearMeans(Template& t, int32_t n_classes);
+bool linearMeans(Template& t, int32_t n_classes, std::string& err);
 
 // Pass 2 over the dataset.
 bool accumulatePois(const Dataset& ds, const VariableSet& vs, PoiGram& gram, int64_t mem_budget,
-                    const std::function<bool(int64_t, int64_t)>& progress, std::string& err);
+                    const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err);
 
 bool parseReduce(const std::string& s, Reduce& r, std::string& err);
 const char* reduceName(Reduce r);

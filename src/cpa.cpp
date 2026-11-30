@@ -72,7 +72,8 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
                      int32_t first_trace, const std::vector<int32_t>& traces,
                      const std::vector<int32_t>& shifts, int64_t first_sample, int64_t raw_ns,
                      int64_t L, int64_t p0, int64_t len, float* out,
-                     const std::function<bool(int64_t)>& progress)
+                     const std::function<bool(int64_t)>& progress,
+                     std::vector<RowStatus>* row_ok)
 {
     const int64_t m  = pipeline.empty() ? 0 : std::min(p0, kMargin);
     const int64_t rs = rawStartForProcessedIndex(pipeline, p0 - m, raw_ns);
@@ -86,6 +87,7 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
         for (const auto& t : pipeline) pl.push_back(t->clone());
     std::vector<std::vector<float>> bufs(static_cast<size_t>(threads));
     const int64_t n = static_cast<int64_t>(traces.size());
+    if (row_ok) row_ok->assign(static_cast<size_t>(n), RowStatus::Ok);
     const int64_t batch = std::max<int64_t>(threads * 8, 64);
     for (int64_t b0 = 0; b0 < n; b0 += batch) {
         const int64_t b1 = std::min(n, b0 + batch);
@@ -104,6 +106,21 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
             const float* src = bufs[tid].data();
             for (int64_t i = 0; i < len; i++)
                 row[i] = (ld == TraceLoad::Ok && m + i < n_out) ? src[m + i] : 0.0f;
+            if (row_ok) {
+                RowStatus st = ld == TraceLoad::Discarded ? RowStatus::Discarded
+                             : ld == TraceLoad::Skipped ? RowStatus::ReadFailed : RowStatus::Ok;
+                if (st == RowStatus::Ok) {
+                    const int64_t ti = first_trace + traces[static_cast<size_t>(k)];
+                    int64_t sh = 0;
+                    if (!shifts.empty()) {
+                        const int64_t si = ti - first_trace;
+                        if (si >= 0 && si < static_cast<int64_t>(shifts.size())) sh = shifts[static_cast<size_t>(si)];
+                    }
+                    const int64_t a = first_sample + rs + sh;
+                    if (a < 0 || a + (re - rs) > num_samples || m + len > n_out) st = RowStatus::Edge;
+                }
+                (*row_ok)[static_cast<size_t>(k)] = st;
+            }
         }
         if (progress && !progress(b1)) return false;
     }

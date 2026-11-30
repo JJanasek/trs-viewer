@@ -10,6 +10,18 @@
 
 namespace ta {
 
+// Positions of the traces with every label known (pass 1 and 2 need them all).
+std::vector<int64_t> knownRows(const VariableSet& vs, size_t n) {
+    const size_t V = vs.vars.size();
+    std::vector<int64_t> pos;
+    pos.reserve(n);
+    for (size_t t = 0; t < n; t++) {
+        const uint16_t* c = vs.classes.data() + t * V;
+        if (std::find(c, c + V, kUnknownClass) == c + V) pos.push_back(static_cast<int64_t>(t));
+    }
+    return pos;
+}
+
 namespace {
 int64_t rowsFor(int32_t nc) { return nc == 2 ? 1 : nc; }
 }
@@ -176,39 +188,19 @@ bool ClassStats::fromRaw(Raw r, ClassStats& out, std::string& err) {
 }
 
 bool accumulate(const Dataset& ds, const VariableSet& vs, ClassStats& stats, int64_t mem_budget,
-                const std::function<bool(int64_t, int64_t)>& progress, std::string& err) {
-    const int64_t n = static_cast<int64_t>(ds.traces.size());
+                const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err) {
     const size_t V = vs.vars.size();
-    // Traces with a label missing for any variable are left out (the class-0
-    // sums of binary variables come from the totals).
-    std::vector<int32_t> traces;
-    std::vector<uint16_t> classes;
-    traces.reserve(static_cast<size_t>(n));
-    classes.reserve(static_cast<size_t>(n) * V);
-    for (int64_t t = 0; t < n; t++) {
-        const uint16_t* c = vs.classes.data() + t * static_cast<int64_t>(V);
-        if (std::find(c, c + V, kUnknownClass) != c + V) continue;
-        traces.push_back(ds.traces[static_cast<size_t>(t)]);
-        classes.insert(classes.end(), c, c + V);
-    }
-    if (traces.size() < 2) { err = "Fewer than 2 traces with every label known."; return false; }
-    const int64_t L = ds.L;
-    const int64_t block = std::clamp<int64_t>(mem_budget / std::max<int64_t>(1, L * 4 * 2), 16, 4096);
-    std::vector<float> buf;
-    const int64_t nk = static_cast<int64_t>(traces.size());
-    for (int64_t b0 = 0; b0 < nk; b0 += block) {
-        const int64_t nb = std::min(block, nk - b0);
-        buf.assign(static_cast<size_t>(nb * L), 0.0f);
-        const std::vector<int32_t> slice(traces.begin() + b0, traces.begin() + b0 + nb);
-        if (!loadSampleBlock(ds.file.get(), ds.pipeline, 0, slice, ds.shifts, ds.first_sample, ds.raw_ns, L, 0, L,
-                             buf.data(), [&](int64_t done) { return !progress || progress(b0 + done, nk); })) {
-            err = "Cancelled.";
-            return false;
-        }
-        stats.add(buf.data(), nb, classes.data() + b0 * static_cast<int64_t>(V));
-        if (progress && !progress(b0 + nb, nk)) { err = "Cancelled."; return false; }
-    }
-    return true;
+    const std::vector<int64_t> pos = knownRows(vs, ds.traces.size());
+    if (pos.size() < 2) { err = "Fewer than 2 traces with every label known."; return false; }
+    std::vector<uint16_t> cls;
+    return streamRows(ds, pos, mem_budget, progress, [&](const float* x, int64_t nb, const int64_t* at) {
+        cls.resize(static_cast<size_t>(nb) * V);
+        for (int64_t i = 0; i < nb; i++)
+            std::copy_n(vs.classes.begin() + pos[static_cast<size_t>(at[i])] * static_cast<int64_t>(V), V,
+                        cls.begin() + i * static_cast<int64_t>(V));
+        stats.add(x, nb, cls.data());
+        return true;
+    }, drops, err);
 }
 
 }  // namespace ta

@@ -39,12 +39,16 @@ constexpr int64_t kCpaBlockBytes = int64_t(512) << 20;
 
 // Every trace's processed samples [p0, p0 + len) into rows of out (N × len);
 // L is the pipeline's output length for raw_ns raw samples. progress(traces
-// done) → false to cancel.
+// done) → false to cancel. row_ok (if given) gets, per trace, whether its row
+// is real data: read, with a usable shift, and the shifted window wholly
+// inside the trace (otherwise the row holds zeros where there was nothing).
+enum class RowStatus : uint8_t { Ok, Discarded, ReadFailed, Edge };
 bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
                      int32_t first_trace, const std::vector<int32_t>& traces,
                      const std::vector<int32_t>& shifts, int64_t first_sample, int64_t raw_ns,
                      int64_t L, int64_t p0, int64_t len, float* out,
-                     const std::function<bool(int64_t)>& progress);
+                     const std::function<bool(int64_t)>& progress,
+                     std::vector<RowStatus>* row_ok = nullptr);
 
 // The traces of [0, n_traces) to use: all but those whose shift is
 // kAlignDiscardShift (e.g. below the alignment's correlation threshold).

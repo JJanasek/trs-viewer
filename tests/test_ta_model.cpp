@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
 
@@ -160,6 +161,7 @@ TEST(TaModel, ShrinkagePriorsAndMissingClasses) {
     ta::FitConfig cfg;
     cfg.shrink = "0.5";
     cfg.prior = "binomial";
+    cfg.missing = "exclude";
     ta::Template t, plain;
     std::string err;
     ASSERT_TRUE(ta::fitTemplate(gr.var(0), gr.pois(0), var(9), cfg, t, err)) << err;
@@ -185,6 +187,96 @@ TEST(TaModel, ShrinkagePriorsAndMissingClasses) {
     for (auto& c : g.cls) c = 0;
     ta::PoiGram one = gramOf(g, 2000, 2000);
     EXPECT_FALSE(ta::fitTemplate(one.var(0), one.pois(0), var(9), none, t, err));
+}
+
+TEST(TaModel, MissingClassesShrinkTowardTheGrandMean) {
+    Gaussian g(3, 9, 2000, 5);
+    for (auto& c : g.cls) if (c == 8) c = 0;   // class 8 never seen
+    ta::PoiGram gr = gramOf(g, 2000, 2000);
+    ta::FitConfig cfg;                          // missing = shrink (default)
+    ta::Template t;
+    std::string err;
+    ASSERT_TRUE(ta::fitTemplate(gr.var(0), gr.pois(0), var(9), cfg, t, err)) << err;
+    EXPECT_TRUE(std::isfinite(t.log_prior(8)));
+    EXPECT_FALSE(t.note.empty());
+    double lp[9];
+    double worst = 0;
+    for (int i = 0; i < 200; i++) {
+        t.score(g.x.data() + static_cast<size_t>(i) * 3, lp);
+        double s = 0;
+        for (double v : lp) { ASSERT_TRUE(std::isfinite(v)); s += std::exp(v); }
+        EXPECT_NEAR(s, 1.0, 1e-9);
+        worst = std::min(worst, lp[g.cls[static_cast<size_t>(i)]]);
+    }
+    EXPECT_GT(worst, -50);   // the truth is never next to impossible
+}
+
+TEST(TaModel, TemperatureTempersOnlyTheLikelihood) {
+    Gaussian g(3, 9, 2000, 7);
+    ta::PoiGram gr = gramOf(g, 2000, 2000);
+    ta::FitConfig cfg;
+    cfg.prior = "binomial";
+    ta::Template t;
+    std::string err;
+    ASSERT_TRUE(ta::fitTemplate(gr.var(0), gr.pois(0), var(9), cfg, t, err)) << err;
+    t.temperature = 1e9;   // no evidence left: the posterior is the prior
+    double lp[9];
+    t.score(g.x.data(), lp);
+    for (int c = 0; c < 9; c++) EXPECT_NEAR(lp[c], t.log_prior(c), 1e-6) << c;
+}
+
+TEST(TaIo, PosteriorsRoundTrip) {
+    QTemporaryDir dir;
+    ta::Posteriors P;
+    P.n = 3; P.V = 2; P.C = 3;
+    P.n_classes = {3, 2};
+    const float ninf = -std::numeric_limits<float>::infinity();
+    P.logp = {std::log(0.5f), std::log(0.3f), std::log(0.2f), std::log(0.9f), std::log(0.1f), ninf,
+              std::log(0.1f), std::log(0.1f), std::log(0.8f), std::log(0.4f), std::log(0.6f), ninf,
+              std::log(1 / 3.f), std::log(1 / 3.f), std::log(1 / 3.f), std::log(0.5f), std::log(0.5f), ninf};
+    P.truth = {0, 1, 2, -1, 1, 0};
+    P.truth_rank = {0, 1, 0, -1, 1, 0};
+    P.truth_logp = {P.logp[0], P.logp[4], P.logp[8], 0, P.logp[13], P.logp[15]};
+    P.valid = {1, 1, 0};
+    P.traces = {5, 9, 11};
+    P.fold = {0, 1, 1};
+    P.log_prior = {std::log(1 / 3.), std::log(1 / 3.), std::log(1 / 3.), std::log(0.5), std::log(0.5), -INFINITY};
+    P.fitted = {1, 0};
+    std::string err;
+    const std::string path = dir.filePath("p.npz").toStdString();
+    ASSERT_TRUE(ta::writePosteriors(path, P, err)) << err;
+    ta::Posteriors R;
+    ASSERT_TRUE(ta::readPosteriors(path, R, err)) << err;
+    EXPECT_EQ(R.n, 3);
+    EXPECT_EQ(R.V, 2);
+    EXPECT_EQ(R.C, 3);
+    EXPECT_EQ(R.truth, P.truth);
+    EXPECT_EQ(R.truth_rank, P.truth_rank);
+    EXPECT_EQ(R.valid, P.valid);
+    EXPECT_EQ(R.traces, P.traces);
+    EXPECT_EQ(R.fold, P.fold);
+    EXPECT_EQ(R.fitted, P.fitted);
+    EXPECT_EQ(R.n_classes, P.n_classes);
+    for (size_t i = 0; i < P.logp.size(); i++) EXPECT_FLOAT_EQ(R.logp[i], P.logp[i]) << i;
+    // prob comes back as logs
+    P.kind = "prob";
+    ASSERT_TRUE(ta::writePosteriors(path, P, err)) << err;
+    ASSERT_TRUE(ta::readPosteriors(path, R, err)) << err;
+    EXPECT_EQ(R.kind, "logpmf");
+    EXPECT_NEAR(R.logp[2], P.logp[2], 1e-6);
+    // top-K
+    P.kind = "topk";
+    P.K = 1;
+    P.idx = {0, 0, 2, 1, 0, 0};
+    P.top_logp = {P.logp[0], P.logp[3], P.logp[8], P.logp[10], P.logp[12], P.logp[15]};
+    P.log_rest = {std::log(0.5f), std::log(0.1f), std::log(0.2f), std::log(0.4f), std::log(2 / 3.f), std::log(0.5f)};
+    ASSERT_TRUE(ta::writePosteriors(path, P, err)) << err;
+    ASSERT_TRUE(ta::readPosteriors(path, R, err)) << err;
+    EXPECT_EQ(R.kind, "topk");
+    EXPECT_EQ(R.K, 1);
+    EXPECT_EQ(R.idx, P.idx);
+    EXPECT_EQ(R.truth_rank, P.truth_rank);
+    EXPECT_EQ(R.n, 3);
 }
 
 TEST(TaModel, SavedModelScoresTheSame) {

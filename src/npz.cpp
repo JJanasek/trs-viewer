@@ -399,7 +399,12 @@ bool parseNpyArray(const std::vector<uint8_t>& buf, NpyArray& out, QString& err)
         {"<f4", 4, TrsParamType::FLOAT}, {"<f8", 8, TrsParamType::DOUBLE},
     };
     for (const auto& d : kDtypes)
-        if (descr == d.descr) { out.elem_size = d.size; out.param_type = d.type; break; }
+        if (descr == d.descr) {
+            out.elem_size = d.size;
+            out.param_type = d.type;
+            out.is_unsigned = descr.find('u') != std::string::npos || descr == "|b1";
+            break;
+        }
     if (out.elem_size == 0) {
         err = QString("Unsupported dtype '%1' in NPY entry.").arg(QString::fromStdString(descr));
         return false;
@@ -491,6 +496,7 @@ void packTraceLabels(const std::map<std::string, std::vector<uint8_t>>& entries,
         p.length = static_cast<uint16_t>(row_bytes);
         p.type   = c.as_bytes ? TrsParamType::BYTE : c.array.param_type;
         p.count  = static_cast<uint16_t>(c.elements);
+        p.is_unsigned = c.as_bytes || c.array.is_unsigned;
         out.params[c.name] = p;
         offset += row_bytes;
         kept.push_back(std::move(c));

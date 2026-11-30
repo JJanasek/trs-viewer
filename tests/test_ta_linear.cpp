@@ -21,6 +21,7 @@ ta::Variable valueVar(int64_t lo, int64_t hi) {
     v.name = "x";
     v.n_classes = static_cast<int32_t>(hi - lo + 1);
     v.value_offset = lo;
+    v.numeric = true;
     v.class_value.resize(static_cast<size_t>(v.n_classes));
     for (int32_t c = 0; c < v.n_classes; c++) v.class_value[static_cast<size_t>(c)] = static_cast<double>(lo + c);
     return v;
@@ -84,7 +85,7 @@ TEST(TaLinear, RecoversTheModelAndTemplatesUnseenClasses) {
     // means from beta alone (as after loading) are the same
     ta::Template copy = t;
     copy.means.resize(0, 0);
-    ta::linearMeans(copy, var.n_classes);
+    ASSERT_TRUE(ta::linearMeans(copy, var.n_classes, err)) << err;
     EXPECT_LT((copy.means - t.means).cwiseAbs().maxCoeff(), 1e-12);
 }
 

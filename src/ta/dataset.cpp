@@ -2,14 +2,17 @@
 
 #include "align.h"            // kAlignDiscardShift
 #include "chain.h"
+#include "cpa.h"             // loadSampleBlock
+#include "pattern_align.h"   // loadPatternShifts
 #include "npz.h"
-#include "shifts_io.h"
 #include "ttest_bivariate.h"  // processedLength
 
 #include <QFile>
 #include <QFileInfo>
 #include <QString>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace ta {
@@ -139,6 +142,55 @@ bool readSplitFile(const std::string& path, int32_t n_traces, std::vector<int32_
 
 }  // namespace
 
+std::string DropCounts::describe() const {
+    std::string s;
+    auto add = [&s](int64_t n, const char* what) {
+        if (!n) return;
+        s += (s.empty() ? "" : ", ") + std::to_string(n) + " " + what;
+    };
+    add(discarded, "without a usable shift");
+    add(edge, "with the shifted window past the trace's end");
+    add(read_failed, "that could not be read");
+    add(nonfinite, "with NaN or infinite values");
+    return s;
+}
+
+namespace {
+
+// --shifts FILE or FILE#pattern (name or number): per trace of the file.
+bool loadShifts(const std::string& spec, const TrsHeader& h, std::vector<int32_t>& out, std::string& source,
+                std::string& err) {
+    std::string path = spec, which;
+    if (const auto hash = spec.rfind('#'); hash != std::string::npos && hash > 0) {
+        path = spec.substr(0, hash);
+        which = spec.substr(hash + 1);
+    }
+    std::vector<Pattern> pats;
+    if (!loadPatternShifts(path, h.num_samples, pats, err)) return false;
+    const Pattern* p = nullptr;
+    if (which.empty()) {
+        if (pats.size() > 1) {
+            err = path + " holds " + std::to_string(pats.size()) + " patterns; pick one as " + path + "#NAME:";
+            for (size_t i = 0; i < pats.size(); i++) err += " " + std::to_string(i) + "=" + pats[i].def.name;
+            return false;
+        }
+        p = &pats[0];
+    } else {
+        for (size_t i = 0; i < pats.size(); i++)
+            if (pats[i].def.name == which || std::to_string(i) == which) p = &pats[i];
+        if (!p) { err = path + ": no pattern '" + which + "'"; return false; }
+    }
+    out.assign(static_cast<size_t>(h.num_traces), kAlignDiscardShift);
+    for (size_t i = 0; i < p->res.shifts.size(); i++) {
+        const int64_t t = int64_t(p->res.first_trace) + static_cast<int64_t>(i);
+        if (t >= 0 && t < h.num_traces) out[static_cast<size_t>(t)] = p->res.shifts[i];
+    }
+    source = path + (which.empty() ? "" : "#" + which);
+    return true;
+}
+
+}  // namespace
+
 bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err) {
     ds = Dataset{};
     ds.file = std::make_unique<TrsFile>();
@@ -156,43 +208,17 @@ bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err) {
     ds.L = processedLength(ds.pipeline, ds.raw_ns);
     if (ds.L <= 0) { err = "No samples after the pipeline."; return false; }
 
+    // Which traces: chosen on the trace numbers themselves, before any filter,
+    // so the same --traces/--shuffle/--split-file picks the same traces
+    // whatever the labels or shifts say (profile and attack can't overlap).
     std::vector<int32_t> traces;
-    if (!spec.split_file.empty()) {
+    if (!spec.explicit_traces.empty()) {
+        traces = spec.explicit_traces;
+    } else if (!spec.split_file.empty()) {
         if (!readSplitFile(spec.split_file, h.num_traces, traces, err)) return false;
     } else {
         traces.resize(static_cast<size_t>(h.num_traces));
         for (int32_t i = 0; i < h.num_traces; i++) traces[static_cast<size_t>(i)] = i;
-    }
-    if (!spec.require.empty() && !requireLabel(*ds.file, spec.require, traces, ds.dropped_require, err))
-        return false;
-
-    if (!spec.shifts.empty()) {
-        int32_t first = 0;
-        std::vector<int32_t> sh;
-        QString qerr;
-        if (!loadShiftsCsv(QString::fromStdString(spec.shifts), first, sh, qerr)) { err = qerr.toStdString(); return false; }
-        // Per trace of the file; traces the table doesn't cover are left out, as in the GUI.
-        ds.shifts.assign(static_cast<size_t>(h.num_traces), kAlignDiscardShift);
-        for (size_t i = 0; i < sh.size(); i++) {
-            const int64_t t = int64_t(first) + static_cast<int64_t>(i);
-            if (t >= 0 && t < h.num_traces) ds.shifts[static_cast<size_t>(t)] = sh[i];
-        }
-        std::vector<int32_t> kept;
-        for (int32_t t : traces) {
-            if (ds.shifts[static_cast<size_t>(t)] == kAlignDiscardShift) ds.dropped_shift++;
-            else kept.push_back(t);
-        }
-        traces.swap(kept);
-    }
-
-    if (!spec.explicit_traces.empty()) {
-        std::vector<int32_t> keep;
-        std::vector<uint8_t> ok(static_cast<size_t>(h.num_traces), 0);
-        for (int32_t t : traces) ok[static_cast<size_t>(t)] = 1;
-        for (int32_t t : spec.explicit_traces)
-            if (t >= 0 && t < h.num_traces && ok[static_cast<size_t>(t)]) keep.push_back(t);
-        traces.swap(keep);
-    } else if (spec.split_file.empty()) {
         if (spec.shuffle_seed >= 0) shuffleTraces(traces, static_cast<uint64_t>(spec.shuffle_seed));
         int64_t lo, hi;
         if (!parseRange(spec.traces, static_cast<int64_t>(traces.size()), lo, hi)) {
@@ -201,8 +227,66 @@ bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err) {
         }
         traces = std::vector<int32_t>(traces.begin() + lo, traces.begin() + hi);
     }
+    if (!spec.require.empty() && !requireLabel(*ds.file, spec.require, traces, ds.dropped_require, err))
+        return false;
+    if (!spec.shifts.empty()) {
+        if (!loadShifts(spec.shifts, h, ds.shifts, ds.shift_source, err)) return false;
+        std::vector<int32_t> kept;
+        for (int32_t t : traces) {
+            if (ds.shifts[static_cast<size_t>(t)] == kAlignDiscardShift) ds.dropped_shift++;
+            else kept.push_back(t);
+        }
+        traces.swap(kept);
+    }
     if (traces.size() < 2) { err = "Fewer than 2 traces to use."; return false; }
     ds.traces = std::move(traces);
+    return true;
+}
+
+bool streamRows(const Dataset& ds, const std::vector<int64_t>& pos, int64_t mem_budget,
+                const std::function<bool(int64_t, int64_t)>& progress,
+                const std::function<bool(const float* x, int64_t nb, const int64_t* at)>& fn,
+                DropCounts& drops, std::string& err) {
+    const int64_t L = ds.L, n = static_cast<int64_t>(pos.size());
+    const int64_t block = std::clamp<int64_t>(mem_budget / std::max<int64_t>(1, L * 4 * 2), 16, 4096);
+    std::vector<float> buf;
+    std::vector<RowStatus> st;
+    std::vector<int32_t> slice;
+    std::vector<int64_t> at;
+    for (int64_t b0 = 0; b0 < n; b0 += block) {
+        const int64_t nb = std::min(block, n - b0);
+        buf.assign(static_cast<size_t>(nb * L), 0.0f);
+        slice.resize(static_cast<size_t>(nb));
+        for (int64_t i = 0; i < nb; i++) slice[static_cast<size_t>(i)] = ds.traces[static_cast<size_t>(pos[static_cast<size_t>(b0 + i)])];
+        if (!loadSampleBlock(ds.file.get(), ds.pipeline, 0, slice, ds.shifts, ds.first_sample, ds.raw_ns, L, 0, L,
+                             buf.data(), [&](int64_t done) { return !progress || progress(b0 + done, n); }, &st)) {
+            err = "Cancelled.";
+            return false;
+        }
+        // Keep the good rows, packed to the front of the block.
+        at.clear();
+        int64_t kept = 0;
+        for (int64_t i = 0; i < nb; i++) {
+            const float* r = buf.data() + i * L;
+            RowStatus s = st[static_cast<size_t>(i)];
+            if (s == RowStatus::Ok) {
+                for (int64_t k = 0; k < L; k++)
+                    if (!std::isfinite(r[k])) { drops.nonfinite++; s = RowStatus::Discarded; break; }
+            } else if (s == RowStatus::Discarded) {
+                drops.discarded++;
+            } else if (s == RowStatus::ReadFailed) {
+                drops.read_failed++;
+            } else {
+                drops.edge++;
+            }
+            if (s != RowStatus::Ok) continue;
+            if (kept != i) std::copy(r, r + L, buf.data() + kept * L);
+            at.push_back(b0 + i);
+            kept++;
+        }
+        if (kept && !fn(buf.data(), kept, at.data())) { err = "Cancelled."; return false; }
+        if (progress && !progress(b0 + nb, n)) { err = "Cancelled."; return false; }
+    }
     return true;
 }
 

@@ -7,6 +7,7 @@
 #include "trs_file.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -16,13 +17,23 @@ namespace ta {
 struct DataSpec {
     std::vector<std::string> files;   // trace files, capture folders, .trslist
     std::string chain;                // Chain file: its Add Transform / Clear Pipeline steps
-    std::string shifts;               // CSV from the GUI's Export Shifts
+    std::string shifts;               // the GUI's Export Shifts CSV, or a pattern-shift file as FILE#pattern
     std::string require;              // a label: traces where it is 0 are left out (e.g. "ok")
-    std::string traces;               // "A:B", "A:", ":B"; empty = all (after the filters, shuffle)
+    std::string traces;               // "A:B", "A:", ":B" of the trace numbers (after --shuffle); empty = all
     int64_t     shuffle_seed = -1;    // -1: file order
     std::string split_file;           // .npy of trace numbers to use instead of traces/shuffle
     std::string window;               // raw samples "A:B"; empty = whole trace
     std::vector<int32_t> explicit_traces;   // set by crossfit: exactly these, after the filters
+};
+
+// Rows left out while streaming, and why.
+struct DropCounts {
+    int64_t discarded = 0;   // no usable shift
+    int64_t read_failed = 0;
+    int64_t edge = 0;        // the shifted window runs past the trace
+    int64_t nonfinite = 0;   // NaN or infinity after the pipeline
+    int64_t total() const { return discarded + read_failed + edge + nonfinite; }
+    std::string describe() const;
 };
 
 struct Dataset {
@@ -33,6 +44,7 @@ struct Dataset {
     int64_t first_sample = 0, raw_ns = 0;   // the raw window
     int64_t L = 0;                    // its length after the pipeline
     int32_t dropped_require = 0, dropped_shift = 0;
+    std::string shift_source;         // the file (and pattern) the shifts came from
 };
 
 // "A:B" with either side optional, against a length: [lo, hi). False if malformed.
@@ -49,5 +61,14 @@ bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err);
 
 // A deterministic shuffle, the same on every platform (splitmix64 + Fisher-Yates).
 void shuffleTraces(std::vector<int32_t>& v, uint64_t seed);
+
+// Streams ds.traces[pos[i]] over the window in blocks that fit mem_budget.
+// Rows that aren't real data (see RowStatus) or hold non-finite values are
+// left out and counted; fn gets each block's rows (ds.L floats each) and the
+// positions (into pos) of the rows it got. fn → false or progress → false cancels.
+bool streamRows(const Dataset& ds, const std::vector<int64_t>& pos, int64_t mem_budget,
+                const std::function<bool(int64_t, int64_t)>& progress,
+                const std::function<bool(const float* x, int64_t nb, const int64_t* at)>& fn,
+                DropCounts& drops, std::string& err);
 
 }  // namespace ta

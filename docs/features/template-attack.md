@@ -37,6 +37,10 @@ same passes over the traces.
 - **Selection:** counts bytes of the label (elements, for `value`).
 - **Missing labels:** a trace whose label is missing, or outside the `value`
   range, is left out.
+- **Signed labels:** `value` reads signed and unsigned label types as they
+  are stored (`uint8` 200 is 200, `int8` −56 is −56).
+- **Names:** two targets that give a variable the same name are an error.
+- **Words:** `hw32`/`hw16` selections must start on a word boundary.
 
 A Python target is a script with `get_classes(labels)`:
 - `labels` is a dict of NumPy arrays by label name; for example,
@@ -92,8 +96,10 @@ scatter matrix are gathered.
 | `pca` | the leading eigenvectors of the between-class scatter (Archambeau et al. 2006); `--dims` of them |
 | `lda` | Fisher's discriminant, `Sb v = λ Sw v` (Standaert & Archambeau 2008); at most C − 1 dimensions |
 
-For `pca` and `lda`, `--pre-k` points go in. The default is
-max(k, min(100, n / (4C))).
+For `pca` and `lda`, `--pre-k` points go in. The default is about 10 traces
+per point, max(k, min(200, (n − C) / 10)); the value used is logged and saved
+in the model. `--dims` is clamped to the number of trained classes − 1 (and
+to the points), with a note.
 
 **Templates:**
 - **Covariance:** Gaussian, with one pooled within-class covariance shared by
@@ -103,9 +109,15 @@ max(k, min(100, n / (4C))).
   - `--shrink oas` or `--shrink α` pulls the covariance towards a multiple of
     the identity. OAS follows Chen et al. 2010.
   - `--ridge r` adds r·tr/d to the diagonal.
-- **Prior:** `--prior auto` is binomial for HW targets and uniform otherwise.
-- **Small classes:** classes with fewer than `--min-class-count` traces get no
-  template.
+- **Prior:** `--prior auto` is binomial for HW targets and uniform otherwise;
+  `empirical` uses the profiling counts. The prior is added after the
+  likelihood, so a temperature (see calibration) scales the evidence only:
+  log p = (likelihood) / T + log prior, normalised.
+- **Small classes (`--missing`):** with `shrink` (default), the mean of a class
+  with fewer than `--min-class-count` traces is pulled towards the mean of all
+  classes, (n·μc + κ·μ̄) / (n + κ) with κ = min-class-count; a class never seen
+  gets μ̄. Every class keeps a finite probability, so one rare value can't make
+  the truth impossible. `exclude` gives such classes probability 0 instead.
 - **Variables that can't be templated:** for example, a bit that never
   changes. These are reported, and score as the uniform prior.
 
@@ -121,8 +133,13 @@ value, E[x | v] = f(v)·β, with one noise covariance for all values
 - `--basis hw`: f(v) is 1 and the value's Hamming weight.
 
 The value is taken in two's complement, `--basis-bits N` bits wide. The
-default is as wide as the values need; give 16 to match a 16-bit register.
-Points are picked by R² of the regression (`r2`).
+default is as wide as the values need (for signed HW, the label element's
+width); give 16 to match a 16-bit register. Points are picked by R² of the
+regression (`r2`). `--beta-ridge R` adds R to the regression's diagonal (not
+the intercept) when traces are few for the basis.
+
+The linear model needs targets with values: `bits`, `byte`, `lowK`, `value`.
+HW and Python targets have classes without values and are refused.
 
 Every class gets a template, including classes never seen in profiling, and
 the fit needs far fewer traces than one template per class. That makes it
@@ -138,8 +155,9 @@ its HW, are `--basis hw` on a `value[...]` target.
 
 **Calibration:** `ta calibrate --posteriors val.npz --model m.npz --out m_cal.npz`
 fits one temperature per variable (`--global`: one for all) on posteriors of
-validation traces with known labels. It minimises the negative
-log-likelihood of the truth and writes a copy of the model. Its posteriors
+validation traces with known labels. It scales the likelihood only (the
+prior stays), minimises the negative log-likelihood of the truth and writes
+a copy of the model. Its posteriors
 are then honest: classes given 90 % are right about 90 % of the time. The
 validation traces must be separate from both the profiling and the attack
 traces.
@@ -148,17 +166,25 @@ traces.
 `--folds K --out post.npz`. It profiles on all folds but one and attacks
 that one, for every fold. The output has posteriors for every trace, each
 from a model that never saw it, which is the honest training data for a
-GNN or belief propagation. The folds' models are kept next to `--out`.
+GNN or belief propagation. The folds' models are kept next to `--out`, and
+the output's `fold` says which fold scored each trace. A variable counts as
+templated only if every fold's model templated it.
 
 ## Evaluation
 
-**Per variable**, `ta evaluate` reports:
-- accuracy, with a 95 % Wilson interval
+**Per variable**, `ta evaluate` reports, with the chance level beside it:
+- accuracy, with a 95 % Wilson interval (chance 1/C)
 - top-5 accuracy
-- mean rank of the true class (ties count half)
-- guessing entropy: the mean of log₂(rank + 1)
+- mean rank of the true class (ties count half; a NaN probability counts as
+  the worst rank)
+- `mean_log2_rank`: the mean of log₂(rank + 1), often called guessing
+  entropy (chance about log₂C − 1.44 for large C, 6.58 bits for 256 classes)
 - perceived information: H(prior) + the mean of log₂ p(true), in bits per
   trace
+
+Variables without a template (they score as the prior) and traces the attack
+couldn't read are left out. Top-K posteriors give the per-variable metrics
+from the stored rank of the truth; group ranks need dense posteriors.
 
 **Per group of variables** (`--groups`):
 - `words`: each 32-bit word of a bit target
@@ -167,7 +193,8 @@ GNN or belief propagation. The folds' models are kept next to `--out`.
 
 For each trace, it reports the log₂ rank of the group's true value among all
 its combinations. The rank is estimated by histogram convolution (Glowacz et
-al. 2015), with bounds in the JSON report.
+al. 2015), with bounds in the JSON report. Impossible classes (probability 0)
+rank below every possible combination. `--groups none` skips groups.
 
 ## Files
 
@@ -176,18 +203,28 @@ with `json.loads(z["meta"].tobytes())`.
 
 | File | Contents |
 |---|---|
-| model | `pois`, `center`, `proj`, `cov`, `log_prior`, `count`, `temperature` per variable; `means` for class templates, `beta` and `basis` for linear ones. `meta` holds the targets, window, pipeline (as Chain steps), whether shifts were used, and every setting. |
-| posteriors | `logp` (n, variables, classes) normalised natural logs; or `prob` (linear, for SCALib `set_evidence`); or `llr` (log p1/p0); or `topk:K` — `idx` (n, variables, K) classes, most likely first, and `val` their probabilities as float16 (for many classes). Always `truth` (−1 = unknown), `traces`; dense ones also `log_prior`. |
+| model | `pois`, `center`, `proj`, `cov`, `log_prior`, `count`, `temperature` per variable; `means` for class templates, `beta` and `basis` for linear ones; `profile_traces`, the trace numbers it was fitted on. `meta` holds the targets, window, pipeline (as Chain steps), the shift file, and every setting. Loading checks the kind and the arrays' shapes. |
+| posteriors (version 2) | `logp` (n, variables, classes) normalised natural logs; or `prob` (linear, for SCALib `set_evidence`); or `llr` (log p1/p0); or `topk:K` — `idx` (n, variables, K) int32 classes, most likely first, `logp` (n, variables, K) their float32 log-probabilities and `log_rest` (n, variables) the log of the rest. Always `truth` (−1 = unknown, or outside the model's classes), `truth_rank` and `truth_logp`, `valid` (0 = the trace couldn't be read; its rows are the prior), `traces`, `n_classes`, `log_prior` (the prior included in `logp`), `fitted`; crossfit adds `fold`. |
 | poi | `score_<method>` (variables, samples), `pois_<method>` (variables, k) |
 | statistics | per-class sums from pass 1, for `--stats-in` |
 
-`attack` takes the window and pipeline from the model. Give the attack traces'
-own `--shifts`.
+`attack` takes the window and pipeline from the model and checks:
+- the window matches the model's (leave `--window` out);
+- a model profiled on aligned traces gets `--shifts` for the attack traces
+  (`--allow-unaligned` to skip);
+- none of the traces were used to fit the model, when the files are the same
+  (`--allow-overlap` to skip);
+- the true classes come from labels with the model's variable names; values
+  outside the model's classes are left unknown, with a warning.
+
+Traces that can't be read, are cut off by a shift, or contain NaN/inf samples
+are counted and reported per reason, in every command.
 
 ## Not yet
 
-- **Pattern alignment:** several regions, each with its own shifts. Use one
-  alignment with Export Shifts for now.
+- **Per-variable windows:** several regions, each with its own shifts (one
+  pattern per region). For now one `--shifts` (a CSV or `FILE#pattern`) for
+  all variables.
 - **Per-class covariances.**
 - **Accumulating over traces for a fixed key:** rank vs. number of traces.
 - **Masked or conditional templates.**

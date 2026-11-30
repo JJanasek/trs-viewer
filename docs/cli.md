@@ -15,13 +15,13 @@ trs-cli ta --help
 | Option | Meaning |
 |---|---|
 | `--data PATH` (repeatable, or positional) | trace file, capture folder, `.trslist`; several are one set |
-| `--traces A:B` | traces A to B−1 (either side optional, negative counts from the end) |
+| `--traces A:B` | trace numbers A to B−1 of the file (either side optional, negative counts from the end), before `--require` and `--shifts` leave any out — so the same `--traces` picks the same traces whatever the filters |
 | `--window A:B` | raw samples to use |
 | `--shuffle SEED` | shuffle the traces (the same on every machine) before `--traces` |
 | `--split-file idx.npy` | exactly these trace numbers (e.g. a NumPy split) |
 | `--require LABEL` | leave out traces where the label is 0 (e.g. `ok`) |
 | `--chain pipeline.json` | the pipeline: a Chain file's transform steps |
-| `--shifts shifts.csv` | alignment from the GUI's Export Shifts; traces it doesn't cover are left out |
+| `--shifts shifts.csv` | alignment from the GUI's Export Shifts; traces it doesn't cover, or marks discarded, are left out. A pattern-shift export with several patterns takes `FILE#pattern` |
 
 General: `--threads N` (default 4), `--mem 4G` (memory budget; default the
 smaller of 4 GB and half of the free memory — a run that wouldn't fit stops
@@ -48,7 +48,9 @@ trs-cli ta profile ... --dump-recipe              # print the options as a recip
 ```
 
 The `data` block gives defaults for every step that reads traces; a step's own
-keys override it.
+keys override it. `attack` doesn't take `window`, `chain` or `target` from it:
+those come from the model. Keys may be written with `-` or `_`. Unknown keys,
+`null` and objects as values are errors, reported with the recipe's path.
 
 ## Exit codes
 

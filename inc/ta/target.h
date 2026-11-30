@@ -36,6 +36,10 @@ struct Variable {
     int64_t value_offset = 0;  // class c is the value c + value_offset (value kind)
     Prior prior = Prior::Uniform;
     int32_t spec = 0;          // index of its spec
+    // class_value holds the actual value (bit, byte, element), so models over
+    // the value's bits make sense; false for HW classes and Python classes.
+    bool numeric = false;
+    int elem_bits = 0;         // bits of the label element the value comes from (0 = unknown)
 };
 
 struct VariableSet {

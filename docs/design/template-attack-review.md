@@ -135,6 +135,27 @@ Also rename `ge` to `mean_log2_rank` and print chance baselines. Chance on 256 c
   - scoped `defaults`;
   - step `id`s with `@prof.model` references.
 
+### Phase 0 status (2026-11-30)
+
+Done: B1–B19 and B12+, the `mean_log2_rank` rename and chance baselines. In short:
+- B4/B19: per-row status from `loadSampleBlock`, plus `streamRows`, which drops
+  and counts edge, read-failed, discarded and non-finite rows. topK ignores
+  non-finite scores.
+- B6: `--missing shrink` is the default.
+- B7/B8: shared `writePosteriors`, version 2.
+- B11: absolute `--traces`, `profile_traces` in the model, and an overlap
+  check in attack.
+- B16: the prior is added after tempering, and calibrate fits on the
+  likelihood.
+- B18: auto pre-k is max(k, min(200, (n − C)/10)). Dims are clamped to the
+  trained classes − 1.
+
+Left open:
+- `min_dist` still defaults to 1.
+- B2 matches the truth by name and treats classes outside the model's as
+  unknown, but n_classes is not yet passed to the Python hook.
+- B15 counts labels in profile only.
+
 ## 4. Roadmap
 
 | Phase | Items | Effort |

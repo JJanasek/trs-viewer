@@ -131,6 +131,17 @@ KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::str
         p.fit.prior = value;
         return KeyResult::Used;
     }
+    if (key == "beta_ridge") {
+        char* end = nullptr;
+        p.fit.beta_ridge = std::strtod(value.c_str(), &end);
+        if (!(end && *end == '\0') || p.fit.beta_ridge < 0) { err = "beta_ridge: a number ≥ 0"; return KeyResult::Error; }
+        return KeyResult::Used;
+    }
+    if (key == "missing") {
+        if (value != "shrink" && value != "exclude") { err = "missing: shrink or exclude"; return KeyResult::Error; }
+        p.fit.missing = value;
+        return KeyResult::Used;
+    }
     if (key == "model") { p.model = value; return KeyResult::Used; }
     if (key == "null_labels") return intKey(key, value, 0, INT64_MAX, p.null_seed, err);
     return KeyResult::Unknown;
@@ -140,6 +151,8 @@ KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::strin
     if (const KeyResult r = applyDataKey(a.data, key, value, err); r != KeyResult::Unknown) return r;
     if (key == "model") { a.model = value; return KeyResult::Used; }
     if (key == "out")   { a.out = value; return KeyResult::Used; }
+    if (key == "allow_overlap")   { a.allow_overlap = value.empty() || value == "1" || value == "true"; return KeyResult::Used; }
+    if (key == "allow_unaligned") { a.allow_unaligned = value.empty() || value == "1" || value == "true"; return KeyResult::Used; }
     if (key == "format") {
         if (value.rfind("topk:", 0) == 0) {
             int64_t k = 0;
@@ -161,8 +174,8 @@ KeyResult applyEvaluateKey(EvaluateStep& e, const std::string& key, const std::s
     if (key == "report")     { e.report = value; return KeyResult::Used; }
     if (key == "groups") {
         for (const std::string& g : splitList(value))
-            if (g != "auto" && g != "words" && g != "bytes" && g != "all") {
-                err = "groups: auto, words, bytes, all (comma-separated)";
+            if (g != "auto" && g != "words" && g != "bytes" && g != "all" && g != "none") {
+                err = "groups: auto, words, bytes, all, none (comma-separated)";
                 return KeyResult::Error;
             }
         e.groups = value;

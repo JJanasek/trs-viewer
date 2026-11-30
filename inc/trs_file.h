@@ -39,8 +39,10 @@ struct TrsTraceParam {
     uint16_t length = 0;   // byte length of the parameter value (count × element size)
     uint8_t  type   = 0;   // TrsParamType
     uint16_t count  = 1;   // number of elements
+    bool     is_unsigned = false;   // from a NumPy u1/u2/u4/u8 label (TRS itself has no unsigned types)
     bool operator==(const TrsTraceParam& o) const {
-        return offset == o.offset && length == o.length && type == o.type && count == o.count;
+        return offset == o.offset && length == o.length && type == o.type && count == o.count
+            && is_unsigned == o.is_unsigned;
     }
 };
 

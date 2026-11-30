@@ -132,8 +132,8 @@ bool Template::finish(std::string& err) {
     cov = c;
     A = llt.solve(means.transpose());   // d × C
     b.resize(means.rows());
-    for (Eigen::Index k = 0; k < means.rows(); k++)
-        b(k) = std::isfinite(log_prior(k)) ? -0.5 * means.row(k).dot(A.col(k)) + log_prior(k) : kNegInf;
+    for (Eigen::Index k = 0; k < means.rows(); k++) b(k) = -0.5 * means.row(k).dot(A.col(k));
+    if (!A.allFinite() || !b.allFinite()) { err = "the template has non-finite values"; return false; }
     return true;
 }
 
@@ -144,6 +144,7 @@ void Template::score(const float* x, double* out) const {
     const Eigen::VectorXd z = proj.transpose() * xc;
     Eigen::VectorXd l = A.transpose() * z + b;
     if (temperature != 1) l /= temperature;
+    l += log_prior;
     double m = kNegInf;
     for (Eigen::Index c = 0; c < C; c++) m = std::max(m, l(c));
     double s = 0;
@@ -166,15 +167,20 @@ bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const 
     if (trained < 2) { err = "fewer than 2 classes with at least " + std::to_string(cfg.min_class_count) + " traces"; return false; }
     if (n - present < 1) { err = "too few traces for the classes"; return false; }
     const Eigen::VectorXd mbar = g.class_sum.colwise().sum().transpose() / n;
-    // Within-class scatter, pooled over every class with traces; between-class scatter.
+    // Within-class scatter, pooled over every class with traces; between-class
+    // scatter over the well-estimated (trained) classes only.
     Eigen::MatrixXd Sw = g.gram.selfadjointView<Eigen::Lower>();
     Eigen::MatrixXd Sb = Eigen::MatrixXd::Zero(P, P);
+    double n_trained = 0;
+    for (Eigen::Index c = 0; c < C; c++) if (g.class_n(c) >= cfg.min_class_count) n_trained += g.class_n(c);
     for (Eigen::Index c = 0; c < C; c++) {
         if (g.class_n(c) <= 0) continue;
         Sw.noalias() -= g.class_n(c) * mu.row(c).transpose() * mu.row(c);
+        if (g.class_n(c) < cfg.min_class_count) continue;
         const Eigen::VectorXd d = mu.row(c).transpose() - mbar;
-        Sb.noalias() += (g.class_n(c) / n) * d * d.transpose();
+        Sb.noalias() += (g.class_n(c) / n_trained) * d * d.transpose();
     }
+    std::string note;
     Eigen::MatrixXd Sigma = Sw / (n - present);
     Sigma = 0.5 * (Sigma + Sigma.transpose());
 
@@ -183,13 +189,17 @@ bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const 
         if (cfg.shrink == "oas") alpha = -1;   // decided per matrix below
         else alpha = std::clamp(std::strtod(cfg.shrink.c_str(), nullptr), 0.0, 1.0);
     }
-    const Eigen::Index max_d = std::min<Eigen::Index>(C - 1, P);
+    // Sb has rank at most (trained classes − 1): directions beyond that are noise.
+    const Eigen::Index max_d = std::min<Eigen::Index>(trained - 1, P);
     Eigen::MatrixXd W;
     if (cfg.reduce == Reduce::Samples) {
         W = Eigen::MatrixXd::Identity(P, P);
     } else {
-        const Eigen::Index d = cfg.dims > 0 ? std::min<Eigen::Index>(cfg.dims, cfg.reduce == Reduce::LDA ? max_d : P)
-                                            : std::max<Eigen::Index>(1, std::min<Eigen::Index>(max_d, 10));
+        Eigen::Index d = cfg.dims > 0 ? cfg.dims : std::max<Eigen::Index>(1, std::min<Eigen::Index>(max_d, 10));
+        if (d > max_d) {
+            note = "dims " + std::to_string(d) + " → " + std::to_string(max_d) + " (the between-class rank)";
+            d = max_d;
+        }
         if (cfg.reduce == Reduce::PCA) {
             Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(Sb);
             W = es.eigenvectors().rightCols(d).rowwise().reverse();
@@ -209,11 +219,30 @@ bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const 
     shrinkTowardsIdentity(cov, a);
     if (cfg.ridge > 0) cov.diagonal().array() += cfg.ridge * cov.trace() / static_cast<double>(cov.rows());
 
+    // Classes with too few traces: means pulled towards the grand mean (none: the grand mean itself).
+    int shrunk = 0;
+    if (cfg.missing == "shrink") {
+        const double kappa = std::max(1, cfg.min_class_count);
+        for (Eigen::Index c = 0; c < C; c++) {
+            const double nc = g.class_n(c);
+            if (nc >= cfg.min_class_count) continue;
+            const Eigen::RowVectorXd m = nc > 0 ? Eigen::RowVectorXd(mu.row(c)) : Eigen::RowVectorXd(mbar.transpose());
+            mu.row(c) = (nc * m + kappa * mbar.transpose()) / (nc + kappa);
+            shrunk++;
+        }
+        if (shrunk) note += std::string(note.empty() ? "" : "; ") + "classes with few traces shrunk toward the mean of all";
+    } else if (cfg.missing != "exclude") {
+        err = "missing: shrink or exclude";
+        return false;
+    }
+
     t = Template{};
     t.pois = pois;
     t.center = g.shift + mbar;
     t.proj = W;
     t.means = (mu.rowwise() - mbar.transpose()) * W;
+    t.note = note;
+    t.trained_classes = trained;
     t.cov = cov;
     t.shrink_alpha = a;
     t.count.resize(static_cast<size_t>(C));
@@ -223,10 +252,10 @@ bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const 
     double total = 0;
     for (Eigen::Index c = 0; c < C; c++) {
         t.count[static_cast<size_t>(c)] = static_cast<int64_t>(g.class_n(c));
-        if (g.class_n(c) < cfg.min_class_count) continue;
+        if (g.class_n(c) < cfg.min_class_count && cfg.missing == "exclude") continue;
         if (prior == "uniform") t.log_prior(c) = 0;
         else if (prior == "binomial") t.log_prior(c) = logBinomialProb(static_cast<int>(C - 1), static_cast<int>(c));
-        else if (prior == "empirical") t.log_prior(c) = std::log(g.class_n(c));
+        else if (prior == "empirical") t.log_prior(c) = std::log(std::max(0.5, g.class_n(c)));
         else { err = "unknown prior '" + cfg.prior + "' (auto, uniform, binomial, empirical)"; return false; }
         total += std::exp(t.log_prior(c));
     }
@@ -235,32 +264,19 @@ bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const 
 }
 
 bool accumulatePois(const Dataset& ds, const VariableSet& vs, PoiGram& gram, int64_t mem_budget,
-                    const std::function<bool(int64_t, int64_t)>& progress, std::string& err) {
+                    const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err) {
     const size_t V = vs.vars.size();
-    std::vector<int32_t> traces;
-    std::vector<uint16_t> classes;
-    for (size_t t = 0; t < ds.traces.size(); t++) {
-        const uint16_t* c = vs.classes.data() + t * V;
-        if (std::find(c, c + V, kUnknownClass) != c + V) continue;
-        traces.push_back(ds.traces[t]);
-        classes.insert(classes.end(), c, c + V);
-    }
-    const int64_t L = ds.L, nk = static_cast<int64_t>(traces.size());
-    const int64_t block = std::clamp<int64_t>(mem_budget / std::max<int64_t>(1, L * 4 * 2), 16, 4096);
-    std::vector<float> buf;
-    for (int64_t b0 = 0; b0 < nk; b0 += block) {
-        const int64_t nb = std::min(block, nk - b0);
-        buf.assign(static_cast<size_t>(nb * L), 0.0f);
-        const std::vector<int32_t> slice(traces.begin() + b0, traces.begin() + b0 + nb);
-        if (!loadSampleBlock(ds.file.get(), ds.pipeline, 0, slice, ds.shifts, ds.first_sample, ds.raw_ns, L, 0, L,
-                             buf.data(), [&](int64_t done) { return !progress || progress(b0 + done, nk); })) {
-            err = "Cancelled.";
-            return false;
-        }
-        gram.add(buf.data(), nb, L, classes.data() + b0 * static_cast<int64_t>(V));
-        if (progress && !progress(b0 + nb, nk)) { err = "Cancelled."; return false; }
-    }
-    return true;
+    const std::vector<int64_t> pos = knownRows(vs, ds.traces.size());
+    if (pos.size() < 3) { err = "Fewer than 3 traces with every label known."; return false; }
+    std::vector<uint16_t> cls;
+    return streamRows(ds, pos, mem_budget, progress, [&](const float* x, int64_t nb, const int64_t* at) {
+        cls.resize(static_cast<size_t>(nb) * V);
+        for (int64_t i = 0; i < nb; i++)
+            std::copy_n(vs.classes.begin() + pos[static_cast<size_t>(at[i])] * static_cast<int64_t>(V), V,
+                        cls.begin() + i * static_cast<int64_t>(V));
+        gram.add(x, nb, ds.L, cls.data());
+        return true;
+    }, drops, err);
 }
 
 
@@ -276,7 +292,12 @@ bool parseBasis(const std::string& s, Basis& b, std::string& err) {
 const char* basisName(Basis b) { return b == Basis::Bits ? "bits" : "hw"; }
 
 int basisWidth(const Variable& v) {
-    const int64_t lo = v.value_offset, hi = v.value_offset + v.n_classes - 1;
+    int64_t lo = v.value_offset, hi = v.value_offset + v.n_classes - 1;
+    if (!v.class_value.empty()) {
+        const auto [a, b] = std::minmax_element(v.class_value.begin(), v.class_value.end());
+        lo = static_cast<int64_t>(*a);
+        hi = static_cast<int64_t>(*b);
+    }
     int w = 1;
     if (lo < 0) {
         while (-(int64_t(1) << (w - 1)) > lo || (int64_t(1) << (w - 1)) <= hi) w++;
@@ -292,7 +313,9 @@ Eigen::MatrixXd basisMatrix(const Variable& v, Basis b, int bits) {
     Eigen::MatrixXd F = Eigen::MatrixXd::Zero(C, K);
     const uint64_t mask = W >= 64 ? ~uint64_t(0) : (uint64_t(1) << W) - 1;
     for (Eigen::Index c = 0; c < C; c++) {
-        const uint64_t u = static_cast<uint64_t>(v.value_offset + c) & mask;
+        const int64_t value = c < static_cast<Eigen::Index>(v.class_value.size())
+            ? static_cast<int64_t>(v.class_value[static_cast<size_t>(c)]) : v.value_offset + c;
+        const uint64_t u = static_cast<uint64_t>(value) & mask;
         F(c, 0) = 1;
         if (b == Basis::Bits) for (int j = 0; j < W; j++) F(c, 1 + j) = static_cast<double>((u >> j) & 1);
         else F(c, 1) = static_cast<double>(__builtin_popcountll(u));
@@ -385,48 +408,41 @@ std::vector<float> LinearStats::r2(size_t v) const {
 }
 
 bool accumulateLinear(const Dataset& ds, const VariableSet& vs, LinearStats& st, int64_t mem_budget,
-                      const std::function<bool(int64_t, int64_t)>& progress, std::string& err) {
+                      const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err) {
     const size_t V = vs.vars.size();
-    std::vector<int32_t> traces;
-    std::vector<uint16_t> classes;
-    for (size_t t = 0; t < ds.traces.size(); t++) {
-        const uint16_t* c = vs.classes.data() + t * V;
-        if (std::find(c, c + V, kUnknownClass) != c + V) continue;
-        traces.push_back(ds.traces[t]);
-        classes.insert(classes.end(), c, c + V);
-    }
-    if (traces.size() < 3) { err = "Fewer than 3 traces with every label known."; return false; }
-    const int64_t L = ds.L, nk = static_cast<int64_t>(traces.size());
-    const int64_t block = std::clamp<int64_t>(mem_budget / std::max<int64_t>(1, L * 4 * 2), 16, 4096);
-    std::vector<float> buf;
-    for (int64_t b0 = 0; b0 < nk; b0 += block) {
-        const int64_t nb = std::min(block, nk - b0);
-        buf.assign(static_cast<size_t>(nb * L), 0.0f);
-        const std::vector<int32_t> slice(traces.begin() + b0, traces.begin() + b0 + nb);
-        if (!loadSampleBlock(ds.file.get(), ds.pipeline, 0, slice, ds.shifts, ds.first_sample, ds.raw_ns, L, 0, L,
-                             buf.data(), [&](int64_t done) { return !progress || progress(b0 + done, nk); })) {
-            err = "Cancelled.";
-            return false;
-        }
-        st.add(buf.data(), nb, classes.data() + b0 * static_cast<int64_t>(V));
-        if (progress && !progress(b0 + nb, nk)) { err = "Cancelled."; return false; }
-    }
-    return true;
+    const std::vector<int64_t> pos = knownRows(vs, ds.traces.size());
+    if (pos.size() < 3) { err = "Fewer than 3 traces with every label known."; return false; }
+    std::vector<uint16_t> cls;
+    return streamRows(ds, pos, mem_budget, progress, [&](const float* x, int64_t nb, const int64_t* at) {
+        cls.resize(static_cast<size_t>(nb) * V);
+        for (int64_t i = 0; i < nb; i++)
+            std::copy_n(vs.classes.begin() + pos[static_cast<size_t>(at[i])] * static_cast<int64_t>(V), V,
+                        cls.begin() + i * static_cast<int64_t>(V));
+        st.add(x, nb, cls.data());
+        return true;
+    }, drops, err);
 }
 
-void linearMeans(Template& t, int32_t n_classes) {
+bool linearMeans(Template& t, int32_t n_classes, std::string& err) {
+    if (t.basis != 0 && t.basis != 1) { err = "unknown basis " + std::to_string(t.basis); return false; }
     Variable v;
     v.n_classes = n_classes;
     v.value_offset = t.value_offset;
     const Eigen::MatrixXd F = basisMatrix(v, t.basis == 1 ? Basis::Hw : Basis::Bits, t.basis_bits);
+    if (F.cols() != t.beta.rows()) { err = "beta doesn't fit the basis"; return false; }
     t.means = F * t.beta;
+    return true;
 }
 
 bool fitLinearTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const Variable& var,
                        Basis b, int bits_override, const FitConfig& cfg, Template& t, std::string& err) {
     const Eigen::Index P = static_cast<Eigen::Index>(pois.size()), C = var.n_classes;
     if (P == 0) { err = "no points of interest"; return false; }
-    const int W = bits_override > 0 ? bits_override : basisWidth(var);
+    if (!var.numeric) { err = "a linear model needs values (bits, byte, lowK, value targets), not HW or Python classes"; return false; }
+    int W = bits_override > 0 ? bits_override : basisWidth(var);
+    // The HW of a signed value depends on its register width: use the label element's.
+    const bool is_signed = !var.class_value.empty() && *std::min_element(var.class_value.begin(), var.class_value.end()) < 0;
+    if (b == Basis::Hw && is_signed && bits_override <= 0 && var.elem_bits > 0) W = var.elem_bits;
     const Eigen::MatrixXd F = basisMatrix(var, b, W);   // C × K
     const Eigen::Index K = F.cols();
     const double n = static_cast<double>(g.n);
@@ -435,8 +451,12 @@ bool fitLinearTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, 
     Eigen::MatrixXd FtF = Eigen::MatrixXd::Zero(K, K);
     for (Eigen::Index c = 0; c < C; c++) if (g.class_n(c) > 0) FtF.noalias() += g.class_n(c) * F.row(c).transpose() * F.row(c);
     const Eigen::MatrixXd FtY = F.transpose() * g.class_sum;   // K × P
-    if (cfg.ridge > 0) FtF.diagonal().array() += cfg.ridge * FtF.trace() / static_cast<double>(K);
-    const Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> cod(FtF);
+    // Ridge on the regression only (the intercept stays free); the residual
+    // below uses the plain FᵀF, so the ridge doesn't inflate the noise.
+    Eigen::MatrixXd FtFr = FtF;
+    if (cfg.beta_ridge > 0)
+        for (Eigen::Index k = 1; k < K; k++) FtFr(k, k) += cfg.beta_ridge * FtF.trace() / static_cast<double>(K);
+    const Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> cod(FtFr);
     const Eigen::MatrixXd beta = cod.solve(FtY);               // K × P
     // Residual scatter: YᵀY − YᵀFβ − βᵀFᵀY + βᵀFᵀFβ
     const Eigen::MatrixXd G = g.gram.selfadjointView<Eigen::Lower>();
@@ -447,6 +467,7 @@ bool fitLinearTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, 
     if (cfg.shrink == "oas") alpha = oasAlpha(cov, n - static_cast<double>(cod.rank()));
     else if (cfg.shrink != "none") alpha = std::clamp(std::strtod(cfg.shrink.c_str(), nullptr), 0.0, 1.0);
     shrinkTowardsIdentity(cov, alpha);
+    if (cfg.ridge > 0) cov.diagonal().array() += cfg.ridge * cov.trace() / static_cast<double>(cov.rows());
 
     t = Template{};
     t.pois = pois;
@@ -457,6 +478,8 @@ bool fitLinearTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, 
     t.basis_bits = W;
     t.value_offset = var.value_offset;
     t.means = F * beta;
+    t.trained_classes = static_cast<int32_t>(C);
+    if (b == Basis::Hw && is_signed && bits_override <= 0) t.note = "HW of " + std::to_string(W) + "-bit two's complement";
     t.cov = cov;
     t.shrink_alpha = alpha;
     t.count.resize(static_cast<size_t>(C));

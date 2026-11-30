@@ -649,6 +649,7 @@ bool TrsFile::parseHeader(const uint8_t* data, size_t size, std::string& error) 
                 p.count  = static_cast<uint16_t>(v[j] | (v[j+1] << 8));      j += 2;
                 p.offset = static_cast<uint16_t>(v[j] | (v[j+1] << 8));      j += 2;
                 p.length = static_cast<uint16_t>(std::min(0xFFFF, p.count * trsParamElemSize(p.type)));
+                p.is_unsigned = p.type == TrsParamType::BYTE;   // key and data bytes
                 header_.param_map[name] = p;
             }
             break;

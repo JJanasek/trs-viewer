@@ -38,14 +38,16 @@ const char* kTaUsage =
     "         --out poi.npz  --stats-out stats.npz  --stats-in stats.npz (merge)\n"
     "profile: --poi snr|sosd|sost|t|corr|f  --k 20  --min-dist 1  --reduce samples|pca|lda\n"
     "         --pre-k N  --dims N  --shrink none|oas|ALPHA  --ridge R  --prior auto|uniform|binomial|empirical\n"
-    "         --min-class-count 2  --model model.npz\n"
+    "         --min-class-count 2  --missing shrink|exclude  --model model.npz\n"
     "attack:  --model model.npz  --out post.npz  --format logpmf|prob|llr|topk:K (the window and pipeline\n"
     "         come from the model; give the attack traces' own --shifts)\n"
+    "         --allow-overlap (score the model's own traces)  --allow-unaligned (an aligned model without --shifts)\n"
     "linear:  --model-kind linear [--basis bits|hw] [--basis-bits N]: a stochastic model (mean linear in\n"
-    "         the value's bits or HW, one noise covariance); every class gets a template; POIs by R²\n"
+    "         the value's bits or HW, one noise covariance); every class gets a template; POIs by R²;\n"
+    "         --beta-ridge R regularises the regression\n"
     "calibrate: --posteriors val_post.npz --model m.npz --out m_cal.npz [--global]\n"
     "crossfit: profile options + --folds K --out post.npz [--format logpmf|prob|llr]\n"
-    "evaluate: --posteriors post.npz  --groups auto|words|bytes|all  --bins 4000  --report r.json\n"
+    "evaluate: --posteriors post.npz  --groups auto|words|bytes|all|none  --bins 4000  --report r.json\n"
     "profile --null-labels SEED: shuffle the labels first (a control; nothing should be learnt)\n"
     "general: --threads 4  --mem 4G  --quiet\n";
 
@@ -128,11 +130,20 @@ int runCmd(const char* name, const Args& args, ApplyFn apply, RunFn run) {
     return runStep(name, step, rs, run);
 }
 
-// A JSON value as option values: arrays repeat the key.
-void jsonPairs(const QString& key, const QJsonValue& v, std::vector<std::pair<std::string, std::string>>& out) {
+// A JSON value as option values: arrays repeat the key. Objects and null
+// aren't option values.
+bool jsonPairs(const QString& key, const QJsonValue& v, std::vector<std::pair<std::string, std::string>>& out,
+               std::string& err) {
     if (v.isArray()) {
-        for (const QJsonValue& e : v.toArray()) jsonPairs(key, e, out);
-        return;
+        for (const QJsonValue& e : v.toArray()) {
+            if (e.isArray()) { err = key.toStdString() + ": a list inside a list"; return false; }
+            if (!jsonPairs(key, e, out, err)) return false;
+        }
+        return true;
+    }
+    if (v.isNull() || v.isUndefined() || v.isObject()) {
+        err = key.toStdString() + ": expected a string, number, true/false or a list of them";
+        return false;
     }
     QString s;
     if (v.isBool()) s = v.toBool() ? "true" : "false";
@@ -140,7 +151,8 @@ void jsonPairs(const QString& key, const QJsonValue& v, std::vector<std::pair<st
         const double d = v.toDouble();
         s = d == static_cast<double>(static_cast<int64_t>(d)) ? QString::number(static_cast<qint64>(d)) : QString::number(d, 'g', 17);
     } else s = v.toString();
-    out.push_back({key.toStdString(), s.toStdString()});
+    out.push_back({keyOf(key.toStdString()), s.toStdString()});   // model-kind = model_kind
+    return true;
 }
 
 // "steps.1.k=40", "data.window=0:100", "settings.threads=2"
@@ -181,7 +193,18 @@ int runRecipe(const Args& args) {
         std::fprintf(stderr, "ta run: %s: %s\n", path.c_str(), perr.errorString().toUtf8().constData());
         return 1;
     }
-    if (root.value("version").toInt(1) > 1) { std::fprintf(stderr, "ta run: made for a newer trs-cli\n"); return 1; }
+    if (root.value("version").toInt(1) > 1) { std::fprintf(stderr, "ta run: %s: made for a newer trs-cli\n", path.c_str()); return 1; }
+    for (auto it = root.begin(); it != root.end(); ++it) {
+        static const QStringList known{"version", "settings", "data", "steps", "name", "description", "comment"};
+        if (!known.contains(it.key())) {
+            std::fprintf(stderr, "ta run: %s: unknown key '%s' (version, settings, data, steps, name, description)\n",
+                         path.c_str(), it.key().toUtf8().constData());
+            return 2;
+        }
+    }
+    if (!root.value("settings").isUndefined() && !root.value("settings").isObject()) { std::fprintf(stderr, "ta run: %s: settings must be an object\n", path.c_str()); return 2; }
+    if (!root.value("data").isUndefined() && !root.value("data").isObject()) { std::fprintf(stderr, "ta run: %s: data must be an object\n", path.c_str()); return 2; }
+    if (!root.value("steps").isArray()) { std::fprintf(stderr, "ta run: %s: steps must be a list\n", path.c_str()); return 2; }
     for (const std::string& e : args.getAll("set")) {
         std::string err;
         if (!applySet(root, e, err)) { std::fprintf(stderr, "ta run: %s\n", err.c_str()); return 2; }
@@ -189,7 +212,10 @@ int runRecipe(const Args& args) {
     // Settings from the recipe, then the command line's.
     std::vector<std::pair<std::string, std::string>> settings;
     const QJsonObject set = root.value("settings").toObject();
-    for (auto it = set.begin(); it != set.end(); ++it) jsonPairs(it.key(), it.value(), settings);
+    for (auto it = set.begin(); it != set.end(); ++it) {
+        std::string err;
+        if (!jsonPairs(it.key(), it.value(), settings, err)) { std::fprintf(stderr, "ta run: %s: settings.%s\n", path.c_str(), err.c_str()); return 2; }
+    }
     for (const auto& [flag, value] : args.all())
         if (isSettingsKey(keyOf(flag))) settings.push_back({keyOf(flag), value});
         else if (flag != "set") { std::fprintf(stderr, "ta run: unknown option --%s\n", flag.c_str()); return 2; }
@@ -197,15 +223,27 @@ int runRecipe(const Args& args) {
     const QJsonArray steps = root.value("steps").toArray();
     if (steps.isEmpty()) { std::fprintf(stderr, "ta run: the recipe has no steps\n"); return 2; }
     for (int i = 0; i < steps.size(); i++) {
+        if (!steps[i].isObject()) { std::fprintf(stderr, "ta run: %s: step %d is not an object\n", path.c_str(), i); return 2; }
         const QJsonObject st = steps[i].toObject();
         const std::string kind = st.value("kind").toString().toStdString();
         std::vector<std::pair<std::string, std::string>> pairs = settings;
+        std::string err;
+        bool ok = true;
         // The recipe's data block: defaults for the steps that read traces.
+        // attack takes the window and pipeline from its model, and its targets too.
         if (kind != "evaluate" && kind != "calibrate")
-            for (auto it = data.begin(); it != data.end(); ++it)
-                if (!st.contains(it.key())) jsonPairs(it.key(), it.value(), pairs);
-        for (auto it = st.begin(); it != st.end(); ++it)
-            if (it.key() != "kind") jsonPairs(it.key(), it.value(), pairs);
+            for (auto it = data.begin(); ok && it != data.end(); ++it) {
+                if (st.contains(it.key())) continue;
+                if (kind == "attack" && (it.key() == "window" || it.key() == "chain" || it.key() == "target")) continue;
+                ok = jsonPairs(it.key(), it.value(), pairs, err);
+                if (!ok) err = "data." + err;
+            }
+        for (auto it = st.begin(); ok && it != st.end(); ++it)
+            if (it.key() != "kind") {
+                ok = jsonPairs(it.key(), it.value(), pairs, err);
+                if (!ok) err = "steps." + std::to_string(i) + "." + err;
+            }
+        if (!ok) { std::fprintf(stderr, "ta run: %s: %s\n", path.c_str(), err.c_str()); return 2; }
         std::fprintf(stdout, "== step %d: %s\n", i, kind.c_str());
         std::fflush(stdout);
         int rc = 2;
@@ -229,7 +267,7 @@ int runRecipe(const Args& args) {
             ta::EvaluateStep s;
             rc = applyPairs("evaluate", pairs, s, rs, ta::applyEvaluateKey) ? runStep("evaluate", s, rs, ta::runEvaluate) : 2;
         } else {
-            std::fprintf(stderr, "ta run: step %d: unknown kind '%s' (poi, profile, attack, evaluate, calibrate, crossfit)\n", i, kind.c_str());
+            std::fprintf(stderr, "ta run: %s: step %d: unknown kind '%s' (poi, profile, attack, evaluate, calibrate, crossfit)\n", path.c_str(), i, kind.c_str());
         }
         if (rc != 0) return rc;
     }
@@ -244,7 +282,7 @@ int taCommand(int argc, char** argv, int start) {
         return start >= argc ? 2 : 0;
     }
     const std::string cmd = argv[start];
-    const Args args(argc, argv, start + 1, {"quiet", "dump-recipe"});
+    const Args args(argc, argv, start + 1, {"quiet", "dump-recipe", "global", "allow-overlap", "allow-unaligned"});
     if (cmd == "run") return runRecipe(args);
     if (cmd == "poi") return runCmd<ta::PoiStep>("poi", args, ta::applyPoiKey, ta::runPoi);
     if (cmd == "profile") return runCmd<ta::ProfileStep>("profile", args, ta::applyProfileKey, ta::runProfile);

@@ -54,6 +54,8 @@ struct AttackStep {
     std::string out;          // posteriors .npz
     std::string format = "logpmf";   // logpmf, prob, llr, topk:K
     int topk = 0;
+    bool allow_overlap = false;      // score traces the model was fitted on (only for checks)
+    bool allow_unaligned = false;    // an aligned model on traces without --shifts
 };
 
 // Per-variable temperatures from validation posteriors, written into a copy of the model.

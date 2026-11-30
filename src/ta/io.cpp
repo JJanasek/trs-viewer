@@ -8,6 +8,7 @@
 #include <QString>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -208,6 +209,8 @@ bool saveModel(const std::string& path, const ModelFile& m, std::string& err) {
     e.push_back({"value_offset.npy", npy("<i8", {V}, voff)});
     e.push_back({"beta_rows.npy", npy("<i4", {V}, krows)});
     e.push_back({"beta.npy", npy("<f8", {V, K, D}, beta)});
+    if (!m.profile_traces.empty())
+        e.push_back({"profile_traces.npy", npy("<i4", {static_cast<int64_t>(m.profile_traces.size())}, m.profile_traces)});
     QJsonObject meta = m.meta;
     meta["format"] = "trs-ta-model";
     meta["version"] = 1;
@@ -246,6 +249,21 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
         return false;
     }
     const int64_t V = static_cast<int64_t>(nc.size()), P = s_pois[1], Dm = s_proj[2], C = s_means[1];
+    const QString kind = f.meta.value("model_kind").toString("gaussian_pooled");
+    if (kind != "gaussian_pooled" && kind != "linear") { err = path + ": unknown model kind '" + kind.toStdString() + "'"; return false; }
+    // Every per-variable array must have the variables' length.
+    if (s_pois[0] != V || s_proj[0] != V || s_means[0] != V || static_cast<int64_t>(fitted.size()) != V
+        || static_cast<int64_t>(npois.size()) != V || static_cast<int64_t>(dims.size()) != V
+        || static_cast<int64_t>(alpha.size()) != V || static_cast<int64_t>(center.size()) != V * P
+        || static_cast<int64_t>(cov.size()) != V * Dm * Dm) {
+        err = path + ": the arrays don't fit together (a damaged or foreign file)";
+        return false;
+    }
+    for (int64_t v = 0; v < V; v++)
+        if (npois[static_cast<size_t>(v)] > P || dims[static_cast<size_t>(v)] > Dm || nc[static_cast<size_t>(v)] < 1) {
+            err = path + ": variable " + std::to_string(v) + " doesn't fit the arrays";
+            return false;
+        }
     std::vector<int64_t> s_lp;
     std::vector<double> lp_tmp;
     getArray(f, "log_prior", lp_tmp, s_lp, err);
@@ -257,6 +275,8 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
         && getArray(f, "value_offset", voff, sh, err) && getArray(f, "beta_rows", krows, sh, err)
         && getArray(f, "beta", beta, s_beta, err) && s_beta.size() == 3;
     const bool have_temp = getArray(f, "temperature", temp, sh, err);
+    std::vector<int64_t> pt;
+    if (getArray(f, "profile_traces", pt, sh, err)) m.profile_traces.assign(pt.begin(), pt.end());
     err.clear();
     const QJsonArray vars = f.meta.value("variables").toArray();
     if (vars.size() != V) { err = path + ": variables don't match"; return false; }
@@ -293,7 +313,7 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
             t.count[static_cast<size_t>(k)] = count[static_cast<size_t>(v * Cl + k)];
         }
         if (have_temp) t.temperature = temp[vi];
-        if (have_linear && basis[vi] >= 0) {
+        if (have_linear && basis[vi] >= 0 && krows[vi] > 0) {
             const int64_t K = s_beta[1], Db = s_beta[2];
             t.basis = static_cast<int>(basis[vi]);
             t.basis_bits = static_cast<int>(bbits[vi]);
@@ -301,8 +321,9 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
             t.beta.resize(krows[vi], d);
             for (int64_t r = 0; r < krows[vi]; r++)
                 for (int64_t j = 0; j < d; j++) t.beta(r, j) = beta[static_cast<size_t>((v * K + r) * Db + j)];
-            linearMeans(t, static_cast<int32_t>(c));
+            if (!linearMeans(t, static_cast<int32_t>(c), err)) { err = path + ": " + var.name + ": " + err; return false; }
         } else {
+            if (c > C) { err = path + ": " + var.name + " has more classes than its means"; return false; }
             t.means.resize(c, d);
             for (int64_t k = 0; k < c; k++)
                 for (int64_t j = 0; j < d; j++) t.means(k, j) = means[static_cast<size_t>((v * C + k) * Dm + j)];
@@ -313,6 +334,107 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
         t.shrink_alpha = alpha[vi];
         if (!t.finish(err)) { err = path + ": " + var.name + ": " + err; return false; }
     }
+    return true;
+}
+
+bool writePosteriors(const std::string& path, const Posteriors& p, std::string& err) {
+    NpzEntries e;
+    const int64_t n = p.n, V = p.V, C = p.C;
+    if (p.kind == "logpmf") {
+        e.push_back({"logp.npy", npy("<f4", {n, V, C}, p.logp)});
+    } else if (p.kind == "prob") {
+        std::vector<double> pr(p.logp.size());
+        for (size_t i = 0; i < pr.size(); i++) pr[i] = std::exp(static_cast<double>(p.logp[i]));
+        e.push_back({"prob.npy", npy("<f8", {n, V, C}, pr)});
+    } else if (p.kind == "llr") {
+        std::vector<float> llr(static_cast<size_t>(n * V));
+        for (size_t i = 0; i < llr.size(); i++) llr[i] = p.logp[i * static_cast<size_t>(C) + 1] - p.logp[i * static_cast<size_t>(C)];
+        e.push_back({"llr.npy", npy("<f4", {n, V}, llr)});
+    } else {
+        e.push_back({"idx.npy", npy("<i4", {n, V, static_cast<int64_t>(p.K)}, p.idx)});
+        e.push_back({"logp.npy", npy("<f4", {n, V, static_cast<int64_t>(p.K)}, p.top_logp)});
+        e.push_back({"log_rest.npy", npy("<f4", {n, V}, p.log_rest)});
+    }
+    e.push_back({"truth.npy", npy("<i4", {n, V}, p.truth)});
+    if (!p.truth_rank.empty()) e.push_back({"truth_rank.npy", npy("<i4", {n, V}, p.truth_rank)});
+    if (!p.truth_logp.empty()) e.push_back({"truth_logp.npy", npy("<f4", {n, V}, p.truth_logp)});
+    e.push_back({"valid.npy", npy("|u1", {n}, p.valid)});
+    e.push_back({"traces.npy", npy("<i4", {n}, p.traces)});
+    if (!p.fold.empty()) e.push_back({"fold.npy", npy("<i4", {n}, p.fold)});
+    e.push_back({"n_classes.npy", npy("<i4", {V}, p.n_classes)});
+    e.push_back({"log_prior.npy", npy("<f8", {V, C}, p.log_prior)});
+    e.push_back({"fitted.npy", npy("<i4", {V}, p.fitted)});
+    QJsonObject meta = p.meta;
+    meta["format"] = "trs-ta-posteriors";
+    meta["version"] = 2;
+    meta["kind"] = QString::fromStdString(p.kind);
+    if (p.kind == "topk") meta["topk"] = p.K;
+    addMeta(e, meta);
+    return writeNpz(path, e, err);
+}
+
+bool readPosteriors(const std::string& path, Posteriors& p, std::string& err) {
+    p = Posteriors{};
+    NpzFile f;
+    if (!readNpz(path, f, err)) return false;
+    if (f.meta.value("format").toString() != "trs-ta-posteriors") { err = path + ": not a trs-cli posteriors file"; return false; }
+    if (f.meta.value("version").toInt(1) > 2) { err = path + ": made by a newer trs-cli"; return false; }
+    p.meta = f.meta;
+    p.kind = f.meta.value("kind").toString("logpmf").toStdString();
+    std::vector<double> d;
+    std::vector<int64_t> sh, i64;
+    auto ints = [&](const char* name, std::vector<int32_t>& out, bool required) {
+        if (!getArray(f, name, i64, sh, err)) { if (!required) { err.clear(); return true; } err = path + ": " + err; return false; }
+        out.assign(i64.begin(), i64.end());
+        return true;
+    };
+    auto floats = [&](const char* name, std::vector<float>& out, bool required) {
+        if (!getArray(f, name, d, sh, err)) { if (!required) { err.clear(); return true; } err = path + ": " + err; return false; }
+        out.assign(d.begin(), d.end());
+        return true;
+    };
+    if (p.kind == "llr") {
+        if (!getArray(f, "llr", d, sh, err) || sh.size() != 2) { err = path + ": " + err; return false; }
+        p.n = sh[0]; p.V = sh[1]; p.C = 2;
+        p.logp.resize(static_cast<size_t>(p.n * p.V * 2));
+        for (size_t i = 0; i < d.size(); i++) {
+            p.logp[i * 2 + 1] = static_cast<float>(-std::log1p(std::exp(-d[i])));
+            p.logp[i * 2] = static_cast<float>(-std::log1p(std::exp(d[i])));
+        }
+    } else if (p.kind == "topk") {
+        if (!ints("idx", p.idx, true)) return false;
+        if (sh.size() != 3) { err = path + ": malformed topk"; return false; }
+        p.n = sh[0]; p.V = sh[1]; p.K = static_cast<int>(sh[2]);
+        if (!floats("logp", p.top_logp, true) || !floats("log_rest", p.log_rest, true)) return false;
+        if (p.top_logp.size() != p.idx.size() || static_cast<int64_t>(p.log_rest.size()) != p.n * p.V) {
+            err = path + ": malformed topk";
+            return false;
+        }
+    } else {
+        if (!getArray(f, p.kind == "prob" ? "prob" : "logp", d, sh, err) || sh.size() != 3) { err = path + ": " + err; return false; }
+        p.n = sh[0]; p.V = sh[1]; p.C = sh[2];
+        p.logp.resize(d.size());
+        for (size_t i = 0; i < d.size(); i++) p.logp[i] = static_cast<float>(p.kind == "prob" ? std::log(d[i]) : d[i]);
+        p.kind = "logpmf";
+    }
+    if (!ints("truth", p.truth, true) || !ints("truth_rank", p.truth_rank, false) || !floats("truth_logp", p.truth_logp, false)
+        || !ints("traces", p.traces, true) || !ints("fold", p.fold, false) || !ints("fitted", p.fitted, false)
+        || !ints("n_classes", p.n_classes, false))
+        return false;
+    std::vector<int64_t> v8;
+    if (getArray(f, "valid", v8, sh, err)) p.valid.assign(v8.begin(), v8.end());
+    else p.valid.assign(static_cast<size_t>(p.n), 1);
+    err.clear();
+    if (getArray(f, "log_prior", p.log_prior, sh, err) && sh.size() == 2) p.C = std::max(p.C, sh[1]);
+    err.clear();
+    if (p.n_classes.empty()) {   // version 1: from the meta
+        for (const QJsonValue& v : f.meta.value("variables").toArray()) p.n_classes.push_back(v.toObject().value("n_classes").toInt());
+    }
+    if (static_cast<int64_t>(p.n_classes.size()) != p.V || static_cast<int64_t>(p.truth.size()) != p.n * p.V) {
+        err = path + ": the arrays don't fit together";
+        return false;
+    }
+    if (p.fitted.empty()) p.fitted.assign(static_cast<size_t>(p.V), 1);
     return true;
 }
 
