@@ -29,4 +29,14 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
 bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                  std::string& err);
 
+// Temperatures fitted on validation posteriors (with their true classes),
+// written into a copy of the model: posteriors that say 90 % are then right
+// about 90 % of the time.
+bool runCalibrate(const CalibrateStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
+                  std::string& err);
+
+// k-fold profile + attack: posteriors for every trace from models that never saw it.
+bool runCrossfit(const CrossfitStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
+                 std::string& err);
+
 }  // namespace ta

@@ -24,6 +24,8 @@ const char* kTaUsage =
     "  profile  templates from profiling traces → model .npz\n"
     "  attack   score traces with a model → posteriors .npz\n"
     "  evaluate accuracy, guessing entropy, perceived information, group ranks\n"
+    "  calibrate  temperatures from validation posteriors → a calibrated copy of the model\n"
+    "  crossfit   k-fold profile + attack: posteriors for every trace from models that never saw it\n"
     "  run      a recipe: steps as JSON, keys named like the options (trs-cli ta run r.json\n"
     "           [--set steps.1.k=40]); any command with --dump-recipe prints its recipe\n"
     "\n"
@@ -37,8 +39,12 @@ const char* kTaUsage =
     "profile: --poi snr|sosd|sost|t|corr|f  --k 20  --min-dist 1  --reduce samples|pca|lda\n"
     "         --pre-k N  --dims N  --shrink none|oas|ALPHA  --ridge R  --prior auto|uniform|binomial|empirical\n"
     "         --min-class-count 2  --model model.npz\n"
-    "attack:  --model model.npz  --out post.npz  --format logpmf|prob|llr (the window and pipeline\n"
+    "attack:  --model model.npz  --out post.npz  --format logpmf|prob|llr|topk:K (the window and pipeline\n"
     "         come from the model; give the attack traces' own --shifts)\n"
+    "linear:  --model-kind linear [--basis bits|hw] [--basis-bits N]: a stochastic model (mean linear in\n"
+    "         the value's bits or HW, one noise covariance); every class gets a template; POIs by R²\n"
+    "calibrate: --posteriors val_post.npz --model m.npz --out m_cal.npz [--global]\n"
+    "crossfit: profile options + --folds K --out post.npz [--format logpmf|prob|llr]\n"
     "evaluate: --posteriors post.npz  --groups auto|words|bytes|all  --bins 4000  --report r.json\n"
     "profile --null-labels SEED: shuffle the labels first (a control; nothing should be learnt)\n"
     "general: --threads 4  --mem 4G  --quiet\n";
@@ -113,7 +119,7 @@ template <class Step, class ApplyFn, class RunFn>
 int runCmd(const char* name, const Args& args, ApplyFn apply, RunFn run) {
     bool dump = false;
     auto pairs = flagPairs(args, dump);
-    if constexpr (!std::is_same_v<Step, ta::EvaluateStep>)
+    if constexpr (!std::is_same_v<Step, ta::EvaluateStep> && !std::is_same_v<Step, ta::CalibrateStep>)
         for (const std::string& p : args.positional()) pairs.push_back({"data", p});
     Step step;
     ta::RunSettings rs;
@@ -195,7 +201,7 @@ int runRecipe(const Args& args) {
         const std::string kind = st.value("kind").toString().toStdString();
         std::vector<std::pair<std::string, std::string>> pairs = settings;
         // The recipe's data block: defaults for the steps that read traces.
-        if (kind != "evaluate")
+        if (kind != "evaluate" && kind != "calibrate")
             for (auto it = data.begin(); it != data.end(); ++it)
                 if (!st.contains(it.key())) jsonPairs(it.key(), it.value(), pairs);
         for (auto it = st.begin(); it != st.end(); ++it)
@@ -213,11 +219,17 @@ int runRecipe(const Args& args) {
         } else if (kind == "attack") {
             ta::AttackStep s;
             rc = applyPairs("attack", pairs, s, rs, ta::applyAttackKey) ? runStep("attack", s, rs, ta::runAttack) : 2;
+        } else if (kind == "calibrate") {
+            ta::CalibrateStep s;
+            rc = applyPairs("calibrate", pairs, s, rs, ta::applyCalibrateKey) ? runStep("calibrate", s, rs, ta::runCalibrate) : 2;
+        } else if (kind == "crossfit") {
+            ta::CrossfitStep s;
+            rc = applyPairs("crossfit", pairs, s, rs, ta::applyCrossfitKey) ? runStep("crossfit", s, rs, ta::runCrossfit) : 2;
         } else if (kind == "evaluate") {
             ta::EvaluateStep s;
             rc = applyPairs("evaluate", pairs, s, rs, ta::applyEvaluateKey) ? runStep("evaluate", s, rs, ta::runEvaluate) : 2;
         } else {
-            std::fprintf(stderr, "ta run: step %d: unknown kind '%s' (poi, profile, attack, evaluate)\n", i, kind.c_str());
+            std::fprintf(stderr, "ta run: step %d: unknown kind '%s' (poi, profile, attack, evaluate, calibrate, crossfit)\n", i, kind.c_str());
         }
         if (rc != 0) return rc;
     }
@@ -238,6 +250,8 @@ int taCommand(int argc, char** argv, int start) {
     if (cmd == "profile") return runCmd<ta::ProfileStep>("profile", args, ta::applyProfileKey, ta::runProfile);
     if (cmd == "attack") return runCmd<ta::AttackStep>("attack", args, ta::applyAttackKey, ta::runAttack);
     if (cmd == "evaluate") return runCmd<ta::EvaluateStep>("evaluate", args, ta::applyEvaluateKey, ta::runEvaluate);
+    if (cmd == "calibrate") return runCmd<ta::CalibrateStep>("calibrate", args, ta::applyCalibrateKey, ta::runCalibrate);
+    if (cmd == "crossfit") return runCmd<ta::CrossfitStep>("crossfit", args, ta::applyCrossfitKey, ta::runCrossfit);
     std::fprintf(stderr, "trs-cli ta: unknown command '%s'\n\n%s", cmd.c_str(), kTaUsage);
     return 2;
 }

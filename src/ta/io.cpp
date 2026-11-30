@@ -137,19 +137,25 @@ bool loadStats(const std::string& path, ClassStats& st, QJsonObject& meta, std::
 
 bool saveModel(const std::string& path, const ModelFile& m, std::string& err) {
     const int64_t V = static_cast<int64_t>(m.vars.size());
-    int64_t P = 1, C = 1, D = 1;
+    // Class templates keep their means (C × d); linear ones their β, from
+    // which the means of all their classes follow.
+    int64_t P = 1, C = 1, D = 1, K = 1;
     for (int64_t v = 0; v < V; v++) {
-        C = std::max<int64_t>(C, m.vars[static_cast<size_t>(v)].n_classes);
         if (!m.fitted[static_cast<size_t>(v)]) continue;
         const Template& t = m.templates[static_cast<size_t>(v)];
+        if (t.basis < 0) C = std::max<int64_t>(C, m.vars[static_cast<size_t>(v)].n_classes);
+        else K = std::max<int64_t>(K, t.beta.rows());
         P = std::max<int64_t>(P, static_cast<int64_t>(t.pois.size()));
         D = std::max<int64_t>(D, t.dims());
     }
     const double ninf = -std::numeric_limits<double>::infinity();
-    std::vector<int32_t> n_pois(V, 0), dims(V, 0), n_classes(V), pois(V * P, -1), fitted(V);
+    int64_t Cl = 1;   // classes of every variable, for priors and counts
+    for (const Variable& var : m.vars) Cl = std::max<int64_t>(Cl, var.n_classes);
+    std::vector<int32_t> n_pois(V, 0), dims(V, 0), n_classes(V), pois(V * P, -1), fitted(V), basis(V, -1), bbits(V, 0),
+        krows(V, 0);
     std::vector<double> center(V * P, 0.0), proj(V * P * D, 0.0), means(V * C * D, 0.0), cov(V * D * D, 0.0),
-        log_prior(V * C, ninf), alpha(V, 0.0);
-    std::vector<int64_t> count(V * C, 0);
+        log_prior(V * Cl, ninf), alpha(V, 0.0), temp(V, 1.0), beta(V * K * D, 0.0);
+    std::vector<int64_t> count(V * Cl, 0), voff(V, 0);
     for (int64_t v = 0; v < V; v++) {
         const size_t vi = static_cast<size_t>(v);
         n_classes[vi] = m.vars[vi].n_classes;
@@ -160,15 +166,25 @@ bool saveModel(const std::string& path, const ModelFile& m, std::string& err) {
         n_pois[vi] = static_cast<int32_t>(p);
         dims[vi] = static_cast<int32_t>(d);
         alpha[vi] = t.shrink_alpha;
+        temp[vi] = t.temperature;
+        basis[vi] = t.basis;
+        bbits[vi] = t.basis_bits;
+        voff[vi] = t.value_offset;
+        if (t.basis >= 0) {
+            krows[vi] = static_cast<int32_t>(t.beta.rows());
+            for (int64_t r = 0; r < t.beta.rows(); r++)
+                for (int64_t j = 0; j < d; j++) beta[static_cast<size_t>((v * K + r) * D + j)] = t.beta(r, j);
+        }
         for (int64_t i = 0; i < p; i++) {
             pois[static_cast<size_t>(v * P + i)] = t.pois[static_cast<size_t>(i)];
             center[static_cast<size_t>(v * P + i)] = t.center(i);
             for (int64_t j = 0; j < d; j++) proj[static_cast<size_t>((v * P + i) * D + j)] = t.proj(i, j);
         }
         for (int64_t k = 0; k < c; k++) {
-            log_prior[static_cast<size_t>(v * C + k)] = t.log_prior(k);
-            count[static_cast<size_t>(v * C + k)] = t.count[static_cast<size_t>(k)];
-            for (int64_t j = 0; j < d; j++) means[static_cast<size_t>((v * C + k) * D + j)] = t.means(k, j);
+            log_prior[static_cast<size_t>(v * Cl + k)] = t.log_prior(k);
+            count[static_cast<size_t>(v * Cl + k)] = t.count[static_cast<size_t>(k)];
+            if (t.basis < 0)
+                for (int64_t j = 0; j < d; j++) means[static_cast<size_t>((v * C + k) * D + j)] = t.means(k, j);
         }
         for (int64_t i = 0; i < d; i++)
             for (int64_t j = 0; j < d; j++) cov[static_cast<size_t>((v * D + i) * D + j)] = t.cov(i, j);
@@ -183,13 +199,19 @@ bool saveModel(const std::string& path, const ModelFile& m, std::string& err) {
     e.push_back({"proj.npy", npy("<f8", {V, P, D}, proj)});
     e.push_back({"means.npy", npy("<f8", {V, C, D}, means)});
     e.push_back({"cov.npy", npy("<f8", {V, D, D}, cov)});
-    e.push_back({"log_prior.npy", npy("<f8", {V, C}, log_prior)});
-    e.push_back({"count.npy", npy("<i8", {V, C}, count)});
+    e.push_back({"log_prior.npy", npy("<f8", {V, Cl}, log_prior)});
+    e.push_back({"count.npy", npy("<i8", {V, Cl}, count)});
     e.push_back({"shrink_alpha.npy", npy("<f8", {V}, alpha)});
+    e.push_back({"temperature.npy", npy("<f8", {V}, temp)});
+    e.push_back({"basis.npy", npy("<i4", {V}, basis)});
+    e.push_back({"basis_bits.npy", npy("<i4", {V}, bbits)});
+    e.push_back({"value_offset.npy", npy("<i8", {V}, voff)});
+    e.push_back({"beta_rows.npy", npy("<i4", {V}, krows)});
+    e.push_back({"beta.npy", npy("<f8", {V, K, D}, beta)});
     QJsonObject meta = m.meta;
     meta["format"] = "trs-ta-model";
     meta["version"] = 1;
-    meta["model_kind"] = "gaussian_pooled";
+    if (!meta.contains("model_kind")) meta["model_kind"] = "gaussian_pooled";
     QJsonArray vars;
     for (const Variable& v : m.vars) {
         QJsonObject o;
@@ -224,6 +246,18 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
         return false;
     }
     const int64_t V = static_cast<int64_t>(nc.size()), P = s_pois[1], Dm = s_proj[2], C = s_means[1];
+    std::vector<int64_t> s_lp;
+    std::vector<double> lp_tmp;
+    getArray(f, "log_prior", lp_tmp, s_lp, err);
+    const int64_t Cl = s_lp.size() == 2 ? s_lp[1] : C;
+    // Optional entries (older files have none): linear models, temperatures.
+    std::vector<int64_t> basis, bbits, voff, krows, s_beta;
+    std::vector<double> beta, temp;
+    const bool have_linear = getArray(f, "basis", basis, sh, err) && getArray(f, "basis_bits", bbits, sh, err)
+        && getArray(f, "value_offset", voff, sh, err) && getArray(f, "beta_rows", krows, sh, err)
+        && getArray(f, "beta", beta, s_beta, err) && s_beta.size() == 3;
+    const bool have_temp = getArray(f, "temperature", temp, sh, err);
+    err.clear();
     const QJsonArray vars = f.meta.value("variables").toArray();
     if (vars.size() != V) { err = path + ": variables don't match"; return false; }
     m.meta = f.meta;
@@ -252,13 +286,26 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
             t.center(i) = center[static_cast<size_t>(v * P + i)];
             for (int64_t j = 0; j < d; j++) t.proj(i, j) = proj[static_cast<size_t>((v * P + i) * Dm + j)];
         }
-        t.means.resize(c, d);
         t.log_prior.resize(c);
         t.count.resize(static_cast<size_t>(c));
         for (int64_t k = 0; k < c; k++) {
-            t.log_prior(k) = lp[static_cast<size_t>(v * C + k)];
-            t.count[static_cast<size_t>(k)] = count[static_cast<size_t>(v * C + k)];
-            for (int64_t j = 0; j < d; j++) t.means(k, j) = means[static_cast<size_t>((v * C + k) * Dm + j)];
+            t.log_prior(k) = lp[static_cast<size_t>(v * Cl + k)];
+            t.count[static_cast<size_t>(k)] = count[static_cast<size_t>(v * Cl + k)];
+        }
+        if (have_temp) t.temperature = temp[vi];
+        if (have_linear && basis[vi] >= 0) {
+            const int64_t K = s_beta[1], Db = s_beta[2];
+            t.basis = static_cast<int>(basis[vi]);
+            t.basis_bits = static_cast<int>(bbits[vi]);
+            t.value_offset = voff[vi];
+            t.beta.resize(krows[vi], d);
+            for (int64_t r = 0; r < krows[vi]; r++)
+                for (int64_t j = 0; j < d; j++) t.beta(r, j) = beta[static_cast<size_t>((v * K + r) * Db + j)];
+            linearMeans(t, static_cast<int32_t>(c));
+        } else {
+            t.means.resize(c, d);
+            for (int64_t k = 0; k < c; k++)
+                for (int64_t j = 0; j < d; j++) t.means(k, j) = means[static_cast<size_t>((v * C + k) * Dm + j)];
         }
         t.cov.resize(d, d);
         for (int64_t i = 0; i < d; i++)

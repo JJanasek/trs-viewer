@@ -40,6 +40,10 @@ struct ProfileStep {
     int min_dist = 1;
     int pre_k = 0;            // pca/lda: points before projecting; 0 = automatic
     FitConfig fit;
+    bool linear = false;      // --model-kind linear: a stochastic model, POIs by R²
+    Basis basis = Basis::Bits;
+    int basis_bits = 0;       // 0: as many as the values need
+    bool poi_given = false;
     std::string model;        // model .npz
     int64_t null_seed = -1;   // ≥ 0: shuffle the labels first (a control: nothing should be learnt)
 };
@@ -48,7 +52,23 @@ struct AttackStep {
     DataSpec data;
     std::string model;
     std::string out;          // posteriors .npz
-    std::string format = "logpmf";   // logpmf, prob, llr
+    std::string format = "logpmf";   // logpmf, prob, llr, topk:K
+    int topk = 0;
+};
+
+// Per-variable temperatures from validation posteriors, written into a copy of the model.
+struct CalibrateStep {
+    std::string posteriors, model, out;
+    bool global = false;      // one temperature for all variables
+};
+
+// Profile on all folds but one, attack that one, for every fold: posteriors
+// for every trace from a model that never saw it (training data for GNNs).
+struct CrossfitStep {
+    ProfileStep profile;      // its data, targets and settings
+    int folds = 2;
+    std::string out;          // posteriors .npz
+    std::string format = "logpmf";
 };
 
 struct EvaluateStep {
@@ -67,6 +87,8 @@ KeyResult applyPoiKey(PoiStep& p, const std::string& key, const std::string& val
 KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::string& value, std::string& err);
 KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::string& value, std::string& err);
 KeyResult applyEvaluateKey(EvaluateStep& e, const std::string& key, const std::string& value, std::string& err);
+KeyResult applyCalibrateKey(CalibrateStep& c, const std::string& key, const std::string& value, std::string& err);
+KeyResult applyCrossfitKey(CrossfitStep& c, const std::string& key, const std::string& value, std::string& err);
 
 // "4G", "512M", "1000000" → bytes; false if malformed.
 bool parseSize(const std::string& s, int64_t& bytes);

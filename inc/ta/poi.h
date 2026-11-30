@@ -8,7 +8,7 @@
 
 namespace ta {
 
-enum class PoiMethod { SNR, SOSD, SOST, T, Corr, F };
+enum class PoiMethod { SNR, SOSD, SOST, T, Corr, F, R2 };   // R2: linear models only
 
 bool parsePoiMethod(const std::string& s, PoiMethod& m, std::string& err);
 const char* poiMethodName(PoiMethod m);

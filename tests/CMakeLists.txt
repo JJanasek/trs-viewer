@@ -49,6 +49,7 @@ add_trs_test(test_npz)
 add_trs_test(test_ta_stats)
 add_trs_test(test_ta_model)
 add_trs_test(test_ta_metrics)
+add_trs_test(test_ta_linear)
 
 # trs-cli itself: help and errors (the analyses are tested in-process above).
 if(TARGET trs-cli)

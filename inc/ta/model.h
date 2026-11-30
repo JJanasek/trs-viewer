@@ -64,6 +64,12 @@ struct Template {
     std::vector<int64_t> count;     // C
     double shrink_alpha = 0;
     int jitter_steps = 0;
+    double temperature = 1;         // logp / T, renormalised (ta calibrate)
+    // Linear (stochastic) model: means = basis × beta, kept instead of means in files.
+    Eigen::MatrixXd beta;           // (1 + basis size) × d; empty for class templates
+    int basis = -1;                 // -1 none, 0 bits, 1 hw
+    int basis_bits = 0;
+    int64_t value_offset = 0;
     // logp(c | x) ∝ z·A.col(c) + b(c), z = projᵀ (x − center)
     Eigen::MatrixXd A;              // d × C
     Eigen::VectorXd b;              // C
@@ -77,6 +83,47 @@ struct Template {
 
 bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const Variable& var,
                  const FitConfig& cfg, Template& t, std::string& err);
+
+// ---- Linear (stochastic) model (Schindler, Lemke & Paar 2005) ----
+// E[x | value v] = f(v)·β with f(v) = [1, bits of v] (or [1, HW(v)]), v in
+// basis_bits-bit two's complement; one noise covariance for all values. Every
+// class gets a template, also those not seen in profiling, and the fit needs
+// far fewer traces than a template per class.
+enum class Basis { Bits, Hw };
+bool parseBasis(const std::string& s, Basis& b, std::string& err);
+const char* basisName(Basis b);
+// Bits wide enough for the variable's values (signed if any is negative).
+int basisWidth(const Variable& v);
+// f(class) for every class: C × (1 + size).
+Eigen::MatrixXd basisMatrix(const Variable& v, Basis b, int bits);
+
+// Pass 1 for linear models: per variable Fᵀ(x − shift) over the window, and
+// the totals. POIs are scored by R² of the regression.
+class LinearStats {
+public:
+    LinearStats(const std::vector<Variable>& vars, Basis b, int bits_override, int64_t ns);
+    void add(const float* x, int64_t nb, const uint16_t* classes);
+    // R² of each sample for variable v.
+    std::vector<float> r2(size_t v) const;
+    int64_t total() const { return n_; }
+    static int64_t bytes(const std::vector<Variable>& vars, Basis b, int bits_override, int64_t ns);
+private:
+    int64_t ns_ = 0, n_ = 0;
+    std::vector<Eigen::MatrixXd> F_;      // per variable: basis matrix C × K
+    std::vector<Eigen::MatrixXd> FtF_;    // K × K
+    std::vector<std::vector<double>> FtY_;// K × ns per variable (row-major)
+    std::vector<double> shift_, sum_, sumsq_;
+    bool have_shift_ = false;
+};
+
+bool accumulateLinear(const Dataset& ds, const VariableSet& vs, LinearStats& st, int64_t mem_budget,
+                      const std::function<bool(int64_t, int64_t)>& progress, std::string& err);
+
+// The linear template from pass 2's class sums and scatter at the points.
+bool fitLinearTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const Variable& var,
+                       Basis b, int bits_override, const FitConfig& cfg, Template& t, std::string& err);
+// Means from beta (for a template loaded from a file).
+void linearMeans(Template& t, int32_t n_classes);
 
 // Pass 2 over the dataset.
 bool accumulatePois(const Dataset& ds, const VariableSet& vs, PoiGram& gram, int64_t mem_budget,

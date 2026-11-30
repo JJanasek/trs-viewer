@@ -6,7 +6,7 @@ uses the same core library, so results match the GUI.
 
 ```bash
 trs-cli info PATH...          # traces, samples, per-trace labels, files of a set
-trs-cli ta <command> ...      # template attacks: poi, profile, attack, evaluate, run
+trs-cli ta <command> ...      # template attacks: poi, profile, attack, evaluate, calibrate, crossfit, run
 trs-cli ta --help
 ```
 

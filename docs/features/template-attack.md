@@ -112,6 +112,44 @@ max(k, min(100, n / (4C))).
 **Null control:** `--null-labels SEED` shuffles the labels before profiling.
 Its evaluation should show chance accuracy and no information.
 
+### Linear (stochastic) model
+
+`--model-kind linear` models each sample's mean as a linear function of the
+value, E[x | v] = f(v)·β, with one noise covariance for all values
+(Schindler, Lemke & Paar 2005):
+- `--basis bits` (default): f(v) is 1 and the value's bits;
+- `--basis hw`: f(v) is 1 and the value's Hamming weight.
+
+The value is taken in two's complement, `--basis-bits N` bits wide. The
+default is as wide as the values need; give 16 to match a 16-bit register.
+Points are picked by R² of the regression (`r2`).
+
+Every class gets a template, including classes never seen in profiling, and
+the fit needs far fewer traces than one template per class. That makes it
+the choice for many classes, such as 256 byte values with a few thousand
+traces, or 6657 signed coefficients. With few traces per class, class
+templates are overconfident; the linear model isn't.
+
+A model file stores β, not the means of every class, so it stays small.
+HW templates over values, with the probability of each value following from
+its HW, are `--basis hw` on a `value[...]` target.
+
+## Calibration and cross-fitting
+
+**Calibration:** `ta calibrate --posteriors val.npz --model m.npz --out m_cal.npz`
+fits one temperature per variable (`--global`: one for all) on posteriors of
+validation traces with known labels. It minimises the negative
+log-likelihood of the truth and writes a copy of the model. Its posteriors
+are then honest: classes given 90 % are right about 90 % of the time. The
+validation traces must be separate from both the profiling and the attack
+traces.
+
+**Cross-fitting:** `ta crossfit` takes the profile options plus
+`--folds K --out post.npz`. It profiles on all folds but one and attacks
+that one, for every fold. The output has posteriors for every trace, each
+from a model that never saw it, which is the honest training data for a
+GNN or belief propagation. The folds' models are kept next to `--out`.
+
 ## Evaluation
 
 **Per variable**, `ta evaluate` reports:
@@ -138,10 +176,20 @@ with `json.loads(z["meta"].tobytes())`.
 
 | File | Contents |
 |---|---|
-| model | `pois`, `center`, `proj`, `means`, `cov`, `log_prior`, `count` per variable. `meta` holds the targets, window, pipeline (as Chain steps), whether shifts were used, and every setting. |
-| posteriors | `logp` (n, variables, classes) normalised natural logs; or `prob` (linear, for SCALib `set_evidence`); or `llr` (log p1/p0). Always `truth` (−1 = unknown), `traces`, `log_prior`. |
+| model | `pois`, `center`, `proj`, `cov`, `log_prior`, `count`, `temperature` per variable; `means` for class templates, `beta` and `basis` for linear ones. `meta` holds the targets, window, pipeline (as Chain steps), whether shifts were used, and every setting. |
+| posteriors | `logp` (n, variables, classes) normalised natural logs; or `prob` (linear, for SCALib `set_evidence`); or `llr` (log p1/p0); or `topk:K` — `idx` (n, variables, K) classes, most likely first, and `val` their probabilities as float16 (for many classes). Always `truth` (−1 = unknown), `traces`; dense ones also `log_prior`. |
 | poi | `score_<method>` (variables, samples), `pois_<method>` (variables, k) |
 | statistics | per-class sums from pass 1, for `--stats-in` |
 
 `attack` takes the window and pipeline from the model. Give the attack traces'
 own `--shifts`.
+
+## Not yet
+
+- **Pattern alignment:** several regions, each with its own shifts. Use one
+  alignment with Export Shifts for now.
+- **Per-class covariances.**
+- **Accumulating over traces for a fixed key:** rank vs. number of traces.
+- **Masked or conditional templates.**
+- **Whole-word enumeration** of a linear model over 2^32 values, like
+  `exact_gauss32.c`.

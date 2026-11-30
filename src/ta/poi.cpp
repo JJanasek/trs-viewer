@@ -13,7 +13,8 @@ bool parsePoiMethod(const std::string& s, PoiMethod& m, std::string& err) {
     else if (s == "t") m = PoiMethod::T;
     else if (s == "corr") m = PoiMethod::Corr;
     else if (s == "f") m = PoiMethod::F;
-    else { err = "unknown POI method '" + s + "' (snr, sosd, sost, t, corr, f)"; return false; }
+    else if (s == "r2") m = PoiMethod::R2;
+    else { err = "unknown POI method '" + s + "' (snr, sosd, sost, t, corr, f; r2 for linear models)"; return false; }
     return true;
 }
 
@@ -25,6 +26,7 @@ const char* poiMethodName(PoiMethod m) {
     case PoiMethod::T:    return "t";
     case PoiMethod::Corr: return "corr";
     case PoiMethod::F:    return "f";
+    case PoiMethod::R2:   return "r2";
     }
     return "?";
 }
@@ -34,6 +36,7 @@ bool scoreVariable(const ClassStats& st, size_t v, PoiMethod m, int min_count,
     const int32_t C = st.classes(v);
     const int64_t ns = st.samples();
     if (m == PoiMethod::T && C != 2) { err = "the t score needs two classes; use sost"; return false; }
+    if (m == PoiMethod::R2) { err = "r2 scores linear models (--model-kind linear)"; return false; }
     std::vector<int32_t> cls;
     std::vector<double> nc;
     for (int32_t c = 0; c < C; c++) {
@@ -97,6 +100,8 @@ bool scoreVariable(const ClassStats& st, size_t v, PoiMethod m, int min_count,
             score = vx > 0 && vy > 0 ? std::fabs(cov) / std::sqrt(vx * vy) : 0;
             break;
         }
+        case PoiMethod::R2:
+            break;
         case PoiMethod::F: {
             double gm = 0;
             for (size_t k = 0; k < K; k++) gm += nc[k] * mu[k];

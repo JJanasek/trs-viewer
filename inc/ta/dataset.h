@@ -22,6 +22,7 @@ struct DataSpec {
     int64_t     shuffle_seed = -1;    // -1: file order
     std::string split_file;           // .npy of trace numbers to use instead of traces/shuffle
     std::string window;               // raw samples "A:B"; empty = whole trace
+    std::vector<int32_t> explicit_traces;   // set by crossfit: exactly these, after the filters
 };
 
 struct Dataset {

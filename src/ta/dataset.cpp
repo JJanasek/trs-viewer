@@ -185,7 +185,14 @@ bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err) {
         traces.swap(kept);
     }
 
-    if (spec.split_file.empty()) {
+    if (!spec.explicit_traces.empty()) {
+        std::vector<int32_t> keep;
+        std::vector<uint8_t> ok(static_cast<size_t>(h.num_traces), 0);
+        for (int32_t t : traces) ok[static_cast<size_t>(t)] = 1;
+        for (int32_t t : spec.explicit_traces)
+            if (t >= 0 && t < h.num_traces && ok[static_cast<size_t>(t)]) keep.push_back(t);
+        traces.swap(keep);
+    } else if (spec.split_file.empty()) {
         if (spec.shuffle_seed >= 0) shuffleTraces(traces, static_cast<uint64_t>(spec.shuffle_seed));
         int64_t lo, hi;
         if (!parseRange(spec.traces, static_cast<int64_t>(traces.size()), lo, hi)) {

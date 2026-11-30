@@ -90,7 +90,17 @@ KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::str
     if (const KeyResult r = applyDataKey(p.data, key, value, err); r != KeyResult::Unknown) return r;
     int64_t v = 0;
     if (key == "target") { p.targets.push_back(value); return KeyResult::Used; }
-    if (key == "poi")    return parsePoiMethod(value, p.poi, err) ? KeyResult::Used : KeyResult::Error;
+    if (key == "poi") {
+        p.poi_given = true;
+        return parsePoiMethod(value, p.poi, err) ? KeyResult::Used : KeyResult::Error;
+    }
+    if (key == "model_kind") {
+        if (value != "gaussian" && value != "linear") { err = "model_kind: gaussian or linear"; return KeyResult::Error; }
+        p.linear = value == "linear";
+        return KeyResult::Used;
+    }
+    if (key == "basis") return parseBasis(value, p.basis, err) ? KeyResult::Used : KeyResult::Error;
+    if (key == "basis_bits") { const KeyResult r = intKey(key, value, 1, 62, v, err); p.basis_bits = static_cast<int>(v); return r; }
     if (key == "k")        { const KeyResult r = intKey(key, value, 1, 100000, v, err); p.k = static_cast<int>(v); return r; }
     if (key == "min_dist") { const KeyResult r = intKey(key, value, 1, 1000000, v, err); p.min_dist = static_cast<int>(v); return r; }
     if (key == "pre_k")    { const KeyResult r = intKey(key, value, 0, 100000, v, err); p.pre_k = static_cast<int>(v); return r; }
@@ -131,7 +141,14 @@ KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::strin
     if (key == "model") { a.model = value; return KeyResult::Used; }
     if (key == "out")   { a.out = value; return KeyResult::Used; }
     if (key == "format") {
-        if (value != "logpmf" && value != "prob" && value != "llr") { err = "format: logpmf, prob or llr"; return KeyResult::Error; }
+        if (value.rfind("topk:", 0) == 0) {
+            int64_t k = 0;
+            if (intKey(key, value.substr(5), 1, 65535, k, err) != KeyResult::Used) return KeyResult::Error;
+            a.format = "topk";
+            a.topk = static_cast<int>(k);
+            return KeyResult::Used;
+        }
+        if (value != "logpmf" && value != "prob" && value != "llr") { err = "format: logpmf, prob, llr or topk:K"; return KeyResult::Error; }
         a.format = value;
         return KeyResult::Used;
     }
@@ -153,6 +170,28 @@ KeyResult applyEvaluateKey(EvaluateStep& e, const std::string& key, const std::s
     }
     if (key == "bins") { const KeyResult r = intKey(key, value, 100, 1000000, v, err); e.bins = static_cast<int>(v); return r; }
     return KeyResult::Unknown;
+}
+
+KeyResult applyCalibrateKey(CalibrateStep& c, const std::string& key, const std::string& value, std::string& err) {
+    if (key == "posteriors") { c.posteriors = value; return KeyResult::Used; }
+    if (key == "model") { c.model = value; return KeyResult::Used; }
+    if (key == "out") { c.out = value; return KeyResult::Used; }
+    if (key == "global") { c.global = value.empty() || value == "1" || value == "true"; return KeyResult::Used; }
+    (void)err;
+    return KeyResult::Unknown;
+}
+
+KeyResult applyCrossfitKey(CrossfitStep& c, const std::string& key, const std::string& value, std::string& err) {
+    int64_t v = 0;
+    if (key == "folds") { const KeyResult r = intKey(key, value, 2, 100, v, err); c.folds = static_cast<int>(v); return r; }
+    if (key == "out") { c.out = value; return KeyResult::Used; }
+    if (key == "format") {
+        if (value != "logpmf" && value != "prob" && value != "llr") { err = "format: logpmf, prob or llr"; return KeyResult::Error; }
+        c.format = value;
+        return KeyResult::Used;
+    }
+    if (key == "model") { err = "crossfit writes one model per fold next to --out"; return KeyResult::Error; }
+    return applyProfileKey(c.profile, key, value, err);
 }
 
 bool parseSize(const std::string& s, int64_t& bytes) {
