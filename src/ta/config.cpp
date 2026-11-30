@@ -86,6 +86,57 @@ KeyResult applyPoiKey(PoiStep& p, const std::string& key, const std::string& val
     return KeyResult::Unknown;
 }
 
+KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::string& value, std::string& err) {
+    if (const KeyResult r = applyDataKey(p.data, key, value, err); r != KeyResult::Unknown) return r;
+    int64_t v = 0;
+    if (key == "target") { p.targets.push_back(value); return KeyResult::Used; }
+    if (key == "poi")    return parsePoiMethod(value, p.poi, err) ? KeyResult::Used : KeyResult::Error;
+    if (key == "k")        { const KeyResult r = intKey(key, value, 1, 100000, v, err); p.k = static_cast<int>(v); return r; }
+    if (key == "min_dist") { const KeyResult r = intKey(key, value, 1, 1000000, v, err); p.min_dist = static_cast<int>(v); return r; }
+    if (key == "pre_k")    { const KeyResult r = intKey(key, value, 0, 100000, v, err); p.pre_k = static_cast<int>(v); return r; }
+    if (key == "dims")     { const KeyResult r = intKey(key, value, 0, 100000, v, err); p.fit.dims = static_cast<int>(v); return r; }
+    if (key == "min_class_count") { const KeyResult r = intKey(key, value, 1, 1000000, v, err); p.fit.min_class_count = static_cast<int>(v); return r; }
+    if (key == "reduce") return parseReduce(value, p.fit.reduce, err) ? KeyResult::Used : KeyResult::Error;
+    if (key == "shrink") {
+        char* end = nullptr;
+        const double a = std::strtod(value.c_str(), &end);
+        if (value != "none" && value != "oas" && !(end && *end == '\0' && a >= 0 && a <= 1)) {
+            err = "shrink: none, oas, or a number from 0 to 1";
+            return KeyResult::Error;
+        }
+        p.fit.shrink = value;
+        return KeyResult::Used;
+    }
+    if (key == "ridge") {
+        char* end = nullptr;
+        p.fit.ridge = std::strtod(value.c_str(), &end);
+        if (!(end && *end == '\0') || p.fit.ridge < 0) { err = "ridge: a number ≥ 0"; return KeyResult::Error; }
+        return KeyResult::Used;
+    }
+    if (key == "prior") {
+        if (value != "auto" && value != "uniform" && value != "binomial" && value != "empirical") {
+            err = "prior: auto, uniform, binomial or empirical";
+            return KeyResult::Error;
+        }
+        p.fit.prior = value;
+        return KeyResult::Used;
+    }
+    if (key == "model") { p.model = value; return KeyResult::Used; }
+    return KeyResult::Unknown;
+}
+
+KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::string& value, std::string& err) {
+    if (const KeyResult r = applyDataKey(a.data, key, value, err); r != KeyResult::Unknown) return r;
+    if (key == "model") { a.model = value; return KeyResult::Used; }
+    if (key == "out")   { a.out = value; return KeyResult::Used; }
+    if (key == "format") {
+        if (value != "logpmf" && value != "prob" && value != "llr") { err = "format: logpmf, prob or llr"; return KeyResult::Error; }
+        a.format = value;
+        return KeyResult::Used;
+    }
+    return KeyResult::Unknown;
+}
+
 bool parseSize(const std::string& s, int64_t& bytes) {
     if (s.empty()) return false;
     char* end = nullptr;

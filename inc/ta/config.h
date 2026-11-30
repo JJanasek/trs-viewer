@@ -4,6 +4,7 @@
 // the two can't drift apart.
 
 #include "ta/dataset.h"
+#include "ta/model.h"
 #include "ta/poi.h"
 
 #include <cstdint>
@@ -31,11 +32,32 @@ struct PoiStep {
     std::string stats_out;    // save the statistics
 };
 
+struct ProfileStep {
+    DataSpec data;
+    std::vector<std::string> targets;
+    PoiMethod poi = PoiMethod::SNR;
+    int k = 20;               // POIs per variable (samples), or the template's input (pca/lda: pre_k)
+    int min_dist = 1;
+    int pre_k = 0;            // pca/lda: points before projecting; 0 = automatic
+    FitConfig fit;
+    std::string model;        // model .npz
+};
+
+struct AttackStep {
+    DataSpec data;
+    std::string model;
+    std::string out;          // posteriors .npz
+    std::string format = "logpmf";   // logpmf, prob, llr
+};
+
 enum class KeyResult { Used, Unknown, Error };
 
 KeyResult applyDataKey(DataSpec& d, const std::string& key, const std::string& value, std::string& err);
 KeyResult applySettingsKey(RunSettings& s, const std::string& key, const std::string& value, std::string& err);
 KeyResult applyPoiKey(PoiStep& p, const std::string& key, const std::string& value, std::string& err);
+
+KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::string& value, std::string& err);
+KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::string& value, std::string& err);
 
 // "4G", "512M", "1000000" → bytes; false if malformed.
 bool parseSize(const std::string& s, int64_t& bytes);

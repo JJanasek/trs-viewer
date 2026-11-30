@@ -3,6 +3,7 @@
 // all .npz with a "meta" entry holding JSON (json.loads(z["meta"].tobytes())).
 
 #include "ta/class_stats.h"
+#include "ta/model.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -33,6 +34,17 @@ bool getArray(const NpzFile& f, const std::string& name, std::vector<int64_t>& o
 
 bool saveStats(const std::string& path, const ClassStats& st, const QJsonObject& meta, std::string& err);
 bool loadStats(const std::string& path, ClassStats& st, QJsonObject& meta, std::string& err);
+
+// A trained model: templates for each variable (unfitted ones have no POIs)
+// and meta describing how to read traces for it.
+struct ModelFile {
+    std::vector<Variable> vars;
+    std::vector<Template> templates;
+    std::vector<uint8_t> fitted;
+    QJsonObject meta;
+};
+bool saveModel(const std::string& path, const ModelFile& m, std::string& err);
+bool loadModel(const std::string& path, ModelFile& m, std::string& err);
 
 // The pipeline of a Chain file as stored in meta (its steps as JSON); [] for none.
 QJsonArray pipelineJson(const std::string& chain_path);

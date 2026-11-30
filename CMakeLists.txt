@@ -173,19 +173,23 @@ add_library(trs-core STATIC
     src/ta/target.cpp
     src/ta/class_stats.cpp
     src/ta/poi.cpp
+    src/ta/model.cpp
     src/ta/config.cpp
     src/ta/io.cpp
     src/ta/run.cpp
 )
 target_include_directories(trs-core PUBLIC src inc)
 target_link_libraries(trs-core PUBLIC ${QT_LIBS_CORE} OpenMP::OpenMP_CXX Eigen3::Eigen ZLIB::ZLIB)
-target_compile_options(trs-core PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
+# PUBLIC: everything linking the core is built the same way. Eigen's object
+# layout and allocator depend on -march, and Eigen objects cross the boundary.
+target_compile_options(trs-core PUBLIC ${TRS_OPT_FLAGS})
+target_compile_options(trs-core PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
 
 # The embedded Python interpreter (CPA leakage models, trs-cli class functions).
 add_library(trs-python STATIC src/leakage_model.cpp inc/leakage_model.h)
 target_include_directories(trs-python PUBLIC ${Python3_NumPy_INCLUDE_DIRS})
 target_link_libraries(trs-python PUBLIC trs-core Python3::Python Python3::NumPy)
-target_compile_options(trs-python PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(trs-python PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
 
 # Everything but main() is one object library, linked into the app and into
 # the GUI soak test (tests/gui_soak.cpp), so it is compiled once.
@@ -216,7 +220,7 @@ if(BUILD_CLI)
     add_executable(trs-cli src/cli/main.cpp src/cli/cli_common.cpp src/cli/cli_common.h
                            src/cli/ta_cmd.cpp src/cli/ta_cmd.h)
     target_link_libraries(trs-cli PRIVATE trs-core trs-python)
-    target_compile_options(trs-cli PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(trs-cli PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
     target_compile_definitions(trs-cli PRIVATE TRS_VERSION="${PROJECT_VERSION}")
 endif()
 

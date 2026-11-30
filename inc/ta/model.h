@@ -1,0 +1,88 @@
+#pragma once
+// Pass 2 and the templates: per variable, the class means and scatter of its
+// points of interest, an optional PCA or LDA projection, and a Gaussian
+// template with one covariance shared by the classes ("pooled", Choudary &
+// Kuhn 2013). Pooled covariance makes scoring linear: logp = z·A + b.
+
+#include "ta/class_stats.h"
+#include "ta/dataset.h"
+#include "ta/target.h"
+
+#include <Eigen/Dense>
+
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace ta {
+
+enum class Reduce { Samples, PCA, LDA };
+
+struct FitConfig {
+    Reduce reduce = Reduce::Samples;
+    int dims = 0;               // PCA/LDA output size; 0 = automatic
+    std::string shrink = "none";// none, oas, or a number α in [0, 1]
+    double ridge = 0;           // added to the covariance's diagonal, × tr/d
+    std::string prior = "auto"; // auto, uniform, binomial, empirical
+    int min_class_count = 2;    // classes with fewer traces aren't templated
+};
+
+// Per variable: its points (indices into the window), class sums and scatter.
+class PoiGram {
+public:
+    PoiGram(const std::vector<Variable>& vars, std::vector<std::vector<int32_t>> pois);
+    // nb rows of the whole window (ns samples each) and their classes (nb × vars).
+    void add(const float* x, int64_t nb, int64_t ns, const uint16_t* classes);
+
+    const std::vector<int32_t>& pois(size_t v) const { return pois_[v]; }
+    // Centred on the first block's values: what fit() needs.
+    struct Var {
+        Eigen::VectorXd shift;               // P
+        Eigen::MatrixXd class_sum;           // C × P (of x − shift)
+        Eigen::VectorXd class_n;             // C
+        Eigen::MatrixXd gram;                // P × P: Σ (x − shift)(x − shift)ᵀ
+        int64_t n = 0;
+    };
+    const Var& var(size_t v) const { return vars_[v]; }
+    static int64_t bytes(const std::vector<Variable>& vars, const std::vector<std::vector<int32_t>>& pois);
+
+private:
+    std::vector<std::vector<int32_t>> pois_;
+    std::vector<Var> vars_;
+    bool have_shift_ = false;
+};
+
+struct Template {
+    std::vector<int32_t> pois;      // window indices
+    Eigen::VectorXd center;         // P: subtracted before projecting
+    Eigen::MatrixXd proj;           // P × d
+    Eigen::MatrixXd means;          // C × d
+    Eigen::MatrixXd cov;            // d × d (after shrinkage)
+    Eigen::VectorXd log_prior;      // C; −inf for classes without a template
+    std::vector<int64_t> count;     // C
+    double shrink_alpha = 0;
+    int jitter_steps = 0;
+    // logp(c | x) ∝ z·A.col(c) + b(c), z = projᵀ (x − center)
+    Eigen::MatrixXd A;              // d × C
+    Eigen::VectorXd b;              // C
+    int32_t classes() const { return static_cast<int32_t>(means.rows()); }
+    int32_t dims() const { return static_cast<int32_t>(proj.cols()); }
+    // Recomputes A and b from means, cov and log_prior.
+    bool finish(std::string& err);
+    // Normalised log-probabilities of one trace's POI values (P) into out (C).
+    void score(const float* x, double* out) const;
+};
+
+bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const Variable& var,
+                 const FitConfig& cfg, Template& t, std::string& err);
+
+// Pass 2 over the dataset.
+bool accumulatePois(const Dataset& ds, const VariableSet& vs, PoiGram& gram, int64_t mem_budget,
+                    const std::function<bool(int64_t, int64_t)>& progress, std::string& err);
+
+bool parseReduce(const std::string& s, Reduce& r, std::string& err);
+const char* reduceName(Reduce r);
+
+}  // namespace ta

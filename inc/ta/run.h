@@ -16,4 +16,13 @@ using Log = std::function<void(const std::string&)>;
 bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
             std::string& err);
 
+// Pass 1 (POIs) and pass 2 (templates) over the profiling traces; writes the model.
+bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
+                std::string& err);
+
+// Scores the traces with a model; writes the posteriors (and logs accuracy if
+// the traces carry the labels).
+bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
+               std::string& err);
+
 }  // namespace ta
