@@ -56,6 +56,7 @@ jobs:
           log=build-asan/Testing/Temporary/LastTestsFailed.log
           if [ -f "$log" ]; then
             echo "::error title=ASan + UBSan::failed: $(cut -d: -f2- "$log" | paste -sd, | cut -c1-900)"
+            echo "::error title=sanitizer reports::$(grep -aE 'ERROR: |SUMMARY: |runtime error|    #[0-6] ' build-asan/Testing/Temporary/LastTest.log | head -40 | cut -c1-220 | sed -z 's/%/%25/g; s/\n/%0A/g')"
           fi
           exit 1
 

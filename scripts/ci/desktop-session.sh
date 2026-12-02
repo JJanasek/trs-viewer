@@ -39,7 +39,7 @@ socket="wl-ci-$$"
 } > "$work/run.sh"
 chmod +x "$work/run.sh"
 : > "$work/out.log"
-tail -n +1 -f "$work/out.log" &
+tail -n +1 -s 0.2 -f "$work/out.log" &
 tail_pid=$!
 trap 'kill "$tail_pid" 2>/dev/null' EXIT
 exec 3>&1 4>&2 > "$work/compositor.log" 2>&1
@@ -96,13 +96,16 @@ case "$session" in
 esac
 
 exec 1>&3 2>&4 3>&- 4>&-
-sleep 0.3                                  # let tail print the last lines
+sleep 1                                    # let tail print the last lines
 kill "$tail_pid" 2>/dev/null
 wait "$tail_pid" 2>/dev/null || true
 
 if [ ! -f "$work/status" ]; then
     echo "$session: the command never finished. Compositor log:" >&2
     tail -n 60 "$work/compositor.log" >&2
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then      # also on the checks page
+        echo "::error title=$session did not run the tests::$(tail -n 25 "$work/compositor.log" | cut -c1-300 | sed -z 's/%/%25/g; s/\r//g; s/\n/%0A/g')"
+    fi
     exit 1
 fi
 status="$(cat "$work/status")"

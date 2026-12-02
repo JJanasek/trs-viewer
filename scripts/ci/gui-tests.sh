@@ -12,30 +12,41 @@ failed=()
 
 echo "== session: ${XDG_CURRENT_DESKTOP:-?}, QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-unset}"
 
-# The app itself starts, shows its window and is still alive after 8 s.
-echo "== trs-viewer starts"
-timeout 8 "$build/trs-viewer"
-[ $? -eq 124 ] || failed+=("trs-viewer start")
+log="$(mktemp)"
+# run <name> <seconds> <command...>: a hang fails the test instead of holding
+# the job (ctest's own TIMEOUT doesn't apply to binaries run directly), and a
+# failure's last lines go to the checks page.
+run() {
+    local name="$1" limit="$2" want="${WANT_STATUS:-0}" status
+    shift 2
+    echo "== $name"
+    timeout -k 10 "$limit" "$@" 2>&1 | tee "$log"
+    status=${PIPESTATUS[0]}
+    [ "$status" -eq "$want" ] && return 0
+    failed+=("$name")
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "::error title=$name (${XDG_CURRENT_DESKTOP:-?}, ${QT_QPA_PLATFORM:-?}) exit $status::$(tail -n 15 "$log" | cut -c1-300 | sed -z 's/%/%25/g; s/\r//g; s/\n/%0A/g')"
+    fi
+}
 
-# A hang must fail the step, not hold the job: ctest's own TIMEOUT doesn't
-# apply to binaries run directly.
-echo "== test_heatmap"
-timeout -k 10 300 "$build/tests/test_heatmap" || failed+=(test_heatmap)
+# The app itself starts, shows its window and is still alive after 8 s
+# (124: timeout had to stop it).
+WANT_STATUS=124 run "trs-viewer starts" 8 "$build/trs-viewer"
+
+run test_heatmap 300 "$build/tests/test_heatmap"
 
 # The scenario list comes from ctest, so it can't drift from tests/CMakeLists.txt.
 scenarios=$(ctest --test-dir "$build" -N -R '^gui_soak\.' | sed -n 's/.*gui_soak\.//p')
 [ -n "$scenarios" ] || failed+=("no gui_soak scenarios found")
 for sc in $scenarios; do
-    echo "== gui_soak $sc"
-    timeout -k 10 600 "$build/tests/gui_soak" --scenario "$sc" --loops 2 || failed+=("gui_soak $sc")
+    run "gui_soak $sc" 600 "$build/tests/gui_soak" --scenario "$sc" --loops 2
 done
+rm -f "$log"
 
 if [ ${#failed[@]} -gt 0 ]; then
     echo
     echo "FAILED:"
     printf '  %s\n' "${failed[@]}"
-    # Shown on the pull request's checks page under GitHub Actions.
-    [ -n "${GITHUB_ACTIONS:-}" ] && echo "::error title=GUI tests (${XDG_CURRENT_DESKTOP:-?}, ${QT_QPA_PLATFORM:-?})::failed: $(IFS=,; echo "${failed[*]}")"
     exit 1
 fi
 echo "all GUI tests passed"
