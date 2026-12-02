@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit reviews every pull request. The rules it applies are in REVIEW.md;
+# keep them there, not here, so human reviewers read the same text.
+language: en-US
+tone_instructions: >-
+  Terse and concrete. No praise, no summary of the diff. Each finding names a
+  failing scenario. Say "No findings" when there are none.
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: false
+  poem: false
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        Follow REVIEW.md in the repository root: section 1 (correctness),
+        section 2 (slop: dead code, duplicate helpers, one-use abstractions,
+        narrating comments, tests that cannot fail, claims the diff does not
+        back) and section 3 (reviewability). Report only what you verified in
+        the surrounding code. No style opinions beyond section 2.
+    - path: "src/**"
+      instructions: >-
+        Must compile on Qt 6.2: flag any Qt API newer than 6.4. Check Qt object
+        ownership and jobs that can outlive their dialog or tab. Nothing may
+        load a whole trace file into memory that used to stream.
+    - path: "tests/**"
+      instructions: >-
+        Flag tests that cannot fail: no assertion on the result, or the
+        expectation copies the implementation.
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "REVIEW.md"

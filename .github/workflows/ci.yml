@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The same build a user does (scripts/install-deps.sh, then make), on the
+  # distributions whose Qt we promise to support. Ubuntu 22.04 is the floor:
+  # Qt 6.2, so anything that needs Qt >= 6.5 fails to compile here.
+  build:
+    name: build + tests (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "fedora:latest"]
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Base tools
+        run: |
+          if command -v dnf >/dev/null; then
+            dnf install -y sudo git make
+          else
+            apt-get update && apt-get install -y sudo git make ca-certificates
+          fi
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: scripts/install-deps.sh
+      - name: Build and test
+        run: make test JOBS=4
+
+  # AddressSanitizer + UBSan over every test, the GUI soak scenarios included.
+  sanitizers:
+    name: ASan + UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: scripts/install-deps.sh
+      - name: Build and test
+        run: TRS_JOBS=4 tools/run_asan.sh
+
+  # The GUI tests under the real GNOME and KDE compositors, headless
+  # (scripts/ci/desktop-session.sh). One build, then one step per session so
+  # the failing desktop is visible at a glance.
+  desktop:
+    name: GNOME + KDE
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - name: Base tools
+        run: dnf install -y sudo git make
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          scripts/install-deps.sh
+          dnf install -y mutter kwin xorg-x11-server-Xwayland qt6-qtwayland \
+            dbus-daemon mesa-dri-drivers procps-ng
+      - name: Build
+        run: |
+          cmake -S . -B build-tests -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+          cmake --build build-tests -j4
+      - name: GNOME, Wayland
+        if: ${{ !cancelled() }}
+        run: scripts/ci/desktop-session.sh gnome-wayland scripts/ci/gui-tests.sh build-tests
+      - name: GNOME, XWayland (the app's default on GNOME)
+        if: ${{ !cancelled() }}
+        run: scripts/ci/desktop-session.sh gnome-xwayland scripts/ci/gui-tests.sh build-tests
+      - name: KDE, Wayland
+        if: ${{ !cancelled() }}
+        run: scripts/ci/desktop-session.sh kde-wayland scripts/ci/gui-tests.sh build-tests
+      - name: KDE, XWayland
+        if: ${{ !cancelled() }}
+        run: scripts/ci/desktop-session.sh kde-xwayland scripts/ci/gui-tests.sh build-tests
+
+  docs:
+    name: docs build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install mkdocs-material
+      - run: mkdocs build --strict
