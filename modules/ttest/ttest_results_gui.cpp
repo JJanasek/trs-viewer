@@ -518,7 +518,7 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
             [pw](double v) { pw->setThresholds(true, v, -v); });
 
     QObject::connect(btn_exp_trs, &QPushButton::clicked, pw, [wsp, win, current_ptr]() {
-        QString path = QFileDialog::getSaveFileName(win, "Export t-test as TRS",
+        QString path = wsp->pickSaveFile(win, "Export t-test as TRS",
                                                     recentDir("trs"), "TRS files (*.trs)");
         if (path.isEmpty()) return;
         updateRecentDir("trs", path);
@@ -540,7 +540,7 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
     });
 
     QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [wsp, win, current_ptr, current_df]() {
-        QString path = QFileDialog::getSaveFileName(win, "Export t-test as NumPy",
+        QString path = wsp->pickSaveFile(win, "Export t-test as NumPy",
                                                     recentDir("npy"), "NumPy archive (*.npz)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
@@ -924,7 +924,7 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
     QObject::connect(tbl, &QTableWidget::cellDoubleClicked, dlg, showCurve);
 
     QObject::connect(btn_npz, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Save the t-test on every bit", recentDir("npy"), "NumPy archive (*.npz)");
+        QString path = wsp->pickSaveFile(dlg, "Save the t-test on every bit", recentDir("npy"), "NumPy archive (*.npz)");
         if (path.isEmpty()) return;
         if (!path.endsWith(".npz", Qt::CaseInsensitive)) path += ".npz";
         updateRecentDir("npy", path);
@@ -951,7 +951,7 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
         else wsp->showStatus("Saved " + path, 8000);
     });
     QObject::connect(btn_csv, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Save the table", recentDir("export"), "CSV (*.csv)");
+        QString path = wsp->pickSaveFile(dlg, "Save the table", recentDir("export"), "CSV (*.csv)");
         if (path.isEmpty()) return;
         if (!path.endsWith(".csv", Qt::CaseInsensitive)) path += ".csv";
         updateRecentDir("export", path);

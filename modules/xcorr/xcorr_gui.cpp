@@ -729,7 +729,7 @@ void runXCorr(Workspace& ws) {
     auto* btn_autoclip2 = makeAutoClipRow(heatmap, sp_vmin, sp_vmax, &sp_clip_pct2);
 
     QObject::connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Export heatmap as PNG",
+        QString path = wsp->pickSaveFile(dlg, "Export heatmap as PNG",
                                                     recentDir("export"), "PNG images (*.png)");
         if (path.isEmpty()) return;
         updateRecentDir("export", path);
@@ -740,7 +740,7 @@ void runXCorr(Workspace& ws) {
     });
 
     QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Export matrix as NumPy",
+        QString path = wsp->pickSaveFile(dlg, "Export matrix as NumPy",
                                                     recentDir("npy"), "NumPy files (*.npy)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
@@ -836,7 +836,7 @@ void runXCorr(Workspace& ws) {
         int32_t cols = result_ptr->cols;
         if (rows <= 0 || cols <= 0) return;
 
-        QString path = QFileDialog::getSaveFileName(dlg, "Export correlation traces as TRS",
+        QString path = wsp->pickSaveFile(dlg, "Export correlation traces as TRS",
                                                     recentDir("trs"), "TRS files (*.trs);;All files (*)");
         if (path.isEmpty()) return;
         updateRecentDir("trs", path);

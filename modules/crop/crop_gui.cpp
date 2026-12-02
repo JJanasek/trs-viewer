@@ -273,7 +273,7 @@ void runCropMerge(Workspace& ws) {
         const std::shared_ptr<TrsFile> src = wsp->activeTraces().file;
         const TrsHeader& h = src->header();
 
-        QString path = QFileDialog::getSaveFileName(
+        QString path = wsp->pickSaveFile(
             dlg, "Export cropped TRS", recentDir("trs"), "TRS files (*.trs)");
         if (path.isEmpty()) return;
         updateRecentDir("trs", path);

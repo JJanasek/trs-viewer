@@ -9,6 +9,6 @@
 
 #include <functional>
 
-// The Align Traces dialog. A non-null onAddToChain makes "Apply to Main View"
+// The Align Traces dialog. A non-null onAddToChain makes "Use Alignment for This Dataset"
 // also hand the parameters just used to it as a ChainStep.
 void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddToChain = nullptr);

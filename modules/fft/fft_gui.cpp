@@ -818,7 +818,7 @@ void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info) {
     auto spec = info->spectrum;
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [wsp, win, spec]() {
-        QString path = QFileDialog::getSaveFileName(win, "Export FFT spectrum as NumPy",
+        QString path = wsp->pickSaveFile(win, "Export FFT spectrum as NumPy",
                                                     recentDir("npy"), "NumPy files (*.npy)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);

@@ -189,8 +189,8 @@ void runSnr(Workspace& ws) {
             pw->resetView();
 
             auto* btn_exp_npy = new QPushButton("Export .npy…");
-            QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(win, "Export SNR as NumPy",
+            QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr, wsp = &ws]() {
+                QString path = wsp->pickSaveFile(win, "Export SNR as NumPy",
                                                             recentDir("npy"), "NumPy files (*.npy)");
                 if (path.isEmpty()) return;
                 updateRecentDir("npy", path);
@@ -322,8 +322,8 @@ void runStaticSnr(Workspace& ws) {
             lbl_stats->setTextFormat(Qt::RichText);
 
             auto* btn_exp_npy = new QPushButton("Export .npy…");
-            QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(win, "Export static SNR as NumPy",
+            QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr, wsp = &ws]() {
+                QString path = wsp->pickSaveFile(win, "Export static SNR as NumPy",
                                                             recentDir("npy"), "NumPy files (*.npy)");
                 if (path.isEmpty()) return;
                 updateRecentDir("npy", path);

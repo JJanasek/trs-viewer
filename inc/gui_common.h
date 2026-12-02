@@ -29,6 +29,7 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QString>
+#include <QStringList>
 #include <QVBoxLayout>
 #include <QVariant>
 
@@ -463,4 +464,11 @@ inline QString groupNote(const TrsHeader& h, const GroupBy& g) {
     int bit = 0;
     while (bit < 7 && !((g.mask >> bit) & 1)) bit++;
     return what + QString(" bit %1").arg(bit);
+}
+
+// The stages of a pipeline by name: "Abs → Moving Average (8)".
+inline QString describePipeline(const std::vector<std::shared_ptr<ITransform>>& pipeline) {
+    QStringList names;
+    for (const auto& stage : pipeline) names << QString::fromStdString(stage->name());
+    return names.join(" → ");
 }

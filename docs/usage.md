@@ -46,25 +46,21 @@ a range from one file is never silently applied to another.
 
 ## Status bar
 
-The status bar always shows the active tab's state: which traces are drawn
-out of how many, how many pipeline steps are applied, whether an alignment
-is stored, and **Baked** when the view is a frozen "Apply to Main View" copy
-(click **Back to Live View** in the side panel to return to the live view). Baked tabs are also
-marked `[baked]` in the tab bar, and result tabs (t-test, SNR, …) are drawn
-in a different colour.
+The status bar shows the displayed traces, the number of pipeline stages,
+and whether trace alignment is active. The tab bar marks aligned previews
+and uses a different colour for analysis results.
 
 
 ## Alignment & View panel
 
-Below the pipeline, the side panel shows the alignment stored for the
-active file, which Reload, export and the analyses all reuse, and whether
-the plot is live or baked.
+The side panel shows the trace range covered by the active alignment,
+the number of aligned patterns, and what the plot is displaying.
 
-- **Align…** opens Process › Align Traces.
-- **Discard** forgets the stored alignment, so everything goes back to
-  unshifted traces. Ctrl+Z undoes it.
-- **Back to Live View** appears only while the view is baked. It replaces the
-  frozen copy with live, file-backed traces and keeps the alignment.
+- **Align…** opens Process → Align Traces.
+- **Clear Alignment** clears the active trace alignment and patterns.
+  Ctrl+Z undoes it.
+- **Back to Live View** replaces the aligned preview with the file-backed
+  plot and keeps the active alignment.
 
 
 ## Interaction modes

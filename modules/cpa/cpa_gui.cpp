@@ -451,7 +451,7 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
 
     // Export .npy
     QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [wsp, win, result_ptr, n_rows, NS]() {
-        QString path = QFileDialog::getSaveFileName(win, "Export CPA result", recentDir("npy"), "NumPy (*.npy)");
+        QString path = wsp->pickSaveFile(win, "Export CPA result", recentDir("npy"), "NumPy (*.npy)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
         QFile f(path);
@@ -600,7 +600,7 @@ void runCpaDialog(Workspace& ws) {
     mem->bind(sp_m, "hypotheses");
     QObject::connect(cfg, &QObject::destroyed, cfg, [mem]() { delete mem; });
 
-    // Alignment shifts option — populated by the last "Apply to Main View"
+    // Alignment shifts option — populated by the last "Use Alignment for This Dataset"
     // run. Tiled alignment isn't supported here yet, so it counts as "no
     // alignment" (checkbox off and disabled, with its own tooltip).
     const bool has_alignment  = (src.alignment.n_samples > 0) && (src.alignment.tile_size <= 0);

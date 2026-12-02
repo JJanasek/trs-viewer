@@ -204,8 +204,10 @@ What the `Workspace` offers:
 | `cancelJob(id)` | Asks a job from `submitJob` to stop. |
 | `clearPlotMode()`, `resetPlotMode()`, `onPlotModeChosen(ctx, fn)` | For a result tool with a plot mode of its own next to the toolbar's Pan/Measure/Zoom. |
 | `applyAlignment(shifts, …)` | Makes shifts the active tab's alignment (undoable) and redraws it aligned. |
-| `drawAlignedTraces(plot, shifts, …)` | Draws the tab's traces shifted into a plot, without storing anything. |
+| `drawAlignedTraces(plot, alignment, …)` | Draws the tab's traces shifted into a plot, without storing anything. |
 | `shownTraceCount()` | How many traces the active tab shows. |
+| `pickOpenFile(…)`, `pickSaveFile(…)` | File pickers that can be moved apart from the window; use these, not `QFileDialog::get…`. |
+| `onPipelineChanged(ctx, fn)` | Tells a dialog that stays open that a pipeline list was rebuilt (compare `TraceSource::stages`). |
 | `shownFirstTrace()` | The first trace the active tab shows: a default for a dialog that asks for one trace. |
 | `activateTabOf(plot)`, `activateTraceTab(file)` | Make a tab active again from a window that stays open. |
 | `addStageWithEditor(id, initial)` | Opens a pipeline stage's editor and appends the stage to the active pipeline. |

@@ -81,7 +81,7 @@ struct Dataset {
     // above plot_widget when this tab holds a derived result.
     QWidget*             extra_toolbar      = nullptr;
 
-    // Alignment state (populated by "Apply to Main View" or drag-align)
+    // Alignment state (populated by "Use Alignment for This Dataset" or drag-align)
     std::vector<int32_t> align_shifts;
     int32_t              align_first_trace  = 0;
     int64_t              align_first_sample = 0;
@@ -159,12 +159,15 @@ public:
     PlotWidget* activePlot() override { return plotWidget(); }
     int shownFirstTrace() const override { return spin_first_->value(); }
     int shownTraceCount() const override { return spin_count_->value(); }
-    bool drawAlignedTraces(PlotWidget* plot, const std::vector<int32_t>& shifts, int32_t first_trace,
-                           int output_mode, int max_traces, QWidget* parent,
-                           int64_t base_sample, int64_t window_len) override {
-        return buildAlignedTraces(plot, shifts, first_trace, output_mode, max_traces, parent,
-                                  base_sample, window_len);
+    bool drawAlignedTraces(PlotWidget* plot, ResolvedAlignment& alignment, int32_t first_trace,
+                           int output_mode, int max_traces, QWidget* parent) override {
+        return buildAlignedTraces(plot, alignment, first_trace, output_mode, max_traces, parent);
     }
+    QString pickOpenFile(QWidget* parent, const QString& caption, const QString& dir,
+                         const QString& filter) override;
+    QString pickSaveFile(QWidget* parent, const QString& caption, const QString& dir,
+                         const QString& filter) override;
+    void onPipelineChanged(QObject* context, std::function<void()> fn) override;
     bool applyAlignment(const std::vector<int32_t>& shifts, int32_t first_trace, int output_mode,
                         int32_t tile_size, int32_t tile_idx, QWidget* parent, QString& err) override {
         return computeAndStoreAlignment(shifts, first_trace, output_mode, tile_size, tile_idx, parent, err);
@@ -179,6 +182,9 @@ public:
     bool activateTabOf(PlotWidget* plot) override;
     bool activateTraceTab(const std::shared_ptr<TrsFile>& file) override;
     bool addStageWithEditor(const QString& id, const QJsonObject& initial) override;
+
+signals:
+    void pipelineListChanged();
 
 protected:
     // Drop .trs/.npy/.npz files anywhere on the window to open them.
@@ -303,6 +309,7 @@ private:
     // `file` active again so activeDs() is the dataset the dialog was set up
     // for. False, after telling the user, if that file's tab has been closed.
     // A null file (an action on a result tab) needs nothing and returns true.
+    // return to that file before handing back the path, as returnToFile does.
 
     // Re-applies the *current* pipeline to a tab's stored alignment (shifts +
     // window) and redraws it. Called whenever the pipeline changes on a tab
@@ -314,32 +321,17 @@ private:
     void rebakeAlignedView();
 
 
-    // Reads `shifts` into `count` (up to `max_display`) baked, aligned
-    // traces on `pw` — raw sample window per shifts[i]/output_mode
-    // (0=avg-pad,1=zero-pad,2=crop), pipeline applied same as the rest of
-    // the app. base_sample/window_len (default 0/0, meaning "the whole
-    // trace") bound both the output window and the raw read: 0 for
-    // window_len means h.num_samples, otherwise the read is clamped to
-    // [base_sample, base_sample+window_len) instead of the whole file — so
-    // a tile's own bounds, passed by a tiled caller, stop a large shift from
-    // pulling in a neighboring tile's samples. "Crop to common range"
-    // (output_mode==2) is only honored when base_sample==0 and
-    // window_len==h.num_samples (untiled); a tiled caller requesting it
-    // silently falls back to the tile's own window instead. Shared by Align
-    // Traces' "Show in New Window"/"Apply to Main View" and the Chain
-    // "Align" step. Returns false (and shows a warning on msg_parent) if
-    // crop mode leaves no common range, or the user declines a
-    // large-allocation warning.
-    bool buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& shifts,
-                             int32_t first_tr, int output_mode, int max_display,
-                             QWidget* msg_parent,
-                             int64_t base_sample = 0, int64_t window_len = 0);
+    // Build an aligned preview using the resolved shifts and source window.
+    // On success, alignment's window reflects any applied edge crop.
+    bool buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment,
+                            int32_t first_tr, int output_mode, int max_display,
+                            QWidget* msg_parent, bool replace_main_plot = false);
 
     // Commits an already-computed, possibly tile-flattened shifts vector as
     // the active dataset's alignment (saveSnapshot + align_first_trace/
     // align_shifts/align_tile_size/align_baked_tile) and bakes a
     // NUM_COLORS-trace preview of tile_idx into the main plot — exactly what
-    // Align Traces' "Apply to Main View" button does, factored out so the
+    // Align Traces' "Use Alignment for This Dataset" button does, factored out so the
     // Chain "Align" step can reuse it after running alignByPeak/alignByXCorr
     // (or runTiledAlignment) itself. tile_size==0/tile_idx==0 is the untiled
     // case (today's exact behavior). Returns false (with err set) if

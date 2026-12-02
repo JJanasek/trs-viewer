@@ -696,7 +696,7 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
 
     auto* btn_exp_png = new QPushButton("Export PNG…");
     QObject::connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export as PNG", recentDir("export"), "PNG images (*.png)");
+        QString p = movableSaveFileName(dlg, "Export as PNG", recentDir("export"), "PNG images (*.png)");
         if (p.isEmpty()) return;
         updateRecentDir("export", p);
         if (!heatmap->exportPng(p))
@@ -707,7 +707,7 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
 
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export as NumPy", recentDir("npy"), "NumPy files (*.npy)");
+        QString p = movableSaveFileName(dlg, "Export as NumPy", recentDir("npy"), "NumPy files (*.npy)");
         if (p.isEmpty()) return;
         updateRecentDir("npy", p);
         FILE* fp = std::fopen(p.toLocal8Bit().constData(), "wb");

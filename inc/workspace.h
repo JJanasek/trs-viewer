@@ -51,6 +51,10 @@ constexpr int kTraceColours = 8;
 struct TraceSource {
     std::shared_ptr<TrsFile>                 file;      // null: no trace file is active
     std::vector<std::shared_ptr<ITransform>> pipeline;  // clones, in order
+    // The tab's own stage objects, for describing the pipeline, measuring it
+    // (transformedCount) and noticing an edit by comparing with an earlier
+    // copy. Never apply() these: `pipeline` is the copy to run.
+    std::vector<std::shared_ptr<ITransform>> stages;
     QString                                  name;      // the tab's title
     TraceAlignment                           alignment; // the tab's stored alignment, if any
 };
@@ -119,15 +123,16 @@ public:
     // How many traces the active tab is showing (the side panel's "Count").
     virtual int shownTraceCount() const = 0;
 
-    // Draws the active tab's traces shifted by `shifts` into `plot` (the
-    // tab's own or another), at most max_traces of them, through the tab's
-    // pipeline. shifts[i] belongs to trace first_trace + i; output_mode as in
-    // applyAlignment(). base_sample / window_len bound the samples read
-    // (window_len 0 = the whole trace): one tile's bounds for a tiled
-    // alignment. False if nothing was drawn (the user was told on `parent`).
-    virtual bool drawAlignedTraces(PlotWidget* plot, const std::vector<int32_t>& shifts,
+    // Draws the active tab's traces, shifted as `alignment` says (its shifts
+    // and the samples to read: one tile's, for a tiled alignment), into `plot`
+    // (the tab's own or another), at most max_traces of them, through the
+    // tab's pipeline. shifts[i] belongs to trace first_trace + i; output_mode
+    // as in applyAlignment(). On success alignment's window is what was drawn
+    // (narrower after a crop). False if nothing was drawn (the user was told
+    // on `parent`).
+    virtual bool drawAlignedTraces(PlotWidget* plot, ResolvedAlignment& alignment,
                                    int32_t first_trace, int output_mode, int max_traces,
-                                   QWidget* parent, int64_t base_sample, int64_t window_len) = 0;
+                                   QWidget* parent) = 0;
 
     // Makes `shifts` the active tab's alignment (undoable) and redraws its
     // traces aligned. shifts[i] belongs to trace first_trace + i; with
@@ -137,6 +142,18 @@ public:
     virtual bool applyAlignment(const std::vector<int32_t>& shifts, int32_t first_trace,
                                 int output_mode, int32_t tile_size, int32_t tile_idx,
                                 QWidget* parent, QString& err) = 0;
+
+    // File pickers that can be moved apart from the window (movable_dialog.h).
+    // Opened with a trace tab active, they go back to it before returning the
+    // path, as returnToFile() does; empty if cancelled or the tab is gone.
+    virtual QString pickOpenFile(QWidget* parent, const QString& caption, const QString& dir,
+                                 const QString& filter) = 0;
+    virtual QString pickSaveFile(QWidget* parent, const QString& caption, const QString& dir,
+                                 const QString& filter) = 0;
+
+    // fn runs (while `context` lives) whenever a tab's pipeline list is
+    // rebuilt: compare TraceSource::stages to see whether yours changed.
+    virtual void onPipelineChanged(QObject* context, std::function<void()> fn) = 0;
 
     // Makes the tab that owns `plot` the active one. False if no tab does.
     virtual bool activateTabOf(PlotWidget* plot) = 0;
