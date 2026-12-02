@@ -10,6 +10,7 @@ trs-viewer/
 │   ├── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
 │   ├── average/                # Average Trace
 │   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies
+│   ├── xcorr/                  # Cross-Correlation dialog and result window
 │   └── spectral_leakage/       # Leakage vs Frequency: core + GUI
 ├── inc/
 │   ├── mainwindow.h

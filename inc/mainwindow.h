@@ -176,6 +176,7 @@ public:
                              const QColor& color, const QString& trace_label) override;
     void setResultToolbar(QWidget* toolbar) override;
     PlotWidget* activePlot() override { return plotWidget(); }
+    int shownFirstTrace() const override { return spin_first_->value(); }
     bool activateTabOf(PlotWidget* plot) override;
     bool activateTraceTab(const std::shared_ptr<TrsFile>& file) override;
     bool addStageWithEditor(const QString& id, const QJsonObject& initial) override;
@@ -206,7 +207,6 @@ private slots:
     void onExportTrs();
     void onRunTTest();
     void onCropEdit();
-    void onRunXCorr();
     void onAlignTraces();
     void onLoadNpyTTest();
     void onLoadNpyHeatmap();
@@ -545,5 +545,5 @@ private:
     int           theme_idx_        = 2;         // ThemeChoice: 0 dark, 1 light, 2 system; persisted
     QButtonGroup* mode_group_       = nullptr;
 
-    static constexpr int NUM_COLORS = 8;
+    static constexpr int NUM_COLORS = kTraceColours;
 };

@@ -40,6 +40,10 @@
 class PlotWidget;
 class QWidget;
 
+// How many distinct trace colours a plot has; they repeat past that many
+// traces, so it is the usual number of traces to show at once.
+constexpr int kTraceColours = 8;
+
 // The traces of the active tab, as a job can keep them: the file by
 // shared_ptr, so closing its tab unmaps nothing under a running job, and the
 // pipeline as clones, so later edits don't change what the job computes.
@@ -85,6 +89,10 @@ public:
     // The plot of the active tab: a trace file's, for selecting a range on
     // it, or a result's. Never null (an empty placeholder when no tab is open).
     virtual PlotWidget* activePlot() = 0;
+
+    // The first trace the active tab is showing (the side panel's "First
+    // trace"): a starting point for a dialog that asks for one trace.
+    virtual int shownFirstTrace() const = 0;
 
     // Makes the tab that owns `plot` the active one. False if no tab does.
     virtual bool activateTabOf(PlotWidget* plot) = 0;

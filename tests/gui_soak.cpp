@@ -927,7 +927,7 @@ struct GuiTestAccess {
         // Cross-correlation
         useSetTab();
         drv.onDialog("Cross-Correlation — configuration", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunXCorr(); });
+        drv.then([this]() { w.runAnalysis("xcorr"); });
         drv.step([this]() { return drv.dialogsAnswered() && jobsIdle(); });
         closeWindows("Cross-Correlation [");   // the result, once the run (queued after OK) has shown it
         // FFT
@@ -1078,7 +1078,7 @@ struct GuiTestAccess {
             if (show) show->setChecked(true);
             return true;
         });
-        drv.then([this]() { w.onRunXCorr(); });
+        drv.then([this]() { w.runAnalysis("xcorr"); });
         drv.step([this]() { return drv.dialogsAnswered(); });
     }
 
