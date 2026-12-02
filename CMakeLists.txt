@@ -225,6 +225,11 @@ add_library(trs-python STATIC src/leakage_model.cpp inc/leakage_model.h)
 target_include_directories(trs-python PUBLIC ${Python3_NumPy_INCLUDE_DIRS})
 target_link_libraries(trs-python PUBLIC trs-core Python3::Python Python3::NumPy)
 target_compile_options(trs-python PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
+# Where libpython is a static library, extension modules (NumPy) resolve the
+# Python API from the executable itself, so it has to export those symbols.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(trs-python INTERFACE -rdynamic)
+endif()
 
 # Everything but main() is one object library, linked into the app and into
 # the GUI soak test (tests/gui_soak.cpp), so it is compiled once.
