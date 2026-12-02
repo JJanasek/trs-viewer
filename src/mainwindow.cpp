@@ -706,6 +706,12 @@ MainWindow::MainWindow(QWidget* parent)
     connect(btn_apply_, &QPushButton::clicked, this, &MainWindow::onApplyTraces);
     connect(spin_first_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, [this](int v){ spin_data_idx_->setValue(v); });
+    // Enter in either field reloads, like the button. editingFinished also
+    // fires when focus leaves the field; only Enter keeps the focus.
+    for (QSpinBox* sb : {spin_first_, spin_count_})
+        connect(sb, &QSpinBox::editingFinished, this, [this, sb]() {
+            if (sb->hasFocus() && btn_apply_->isEnabled()) onApplyTraces();
+        });
     tfl->addRow("First trace:", spin_first_);
     tfl->addRow("Count:", spin_count_);
     auto* btn_select_all = new QPushButton("Select All Traces");
@@ -1128,7 +1134,30 @@ void MainWindow::onSwitchDataset(int idx) {
 
     updateFileInfo();
     updateUndoButton();
+    syncViewButtons();
     updateViewLayout();
+}
+
+void MainWindow::preparePlot(const QString& label) {
+    PlotWidget* pw = hasActiveDs() ? activeDs().plot_widget : nullptr;
+    if (!pw || !pw->isVisible()) return;
+    QProgressDialog prog(label, QString(), 0, 1, this);   // no Cancel: the paint would do the rest anyway
+    prog.setWindowModality(Qt::WindowModal);
+    prog.setMinimumDuration(400);
+    prog.setAutoReset(false);
+    QPointer<PlotWidget> guard(pw);
+    pw->prepareCaches([&](int done, int total) {
+        prog.setMaximum(total);
+        prog.setValue(done);
+        return !guard.isNull();
+    });
+}
+
+void MainWindow::syncViewButtons() {
+    // Each tab's plot keeps its own Stack state; the button shows the active one.
+    if (!btn_stack_ || !hasActiveDs() || !activeDs().plot_widget) return;
+    const QSignalBlocker block(btn_stack_);
+    btn_stack_->setChecked(activeDs().plot_widget->isStacked());
 }
 
 void MainWindow::onCloseDataset() {
@@ -1296,6 +1325,7 @@ void MainWindow::activateDatasetForWidget(PlotWidget* pw) {
     spin_count_->setMaximum(std::max(1, n));
     updateFileInfo();
     updateUndoButton();
+    syncViewButtons();
 }
 
 void MainWindow::onToggleTile(bool on) {
@@ -2367,7 +2397,9 @@ void MainWindow::onApplyTraces() {
     // wipes the view, so capture it first and restore afterward (clamped to
     // whatever the reloaded traces actually span). A dataset with no prior
     // view (first load) falls back to a full reset instead.
-    const bool    had_view    = plotWidget()->totalSamples() > 0;
+    // A baked "Apply to Main View" copy has its own sample axis (cropped or
+    // resampled); its view doesn't carry over to the file's traces.
+    const bool    had_view    = plotWidget()->totalSamples() > 0 && activeDs().plot_file_backed;
     const int64_t saved_start = plotWidget()->viewStart();
     const int64_t saved_end   = plotWidget()->viewEnd();
     const float   saved_yscale = plotWidget()->yScale();
@@ -2443,6 +2475,7 @@ void MainWindow::onApplyTraces() {
     }
     resetInteractionModeToPan();
     updateUndoButton();   // also refreshes btn_unapply_'s enabled state
+    preparePlot("Loading traces…");
 }
 
 void MainWindow::onDragAlignChanged() {
@@ -2495,6 +2528,7 @@ void MainWindow::rebakeAlignedView() {
     // tweak (as opposed to the live, non-baked path's setTransforms(), which
     // never touches the view at all).
     PlotViewState saved_view = plotWidget()->captureViewState();
+    const int64_t old_total = plotWidget()->totalSamples();
     plotWidget()->clearTraces();
     int shown = 0;
     for (int i = 0; i < static_cast<int>(shifts.size()) && shown < NUM_COLORS; i++) {
@@ -2523,7 +2557,23 @@ void MainWindow::rebakeAlignedView() {
             QString("T%1 (%2%3)").arg(first_tr + i).arg(shift >= 0 ? "+" : "").arg(shift));
         shown++;
     }
+    // A pipeline step that changes the length (resampling, cropping) changes
+    // the baked copy's sample axis: keep the same part of the trace in view,
+    // not the same sample numbers. The values changed too, so fit Y anew.
+    const int64_t new_total = plotWidget()->totalSamples();
+    if (old_total > 0 && new_total > 0 && new_total != old_total) {
+        auto map = [&](int64_t s) {
+            return std::clamp<int64_t>(static_cast<int64_t>(static_cast<double>(s) * new_total / old_total), 0, new_total);
+        };
+        saved_view.view_start = map(saved_view.view_start);
+        saved_view.view_end   = std::max(saved_view.view_start + 1, map(saved_view.view_end));
+        if (saved_view.view_end > new_total) { saved_view.view_start = 0; saved_view.view_end = new_total; }
+    }
+    saved_view.y_scale     = 1.0f;
+    saved_view.sticky_ymin =  std::numeric_limits<float>::infinity();
+    saved_view.sticky_ymax = -std::numeric_limits<float>::infinity();
     plotWidget()->restoreViewState(saved_view);
+    preparePlot("Applying the pipeline…");
 }
 
 // Appends a finished transform to the active dataset's pipeline and brings
@@ -2543,10 +2593,12 @@ void MainWindow::addTransformToPipeline(std::shared_ptr<ITransform> tx) {
     // applied the pipeline once to produce it), re-syncing here would
     // silently re-apply the pipeline on top of that already-processed
     // result the next time it repaints.
-    if (activeDs().plot_file_backed)
+    if (activeDs().plot_file_backed) {
         plotWidget()->setTransforms(activeDs().pipeline);
-    else
+        preparePlot("Applying the pipeline…");
+    } else {
         rebakeAlignedView();
+    }
     plotWidget()->update();
 }
 
@@ -2561,10 +2613,12 @@ void MainWindow::onRemoveTransform() {
     activeDs().pipeline.erase(activeDs().pipeline.begin() + row);
     rebuildTransformList();
     updateFileInfo();
-    if (activeDs().plot_file_backed)
+    if (activeDs().plot_file_backed) {
         plotWidget()->setTransforms(activeDs().pipeline);
-    else
+        preparePlot("Applying the pipeline…");
+    } else {
         rebakeAlignedView();
+    }
     plotWidget()->update();
 }
 
@@ -2576,10 +2630,12 @@ void MainWindow::onMoveTransformUp() {
     rebuildTransformList();
     list_transforms_->setCurrentRow(row - 1);
     updateFileInfo();
-    if (activeDs().plot_file_backed)
+    if (activeDs().plot_file_backed) {
         plotWidget()->setTransforms(activeDs().pipeline);
-    else
+        preparePlot("Applying the pipeline…");
+    } else {
         rebakeAlignedView();
+    }
     plotWidget()->update();
 }
 
@@ -2591,10 +2647,12 @@ void MainWindow::onMoveTransformDown() {
     rebuildTransformList();
     list_transforms_->setCurrentRow(row + 1);
     updateFileInfo();
-    if (activeDs().plot_file_backed)
+    if (activeDs().plot_file_backed) {
         plotWidget()->setTransforms(activeDs().pipeline);
-    else
+        preparePlot("Applying the pipeline…");
+    } else {
         rebakeAlignedView();
+    }
     plotWidget()->update();
 }
 
@@ -11487,7 +11545,10 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
                 peak_row->setVisible(idx == 0);
                 corr_row->setVisible(idx == 1);
             });
-    corr_row->setVisible(false);
+    // Cross-correlation is the usual choice, so it's the default.
+    combo_method->setCurrentIndex(1);
+    peak_row->setVisible(false);
+    corr_row->setVisible(true);
 
     // Traces to align
     auto* sp_tr_first = new QSpinBox;

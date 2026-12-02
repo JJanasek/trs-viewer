@@ -294,6 +294,10 @@ private:
     void saveSnapshot();
     void restoreSnapshot(DatasetSnapshot snap);
     void updateUndoButton();
+    void syncViewButtons();
+    // Computes the active plot's traces now, with a progress dialog when it
+    // takes more than a moment (a long reload or a slow pipeline).
+    void preparePlot(const QString& label);   // toolbar toggles follow the active tab's plot
     // Status bar, window title, tab labels and side-panel enablement — all
     // derived from the active dataset's state. Called from updateUndoButton().
     void updateStateIndicators();

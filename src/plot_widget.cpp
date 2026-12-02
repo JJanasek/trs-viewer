@@ -462,6 +462,17 @@ void PlotWidget::removeTracesFrom(int first) {
     update();
 }
 
+void PlotWidget::prepareCaches(const std::function<bool(int, int)>& progress) {
+    const int W = plotRect().width();
+    if (W <= 0 || view_end_ <= view_start_) return;
+    const int total = static_cast<int>(traces_.size());
+    for (int i = 0; i < total; i++) {
+        buildTraceCache(traces_[static_cast<size_t>(i)], W);   // no-op when already fresh
+        if (progress && !progress(i + 1, total)) break;
+    }
+    update();
+}
+
 void PlotWidget::setTransforms(const std::vector<std::shared_ptr<ITransform>>& tx) {
     transforms_ = tx;
     for (auto& te : traces_) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "trs_file.h"
 #include "processing.h"
 
@@ -177,6 +179,12 @@ public:
     // all on a shared Y range. Good for comparing many similar-looking traces.
     void setStacked(bool on);
     bool isStacked() const { return stacked_; }
+
+    // Computes what the next paint draws (reading the traces and running the
+    // pipeline) now instead of during the paint, so a caller can show
+    // progress. progress(done, total) per trace; false stops early (the rest
+    // is then computed by the paint, as before).
+    void prepareCaches(const std::function<bool(int, int)>& progress);
 
     // Scale applied to x-axis tick labels: displayed_value = bin_index * scale + offset.
     // Default scale=1, offset=0 (shows raw bin/sample indices).

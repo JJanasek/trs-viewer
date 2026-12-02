@@ -103,6 +103,18 @@ static void useIsolatedFontconfigCache() {
 
     qputenv("FONTCONFIG_FILE", QByteArray::fromStdString(conf.string()));
 }
+// GNOME's Wayland compositor draws no title bars, so Qt draws its own, and
+// with those the tool dialogs (Align Traces, T-test, …) can't be dragged or
+// stay stuck to the main window until the main window has been clicked.
+// Under XWayland GNOME decorates and moves them itself. Only when nothing was
+// chosen: QT_QPA_PLATFORM=wayland (or TRS_VIEWER_WAYLAND=1) keeps native Wayland.
+void preferXWaylandOnGnome() {
+    if (qEnvironmentVariableIsSet("QT_QPA_PLATFORM") || qEnvironmentVariableIsSet("TRS_VIEWER_WAYLAND")) return;
+    if (qgetenv("XDG_SESSION_TYPE") != "wayland") return;
+    const QByteArray desktop = qgetenv("XDG_CURRENT_DESKTOP").toUpper();
+    if (!desktop.contains("GNOME")) return;
+    qputenv("QT_QPA_PLATFORM", "xcb;wayland");   // falls back to Wayland without XWayland
+}
 #endif  // __linux__
 
 int main(int argc, char* argv[]) {
@@ -126,6 +138,9 @@ int main(int argc, char* argv[]) {
     // platform theme (icons, palette, fonts) is untouched.
     // https://forum.qt.io/topic/164868/qmessagebox-crash-on-close
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+#if defined(__linux__)
+    preferXWaylandOnGnome();
+#endif
     QApplication app(argc, argv);
     app.setApplicationName("TRS Viewer");
     app.setApplicationVersion("1.0");
