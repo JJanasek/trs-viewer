@@ -30,6 +30,7 @@
 #include "trs_file.h"
 
 #include <QColor>
+#include <QJsonObject>
 #include <QString>
 
 #include <functional>
@@ -80,6 +81,23 @@ public:
     // its plot, for axis labels, thresholds and so on.
     virtual PlotWidget* addResultTab(const std::vector<float>& curve, const QString& title,
                                      const QColor& color, const QString& trace_label) = 0;
+
+    // The plot of the active tab: a trace file's, for selecting a range on
+    // it, or a result's. Never null (an empty placeholder when no tab is open).
+    virtual PlotWidget* activePlot() = 0;
+
+    // Makes the tab that owns `plot` the active one. False if no tab does.
+    virtual bool activateTabOf(PlotWidget* plot) = 0;
+
+    // Makes the tab of trace file `file` the active one. False, silently, if
+    // it has been closed (returnToFile() is the one that tells the user).
+    virtual bool activateTraceTab(const std::shared_ptr<TrsFile>& file) = 0;
+
+    // Opens the editor of pipeline stage `id` (transform_registry.h) and, if
+    // the user accepts, appends the stage to the active trace tab's pipeline.
+    // `initial` seeds the editor where it supports that: "spectral_excise"
+    // takes its "bands". False when cancelled or no trace tab is active.
+    virtual bool addStageWithEditor(const QString& id, const QJsonObject& initial) = 0;
 
     // Puts a row of controls above the plot of the active tab: the result's
     // own buttons (export, options). Takes ownership of the widget.

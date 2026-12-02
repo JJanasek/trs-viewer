@@ -175,6 +175,10 @@ public:
     PlotWidget* addResultTab(const std::vector<float>& result, const QString& title,
                              const QColor& color, const QString& trace_label) override;
     void setResultToolbar(QWidget* toolbar) override;
+    PlotWidget* activePlot() override { return plotWidget(); }
+    bool activateTabOf(PlotWidget* plot) override;
+    bool activateTraceTab(const std::shared_ptr<TrsFile>& file) override;
+    bool addStageWithEditor(const QString& id, const QJsonObject& initial) override;
 
 protected:
     // Drop .trs/.npy/.npz files anywhere on the window to open them.
@@ -211,7 +215,6 @@ private slots:
     void onExportNpy();
     void onExportNpz();
     void onRunCpa();
-    void onRunFFT();
     void onExportDataset();
     void onDragAlignChanged();
     void onUndoAction();
@@ -241,48 +244,6 @@ private:
         const std::vector<SpectralBand>& initial = {});
     std::shared_ptr<ITransform> createPeriodicSubtractTransform();
     std::shared_ptr<ITransform> createDemodulateTransform();
-
-    // Narrowband-line detection over an averaged spectrum, launched from the
-    // FFT result window. Detection has to come before removal: notching an
-    // assumed harmonic comb can delete leakage just as easily as interference,
-    // so this reports what is measurably there and hands the chosen lines to
-    // createSpectralExciseTransform().
-    //
-    // spec is the displayed spectrum (dB or linear per spec_is_db); fft_in_n
-    // is the transform length behind it, needed to turn bins into Hz; fs_hz is
-    // 0 when the sample rate is unknown, in which case bins are shown raw.
-    void showSpectralLineDialog(QWidget* parent, PlotWidget* pw,
-                                 std::shared_ptr<std::vector<float>> spec,
-                                 bool spec_is_db, int64_t fft_in_n, double fs_hz);
-
-
-    // An FFT Spectrum result, kept by its tab for the tools on its toolbar.
-    struct FftResultInfo {
-        std::shared_ptr<std::vector<float>> spectrum;    // the curve shown
-        std::vector<float> spec_min, spec_max;           // envelope; empty = none
-        std::vector<float> mean_trace;                   // average of the processed traces
-        bool    of_mean = true;      // spectrum of mean_trace (else the average of spectra)
-        int64_t n_traces = 0;        // traces that went in
-        // How the traces were read, so a single one can be read again.
-        std::shared_ptr<TrsFile> file;
-        std::vector<std::shared_ptr<ITransform>> pipeline;
-        std::vector<int32_t> shifts;                     // empty = unaligned
-        int32_t shifts_first = 0;
-        int64_t read_lo = 0, read_hi = 0;
-        int32_t first = 0, count = 0;
-        int64_t s_first = 0, raw_ns = 0;
-        int64_t win_n = 0, fft_in_n = 0;                 // samples, and FFT length (padded)
-        int     window_mode = 1, out_mode = 1;           // as in the dialog's combos
-        QString window_name;
-        double  fs_hz = 0.0;                             // 0 = unknown
-        double  x_per_bin = 1.0;                         // axis units per bin
-        QString x_label, x_unit;                         // x_unit empty: bins
-    };
-    void showFftResult(std::shared_ptr<FftResultInfo> info);
-    // Remove frequency bands picked on the spectrum (drawn or typed) and show
-    // the inverse FFT of the average trace, or of one trace, without them;
-    // or add them to the pipeline as a Spectral Excise step.
-    void showRemoveFrequenciesDialog(PlotWidget* pw, std::shared_ptr<const FftResultInfo> info);
 
     // Shared tail of onAddTransform() — see its definition.
     void addTransformToPipeline(std::shared_ptr<ITransform> tx);

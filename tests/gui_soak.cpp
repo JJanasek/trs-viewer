@@ -386,7 +386,7 @@ struct GuiTestAccess {
             selectItem(d, source);
             return clickOk(d);
         });
-        drv.then([this]() { w.onRunFFT(); });
+        drv.then([this]() { w.runAnalysis("fft"); });
         waitJobs();
         drv.step([this]() { return w.activeDs().is_result && w.activeDs().extra_toolbar; });
         if (!remove_and_ifft) return;
@@ -933,7 +933,7 @@ struct GuiTestAccess {
         // FFT
         useSetTab();
         drv.onDialog("FFT Spectrum — configuration", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunFFT(); });
+        drv.then([this]() { w.runAnalysis("fft"); });
         drv.step([this]() { return drv.dialogsAnswered() && jobsIdle(); });
 
         closeResultTabs();
@@ -1128,7 +1128,7 @@ struct GuiTestAccess {
                 if (w.datasets_[static_cast<size_t>(i)].is_result) w.tab_bar_->setCurrentIndex(i);
             return clickOk(d);
         });
-        drv.then([this]() { w.onRunFFT(); });
+        drv.then([this]() { w.runAnalysis("fft"); });
         waitJobs();
         closeResultTabs();
     }
@@ -1142,7 +1142,7 @@ struct GuiTestAccess {
                 for (int i = 0; i < 3000 && !ctx.cancelled(); i++) QThread::msleep(10);   // up to 30 s
                 return !ctx.cancelled();
             }, [](bool) {});
-            w.onRunFFT();   // a non-modal dialog left open
+            w.runAnalysis("fft");   // a non-modal dialog left open
         });
         drv.then([]() { ::kill(::getpid(), SIGTERM); });
         drv.step([]() { return false; });   // until the signal ends the run
@@ -1151,7 +1151,7 @@ struct GuiTestAccess {
     // Non-modal dialogs left open at quit: the destructors must cope.
     void scenarioQuitDialogs() {
         drv.then([this]() {
-            w.onRunFFT();
+            w.runAnalysis("fft");
             w.onRunCpa();
             w.onChainEditor();
             w.onPatternEditor();
