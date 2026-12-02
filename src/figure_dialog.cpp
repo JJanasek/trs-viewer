@@ -1,4 +1,5 @@
 #include "figure_dialog.h"
+#include "movable_dialog.h"
 
 #include <QPointer>
 #include "figure.h"
@@ -426,11 +427,10 @@ void showFigureExportDialog(PlotWidget* pw, QWidget* parent) {
     }
     unitsChanged();
     dlg.resize(1080, 720);
-    // Modal from the start: exec() below can't make a dialog that is already
-    // showing modal, and the plot this exports must not be closed meanwhile.
-    dlg.setWindowModality(Qt::ApplicationModal);
+    // Not modal (see execMovable): the figure was copied above, so the plot
+    // may change or close meanwhile.
     dlg.show();
     QApplication::processEvents();   // let the preview label get its real size
     refresh();
-    dlg.exec();
+    execMovable(dlg);
 }

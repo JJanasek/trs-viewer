@@ -8,6 +8,7 @@
 #include "pattern_align.h"
 #include "ttest_bivariate.h"
 
+#include <QElapsedTimer>
 #include <QButtonGroup>
 #include <QMenu>
 #include <QComboBox>
@@ -567,6 +568,16 @@ private:
     QPushButton*  btn_reset_        = nullptr;
     QPushButton*  btn_undo_         = nullptr;
     QLabel*       lbl_state_        = nullptr;   // status-bar state summary
+    // Status-bar progress for work done on the GUI thread (drawing a long
+    // reload, a slow pipeline, building aligned traces). showBusy() starts a
+    // clock on its first call and shows the bar only after a moment;
+    // hideBusy() ends it. Repaints without taking user input meanwhile.
+    QLabel*       lbl_busy_         = nullptr;
+    QProgressBar* bar_busy_         = nullptr;
+    QElapsedTimer busy_clock_;
+    bool          busy_active_      = false;
+    void showBusy(const QString& label, int done, int total);
+    void hideBusy();
     QWidget*      grp_trace_        = nullptr;   // disabled on result tabs
     QWidget*      grp_pipeline_     = nullptr;   // disabled on result tabs
     QLabel*       lbl_tx_help_      = nullptr;   // help for the selected pipeline stage

@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "movable_dialog.h"
 #include "crash_handler.h"
 #include "spectral.h"
 #include "heatmap_widget.h"
@@ -1063,6 +1064,14 @@ MainWindow::MainWindow(QWidget* parent)
     lbl_state_ = new QLabel;
     lbl_state_->setTextFormat(Qt::RichText);
     statusBar()->addWidget(lbl_state_, 1);
+    lbl_busy_ = new QLabel;
+    bar_busy_ = new QProgressBar;
+    bar_busy_->setMaximumWidth(220);
+    bar_busy_->setMaximumHeight(16);
+    statusBar()->addPermanentWidget(lbl_busy_);
+    statusBar()->addPermanentWidget(bar_busy_);
+    lbl_busy_->hide();
+    bar_busy_->hide();
     updateStateIndicators();
 
     // Keyboard shortcuts
@@ -1138,19 +1147,36 @@ void MainWindow::onSwitchDataset(int idx) {
     updateViewLayout();
 }
 
+void MainWindow::showBusy(const QString& label, int done, int total) {
+    if (!busy_active_) {
+        busy_active_ = true;
+        busy_clock_.start();
+    }
+    if (busy_clock_.elapsed() < 300) return;   // quick work: no flicker
+    lbl_busy_->setText(label);
+    bar_busy_->setRange(0, std::max(1, total));
+    bar_busy_->setValue(std::clamp(done, 0, std::max(1, total)));
+    lbl_busy_->show();
+    bar_busy_->show();
+    // Paint the bar (and the plot) without letting clicks in mid-work.
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+}
+
+void MainWindow::hideBusy() {
+    busy_active_ = false;
+    if (lbl_busy_) lbl_busy_->hide();
+    if (bar_busy_) bar_busy_->hide();
+}
+
 void MainWindow::preparePlot(const QString& label) {
     PlotWidget* pw = hasActiveDs() ? activeDs().plot_widget : nullptr;
     if (!pw || !pw->isVisible()) return;
-    QProgressDialog prog(label, QString(), 0, 1, this);   // no Cancel: the paint would do the rest anyway
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
-    prog.setAutoReset(false);
     QPointer<PlotWidget> guard(pw);
     pw->prepareCaches([&](int done, int total) {
-        prog.setMaximum(total);
-        prog.setValue(done);
+        showBusy(label, done, total);
         return !guard.isNull();
     });
+    hideBusy();
 }
 
 void MainWindow::syncViewButtons() {
@@ -2531,9 +2557,11 @@ void MainWindow::rebakeAlignedView() {
     const int64_t old_total = plotWidget()->totalSamples();
     plotWidget()->clearTraces();
     int shown = 0;
+    struct BusyEnd { MainWindow* w; ~BusyEnd() { w->hideBusy(); } } busy_end{this};
     for (int i = 0; i < static_cast<int>(shifts.size()) && shown < NUM_COLORS; i++) {
         int64_t shift = static_cast<int64_t>(shifts[static_cast<size_t>(i)]);
         if (shift == kAlignDiscardShift) continue;
+        showBusy("Applying the pipeline…", shown, NUM_COLORS);
 
         auto data = std::make_shared<std::vector<float>>(
             static_cast<size_t>(std::max(out_len, effective_len)), 0.0f);
@@ -3246,7 +3274,9 @@ void MainWindow::onExportTrs() {
     }
 
     // Ask which traces to export (default: all).
-    const TrsHeader& h = activeDs().file->header();
+    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
+    const std::shared_ptr<TrsFile> run_file = activeDs().file;
+    const TrsHeader& h = run_file->header();
     int n = h.num_traces;
 
     QDialog range_dlg(this);
@@ -3280,8 +3310,7 @@ void MainWindow::onExportTrs() {
     connect(bb, &QDialogButtonBox::rejected, &range_dlg, &QDialog::reject);
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (range_dlg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    if (execMovable(range_dlg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
     int32_t first = static_cast<int32_t>(sp_first->value());
     int32_t count = static_cast<int32_t>(sp_count->value());
@@ -5139,7 +5168,9 @@ void MainWindow::onExportNpy() {
     if (!hasActiveDs() || activeDs().is_result) {
         QMessageBox::information(this, "Export NPY", "No file loaded."); return;
     }
-    const TrsHeader& h = activeDs().file->header();
+    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
+    const std::shared_ptr<TrsFile> run_file = activeDs().file;
+    const TrsHeader& h = run_file->header();
 
     // Config dialog: same range picker as TRS export
     QDialog cfg(this);
@@ -5168,8 +5199,7 @@ void MainWindow::onExportNpy() {
     connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
     int32_t first = static_cast<int32_t>(sp_first->value());
     int32_t count = static_cast<int32_t>(sp_count->value());
@@ -5232,7 +5262,9 @@ void MainWindow::onExportNpz() {
     if (!hasActiveDs() || activeDs().is_result) {
         QMessageBox::information(this, "Export NPZ", "No file loaded."); return;
     }
-    const TrsHeader& h = activeDs().file->header();
+    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
+    const std::shared_ptr<TrsFile> run_file = activeDs().file;
+    const TrsHeader& h = run_file->header();
 
     QDialog cfg(this);
     cfg.setWindowTitle("Export as NPZ — configuration");
@@ -5263,8 +5295,7 @@ void MainWindow::onExportNpz() {
     connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
     int32_t first = static_cast<int32_t>(sp_first->value());
     int32_t count = static_cast<int32_t>(sp_count->value());
@@ -6553,7 +6584,10 @@ void MainWindow::showTTestDialog(std::function<void(const ChainStep&)> onAddToCh
         syncScan();
     }
     for (;;) {
-        const int res = cfg.exec();
+        // Shown non-modal, not exec(): GNOME attaches a modal dialog to its
+        // main window, so it can't be moved apart from it. Run goes back to
+        // the dialog's file below (returnToFile) if another tab took over.
+        const int res = execMovable(cfg);
         if (res == QDialog::Accepted) break;
         if (res != kDrawRange) return;
         // Drawing: the main plot needs the mouse, so the dialog stays up
@@ -6589,7 +6623,6 @@ void MainWindow::showTTestDialog(std::function<void(const ChainStep&)> onAddToCh
         }
         if (finished == QDialog::Accepted) break;
         if (finished >= 0) return;
-        cfg.hide();   // exec() makes it modal again only when it shows it
     }
     // The run reads the dialog's file through activeDs(): go back to it if a
     // tab switch (or a job's result tab) took over meanwhile.
@@ -9700,7 +9733,9 @@ void MainWindow::onRunSpectralLeakage() {
         QMessageBox::information(this, "Leakage vs Frequency", "No file loaded.");
         return;
     }
-    const TrsHeader& h = activeDs().file->header();
+    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
+    const std::shared_ptr<TrsFile> run_file = activeDs().file;
+    const TrsHeader& h = run_file->header();
     if (h.data_length <= 0) {
         QMessageBox::critical(this, "Leakage vs Frequency",
             noDataBytesText(*activeDs().file) + "\n"
@@ -9812,8 +9847,7 @@ void MainWindow::onRunSpectralLeakage() {
     mem.restore();
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
     mem.save();
 
     const bool use_alignment = chk_align->isChecked();
@@ -10501,9 +10535,13 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
     }
 
     int shown = 0;
+    struct BusyEnd { MainWindow* w; ~BusyEnd() { w->hideBusy(); } } busy_end{this};
+    const int to_build = static_cast<int>(std::min<int64_t>(max_display,
+        std::count_if(shifts.begin(), shifts.end(), [](int32_t s) { return s != kAlignDiscardShift; })));
     for (int i = 0; i < num_tr && shown < max_display; i++) {
         int64_t shift = static_cast<int64_t>(shifts[static_cast<size_t>(i)]);
         if (shift == kAlignDiscardShift) continue;   // below correlation threshold
+        showBusy("Building aligned traces…", shown, to_build);
 
         auto data = std::make_shared<std::vector<float>>(
             static_cast<size_t>(std::max(out_len, effective_len)), 0.0f);
@@ -10619,6 +10657,7 @@ bool MainWindow::computeAndStoreAlignment(const std::vector<int32_t>& shifts, in
     plotWidget()->setTransforms({});
     plotWidget()->resetView();
     activeDs().plot_file_backed = false;
+    preparePlot("Drawing the aligned traces…");
     updateUndoButton();   // also refreshes btn_unapply_'s enabled state
     return true;
 }
@@ -15055,7 +15094,9 @@ void MainWindow::onExportDataset() {
         QMessageBox::information(this, "Export Dataset", "No file loaded.");
         return;
     }
-    const TrsHeader& h = activeDs().file->header();
+    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
+    const std::shared_ptr<TrsFile> run_file = activeDs().file;
+    const TrsHeader& h = run_file->header();
 
     // ── Configuration dialog ──────────────────────────────────────────────
     QDialog cfg(this);
@@ -15154,8 +15195,7 @@ void MainWindow::onExportDataset() {
 
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
     // ── Resolve parameters ────────────────────────────────────────────────
     const int32_t first   = sp_first->value();
