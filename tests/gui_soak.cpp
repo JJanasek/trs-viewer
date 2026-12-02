@@ -362,7 +362,7 @@ struct GuiTestAccess {
             selectItem(d, order);
             return clickOk(d);
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
     }
 
@@ -574,7 +574,7 @@ struct GuiTestAccess {
             selectItem(d, "1st order");
             return clickOk(d);
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.then([this]() {
             if (!w.activeDs().display_name.contains("lam[3] bit 1"))
@@ -588,7 +588,7 @@ struct GuiTestAccess {
         // a bit that doesn't: nothing stands out
         useCaptureTab();
         drv.onDialog("Welch t-test", [](QDialog* d) { return pickGroup(d, "lam", 3, "bit 2") && clickOk(d); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.then([this]() {
             float t = 0;
@@ -605,7 +605,7 @@ struct GuiTestAccess {
             return clickOk(d);
         });
         drv.onDialog("T-test", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
 
@@ -628,7 +628,7 @@ struct GuiTestAccess {
             return clickButton(d, "Save all");
         });
         drv.onDialog("Save the t-test on every bit", [=](QDialog* d) { return acceptFile(d, scan_out); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.step([this, scan_out]() { return drv.dialogsAnswered() && QFile::exists(scan_out); });
         drv.then([this, scan_out]() {
@@ -765,7 +765,7 @@ struct GuiTestAccess {
         drv.then([this, bare]() {
             w.openAnyFile(bare);
             if (w.activeDs().file->header().data_length != 0) return drv.fail("labels out of nowhere");
-            w.showTTestDialog(nullptr);
+            w.runAnalysis("ttest");
         });
         drv.step([this]() { return drv.dialogsAnswered(); });
         drv.then([this]() { w.closeDatasetAt(w.active_idx_); });
@@ -842,7 +842,7 @@ struct GuiTestAccess {
             auto* c = d->findChild<QLabel*>("group_counts");
             return c && pickGroup(d, "lam", 3, "bit 1") && clickOk(d);
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.then([this]() {
             float t = 0;
@@ -859,7 +859,7 @@ struct GuiTestAccess {
                 drv.fail("every bit: " + d->windowTitle());
             return true;
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         closeWindows("T-test on every bit");
@@ -1135,7 +1135,7 @@ struct GuiTestAccess {
         });
         // The run then finds its file gone, and says so.
         drv.onDialog("Trace file closed", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         openTestFile();   // for the next loop
     }

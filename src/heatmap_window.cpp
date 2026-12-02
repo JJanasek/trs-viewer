@@ -581,3 +581,172 @@ QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
     hl->addRow(widgetRow({btn_goto, btn_zoom_sel}));
     return row;
 }
+
+void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, int32_t cols,
+                             const MatrixWindowOptions& opt)
+{
+    auto* dlg = new QDialog(parent);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle(opt.title);
+    dlg->resize(820, 760);
+
+    auto* heatmap = new HeatmapWidget(dlg);
+    heatmap->setMatrix(data, rows, cols);
+
+    auto* lbl_hover = new QLabel("Hover over matrix to inspect values");
+    lbl_hover->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    auto* lbl_vmin = new QLabel("Color min:");
+    auto* lbl_vmax = new QLabel("Color max:");
+    auto* sp_vmin  = new QDoubleSpinBox;
+    auto* sp_vmax  = new QDoubleSpinBox;
+    sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setSingleStep(0.1);
+    sp_vmax->setRange(-1e9, 1e9); sp_vmax->setDecimals(4); sp_vmax->setSingleStep(0.1);
+
+    {
+        float dmin = 1e38f, dmax = -1e38f;
+        for (float v : data) { dmin = std::min(dmin, v); dmax = std::max(dmax, v); }
+        float abs_max = std::max(std::abs(dmin), std::abs(dmax));
+        sp_vmin->setValue(static_cast<double>(-abs_max));
+        sp_vmax->setValue(static_cast<double>( abs_max));
+        heatmap->setColorRange(-abs_max, abs_max);
+    }
+
+    QObject::connect(sp_vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
+        heatmap->setColorRange(static_cast<float>(v), static_cast<float>(sp_vmax->value()));
+    });
+    QObject::connect(sp_vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
+        heatmap->setColorRange(static_cast<float>(sp_vmin->value()), static_cast<float>(v));
+    });
+
+    QObject::connect(heatmap, &HeatmapWidget::hoverInfo, dlg, [lbl_hover, hover = opt.hover](int s1, int s2, float val) {
+        lbl_hover->setText(hover(s1, s2, val));
+    });
+
+    // Processing controls
+    auto* lbl_scheme  = new QLabel("Color scheme:");
+    auto* combo_scheme = new QComboBox;
+    combo_scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma"});
+    QObject::connect(combo_scheme, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
+        heatmap->setColorScheme(static_cast<ColorScheme>(idx));
+    });
+
+    auto* lbl_sigma   = new QLabel("Gaussian σ:");
+    auto* sp_sigma    = new QDoubleSpinBox;
+    sp_sigma->setRange(0.0, 50.0); sp_sigma->setDecimals(1); sp_sigma->setSingleStep(0.5);
+    sp_sigma->setValue(0.0); sp_sigma->setSpecialValueText("off");
+    QObject::connect(sp_sigma, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
+        heatmap->setGaussianSigma(static_cast<float>(v));
+    });
+
+    auto* chk_abs    = new QCheckBox("Abs value");
+
+    // A magnitude map wants a sequential colormap, a signed one a diverging
+    // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
+    // picked something else.
+    QObject::connect(chk_abs, &QCheckBox::toggled, combo_scheme, [combo_scheme](bool on) {
+        if (on && combo_scheme->currentIndex() == 0)       combo_scheme->setCurrentIndex(3);
+        else if (!on && combo_scheme->currentIndex() == 3) combo_scheme->setCurrentIndex(0);
+    });
+    QObject::connect(chk_abs, &QCheckBox::toggled, [=](bool on) {
+        heatmap->setAbsValue(on);
+        // Abs collapses all values to [0, vmax] — snap vmin to 0 so the
+        // colour range is correct; restore symmetric range when unchecked.
+        if (on) {
+            sp_vmin->setValue(0.0);
+            heatmap->setColorRange(0.0f, static_cast<float>(sp_vmax->value()));
+        } else {
+            double vm = sp_vmax->value();
+            sp_vmin->setValue(-vm);
+            heatmap->setColorRange(static_cast<float>(-vm), static_cast<float>(vm));
+        }
+    });
+
+    auto* lbl_gamma  = new QLabel("Power γ:");
+    auto* sp_gamma   = new QDoubleSpinBox;
+    // min=1.0 so setSpecialValueText shows "off" at the off-state (gamma=1)
+    sp_gamma->setRange(1.0, 10.0); sp_gamma->setDecimals(2); sp_gamma->setSingleStep(0.1);
+    sp_gamma->setValue(1.0); sp_gamma->setSpecialValueText("off");
+    QObject::connect(sp_gamma, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
+        heatmap->setPowerGamma(static_cast<float>(v));
+    });
+
+    auto* chk_thresh  = new QCheckBox("Binary threshold |v|≥");
+    auto* sp_thresh   = new QDoubleSpinBox;
+    sp_thresh->setRange(0.0, 1e9); sp_thresh->setDecimals(4);
+    sp_thresh->setSingleStep(0.05); sp_thresh->setValue(opt.threshold > 0.0f ? opt.threshold : 0.5);
+    sp_thresh->setEnabled(false);
+    QObject::connect(chk_thresh, &QCheckBox::toggled, [=](bool on) {
+        sp_thresh->setEnabled(on);
+        heatmap->setBinaryThreshold(on, static_cast<float>(sp_thresh->value()));
+    });
+    QObject::connect(sp_thresh, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
+        if (chk_thresh->isChecked())
+            heatmap->setBinaryThreshold(true, static_cast<float>(v));
+    });
+
+    auto* btn_reset_view = new QPushButton("Reset View");
+    QObject::connect(btn_reset_view, &QPushButton::clicked, heatmap, &HeatmapWidget::resetView);
+
+    QDoubleSpinBox* sp_clip_pct = nullptr;
+    auto* btn_autoclip = makeAutoClipRow(heatmap, sp_vmin, sp_vmax, &sp_clip_pct);
+
+    // Keep a shared_ptr so the export lambda can safely capture the data
+    auto data_ptr = std::make_shared<std::vector<float>>(std::move(data));
+
+    auto* btn_exp_png = new QPushButton("Export PNG…");
+    QObject::connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
+        QString p = QFileDialog::getSaveFileName(dlg, "Export as PNG", recentDir("export"), "PNG images (*.png)");
+        if (p.isEmpty()) return;
+        updateRecentDir("export", p);
+        if (!heatmap->exportPng(p))
+            QMessageBox::critical(dlg, "Export failed", "Could not write:\n" + p);
+        else
+            QMessageBox::information(dlg, "Saved", "Saved: " + p);
+    });
+
+    auto* btn_exp_npy = new QPushButton("Export .npy…");
+    QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
+        QString p = QFileDialog::getSaveFileName(dlg, "Export as NumPy", recentDir("npy"), "NumPy files (*.npy)");
+        if (p.isEmpty()) return;
+        updateRecentDir("npy", p);
+        FILE* fp = std::fopen(p.toLocal8Bit().constData(), "wb");
+        if (!fp) { QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + p); return; }
+        const uint8_t magic[] = {0x93,'N','U','M','P','Y',0x01,0x00};
+        std::fwrite(magic, 1, 8, fp);
+        std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
+                           std::to_string(rows) + ", " + std::to_string(cols) + "), }";
+        size_t content_len = dict.size() + 1;
+        size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
+        dict.resize(header_len - 1, ' '); dict += '\n';
+        uint16_t hl = static_cast<uint16_t>(header_len);
+        uint8_t hl_b[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
+        std::fwrite(hl_b, 1, 2, fp);
+        std::fwrite(dict.c_str(), 1, dict.size(), fp);
+        std::fwrite(data_ptr->data(), sizeof(float),
+                    static_cast<size_t>(rows) * static_cast<size_t>(cols), fp);
+        std::fclose(fp);
+        QMessageBox::information(dlg, "Saved", "Saved: " + p);
+    });
+
+    auto* tone_row = makeHeatmapToneRow(heatmap, combo_scheme, sp_sigma, chk_abs, sp_gamma,
+                                        chk_thresh, sp_thresh, sp_vmin, sp_vmax, sp_clip_pct);
+
+    auto* bar   = new QWidget(dlg);
+    auto* bar_l = new QHBoxLayout(bar);
+    bar_l->setContentsMargins(4, 2, 4, 2);
+    bar_l->addWidget(lbl_hover, 1);
+    bar_l->addWidget(btn_reset_view);
+    bar_l->addWidget(makeMenuButton("Export", dlg, {{"PNG image…", btn_exp_png},
+                                                    {"Matrix as .npy…", btn_exp_npy}}));
+    delete lbl_vmin; delete lbl_vmax; delete lbl_scheme; delete lbl_sigma; delete lbl_gamma;
+
+    layoutHeatmapWindow(dlg, heatmap, {bar}, bar_l, {
+        panelSection("Colour", makeHeatmapColourSection(combo_scheme, sp_vmin, sp_vmax, btn_autoclip,
+                                                        chk_abs, sp_sigma, sp_gamma, chk_thresh, sp_thresh)),
+        panelSection("Tone", tone_row),
+        panelSection("Navigate", makeHeatmapNavRow(heatmap, rows, cols, dlg)),
+        panelSection("Annotate", makeHeatmapAnnotateRow(heatmap, rows, cols, dlg)),
+    });
+    dlg->show();
+}

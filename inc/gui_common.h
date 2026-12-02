@@ -33,6 +33,7 @@
 #include <QVariant>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -409,3 +410,57 @@ QCheckBox* addAlignmentRows(QFormLayout* fl, const TraceAlignment& al, int64_t n
                             QSpinBox* sp_first, QSpinBox* sp_count,
                             QSpinBox** sp_tile_out = nullptr,
                             QCheckBox** chk_crop_out = nullptr);
+
+// ---------------------------------------------------------------------------
+// Threshold formula follows:
+//   Zhang, Ding, Durvaux, Standaert, Fei — "Towards Sound and Optimal Leakage
+//   Detection Procedure", IACR ePrint 2017/287 (EuroS&P 2018).
+//
+// The correct per-sample significance level for an overall type I error rate α
+// over n_L independent tests is the Šidák correction (Section 3.1):
+//   α_TH = 1 − (1 − α)^(1/n_L)
+// The t-test threshold is then TH = CDF_t^{−1}(1 − α_TH/2, ν_s), where ν_s
+// are the Welch degrees of freedom.  For large ν_s this converges to the
+// standard normal quantile.
+// ---------------------------------------------------------------------------
+
+// Rational approximation for Φ^{-1}(p) — Abramowitz & Stegun 26.2.17
+// Max |error| ≤ 4.5×10^{-4}.
+inline double invNormCdf(double p) {
+    if (p <= 0.0) return -1e300;
+    if (p >= 1.0) return  1e300;
+    bool upper = (p > 0.5);
+    double q = upper ? 1.0 - p : p;
+    double t = std::sqrt(-2.0 * std::log(q));
+    double z = t - (2.515517 + t * (0.802853 + t * 0.010328))
+                   / (1.0 + t * (1.432788 + t * (0.189269 + t * 0.001308)));
+    return upper ? z : -z;
+}
+
+// Inverse t-distribution CDF using Cornish-Fisher expansion (accurate for df > 5).
+// Falls back to normal approximation for df >= 200.
+inline double invTCdf(double p, double df) {
+    double z = invNormCdf(p);
+    if (df >= 200.0) return z;
+    double g = (z*z*z + z) / (4.0 * df);
+    double h = (5.0*z*z*z*z*z + 16.0*z*z*z + 3.0*z) / (96.0 * df * df);
+    return z + g + h;
+}
+
+// What a split is, for result titles: "lam[3] bit 1", "ok", "byte 2 bit 0".
+// Empty for the usual flag byte of a file without names.
+inline QString groupNote(const TrsHeader& h, const GroupBy& g) {
+    QString what;
+    for (const auto& [name, p] : h.param_map) {
+        if (name == "LEGACY_DATA" || g.byte < p.offset || g.byte >= p.offset + p.length) continue;
+        if (name == "ttest") return {};
+        what = QString::fromStdString(name);
+        if (p.length > 1) what += QString("[%1]").arg(g.byte - p.offset);
+        break;
+    }
+    if (g.mask == 0xFF) return what;
+    if (what.isEmpty()) what = QString("byte %1").arg(g.byte);
+    int bit = 0;
+    while (bit < 7 && !((g.mask >> bit) & 1)) bit++;
+    return what + QString(" bit %1").arg(bit);
+}

@@ -64,3 +64,13 @@ QWidget* makeHeatmapAnnotateRow(HeatmapWidget* heatmap,
 
 QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
                                   QWidget* dlg);
+
+// A matrix in the heatmap window (colour, tone, navigate, annotate panel,
+// PNG / .npy export). Used by Load heatmap NPY and the bivariate t-test.
+struct MatrixWindowOptions {
+    QString title;
+    std::function<QString(int row, int col, float v)> hover;
+    float threshold = 0.0f;   // > 0: preset the binary-threshold level (off until ticked)
+};
+void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, int32_t cols,
+                      const MatrixWindowOptions& opt);

@@ -25,6 +25,7 @@
 // ---------------------------------------------------------------------------
 
 #include "alignment_state.h"
+#include "pattern_align.h"
 #include "job_manager.h"
 #include "processing.h"
 #include "trs_file.h"
@@ -96,6 +97,24 @@ public:
 
     // A message in the window's status bar for `ms` milliseconds.
     virtual void showStatus(const QString& text, int ms) = 0;
+
+    // The active tab's patterns (pattern_align.h); empty for a result tab.
+    virtual std::vector<Pattern> activePatterns() const = 0;
+
+    // What activeTraces() would give for the trace tab showing `file`, active
+    // or not; file == nullptr in the result if no tab shows it.
+    virtual TraceSource tracesOf(const std::shared_ptr<TrsFile>& file) const = 0;
+
+    // Asks a job started with submitJob() to stop.
+    virtual void cancelJob(int id) = 0;
+
+    // The main toolbar's plot modes (Pan, Measure, Zoom, …), for a tool that
+    // brings a mode of its own: clearPlotMode() unchecks them while the tool's
+    // mode is on, resetPlotMode() goes back to Pan, and fn runs (while
+    // `context` lives) whenever the user picks one of the toolbar's modes.
+    virtual void clearPlotMode() = 0;
+    virtual void resetPlotMode() = 0;
+    virtual void onPlotModeChosen(QObject* context, std::function<void()> fn) = 0;
 
     // Makes the tab that owns `plot` the active one. False if no tab does.
     virtual bool activateTabOf(PlotWidget* plot) = 0;

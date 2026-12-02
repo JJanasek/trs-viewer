@@ -199,6 +199,10 @@ What the `Workspace` offers:
 | `setResultToolbar(widget)` | Puts the result's own buttons above its plot. |
 | `activePlot()` | The active tab's plot, for selecting a range on the traces. |
 | `showStatus(text, ms)` | A message in the status bar. |
+| `activePatterns()` | The active tab's patterns. |
+| `tracesOf(file)` | `activeTraces()` for the tab showing `file`, active or not. |
+| `cancelJob(id)` | Asks a job from `submitJob` to stop. |
+| `clearPlotMode()`, `resetPlotMode()`, `onPlotModeChosen(ctx, fn)` | For a result tool with a plot mode of its own next to the toolbar's Pan/Measure/Zoom. |
 | `shownFirstTrace()` | The first trace the active tab shows: a default for a dialog that asks for one trace. |
 | `activateTabOf(plot)`, `activateTraceTab(file)` | Make a tab active again from a window that stays open. |
 | `addStageWithEditor(id, initial)` | Opens a pipeline stage's editor and appends the stage to the active pipeline. |
@@ -223,6 +227,8 @@ The analyses already built this way are the reference: `modules/snr/`
 adding a pipeline stage). `modules/xcorr/` is the largest: a dialog that
 stays open while a range is drawn on the plot, and its own result window.
 `modules/cpa/` runs Python on the GUI thread and then a background job.
+`modules/ttest/` is split over several files (the dialog and its runs, the
+result views, a header between them) and also serves a built-in chain step.
 
 In a dialog that stays open (non-modal), keep `Workspace* wsp = &ws` and
 capture that in its lambdas: they run after `run()` has returned.
@@ -241,7 +247,7 @@ Rules for an analysis:
 - **Poll `ctx.cancelled()`** and report `ctx.setProgress(done, total)`.
 - **Call `activeTraces()` again after a dialog** (once `returnToFile`
   succeeded): the user may have edited the pipeline meanwhile.
-- `order` places the entry in the menu: Leakage vs Frequency is 50, Average
+- `order` places the entry in the menu: the t-test is 10, Leakage vs Frequency 50, Average
   Trace 90, SNR 100, Static SNR 110, CPA 150, Cross-Correlation 190, FFT
   Spectrum 200; the default is 1000, at the end.
 

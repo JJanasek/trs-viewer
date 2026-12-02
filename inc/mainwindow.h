@@ -178,6 +178,12 @@ public:
     PlotWidget* activePlot() override { return plotWidget(); }
     int shownFirstTrace() const override { return spin_first_->value(); }
     void showStatus(const QString& text, int ms) override;
+    std::vector<Pattern> activePatterns() const override;
+    TraceSource tracesOf(const std::shared_ptr<TrsFile>& file) const override;
+    void cancelJob(int id) override;
+    void clearPlotMode() override;
+    void resetPlotMode() override { resetInteractionModeToPan(); }
+    void onPlotModeChosen(QObject* context, std::function<void()> fn) override;
     bool activateTabOf(PlotWidget* plot) override;
     bool activateTraceTab(const std::shared_ptr<TrsFile>& file) override;
     bool addStageWithEditor(const QString& id, const QJsonObject& initial) override;
@@ -206,7 +212,6 @@ private slots:
                                int64_t s2, double v2, bool has_p2);
     void onThemeChanged(int index);
     void onExportTrs();
-    void onRunTTest();
     void onCropEdit();
     void onAlignTraces();
     void onLoadNpyTTest();
@@ -262,8 +267,6 @@ private:
     void refreshPatternBands(Dataset& ds);
     void openNpyTraces(const QString& path);
     // The t-test on every bit of a label: heatmap, table, saving.
-    void showBitScanResult(std::shared_ptr<BitScanResult> result, const QString& label,
-                           int64_t col0, const QString& fname);
     // Shows an opened trace file in a new tab; recent_path (if not empty)
     // goes to Recent files.
     void showTraceSet(std::shared_ptr<TrsFile> f, const QString& display_name,
@@ -367,77 +370,7 @@ private:
     // (with err set) on failure; the Chain Editor's Run loop stops there.
     bool runChainStep(const ChainStep& step, QWidget* msg_parent, QString& err);
 
-    // Builds and shows the Welch t-test configuration dialog — the actual
-    // implementation behind the onRunTTest() slot, split out the same way
-    // showAlignDialog() is: a non-null onAddToChain adds an "Add to Chain"
-    // checkbox that, alongside running the t-test as normal, captures the
-    // just-used parameters into a ChainStep for the Chain Editor.
-    void showTTestDialog(std::function<void(const ChainStep&)> onAddToChain = nullptr);
-
-    // The parallelised accumulation + Welch computation core of the t-test,
-    // shared by showTTestDialog() and the Chain "Run T-test" step. shifts
-    // empty => no alignment; when non-empty, shifts[i] applies to absolute
-    // trace index (shifts_first_trace + i) — eff_first need not equal
-    // shifts_first_trace, so the shift can be applied to any subset of the
-    // aligned traces, not just the whole aligned range starting at trace 0
-    // of the window. Traces whose absolute index falls outside
-    // [shifts_first_trace, shifts_first_trace + shifts.size()) are excluded
-    // (counted alongside kAlignDiscardShift-marked ones), not run unshifted.
-    // read_lo/read_hi bound the shift-adjusted raw-sample read — [0,
-    // h.num_samples) untiled, one tile's own [tile_idx*tile_size,
-    // +tile_size) when tiled, so a shift large enough to push the read past
-    // a tile's own edge zero-pads there instead of silently pulling in a
-    // neighboring tile's samples. abs_value reports |t| instead of the
-    // signed t-statistic (each sample rectified after acc.compute()
-    // succeeds). Returns false (with err set — "Cancelled." on user cancel,
-    // empty on a declined memory warning) on failure.
-
-    // Opens a new result tab with the full interactive t-test view (threshold
-    // line, Calc TH, Style, Export PDF/PNG/NPY/TRS, trim controls) from an
-    // already-computed result — the second half of showTTestDialog(), shared
-    // with the Chain "Run T-test" step so a chain-driven run gets the same
-    // rich result tab as running it from the menu. abs_value should match
-    // what was passed to computeTTest(): it pre-checks "One-sided (+)" and
-    // labels the tab/axis "|t|-value", since the negative threshold half is
-    // meaningless once every value has been rectified to non-negative.
-    // df_override / bands / title: used for pattern runs, whose result is
-    // several patterns' curves joined side by side (see showTTestDialog).
-    void buildTTestResultTab(const std::shared_ptr<TTestAccumulator>& acc_ptr,
-                              std::vector<float> tstat, int64_t n0, int64_t n1,
-                              int32_t eff_count, bool abs_value,
-                              const std::vector<double>* df_override = nullptr,
-                              const std::vector<PlotWidget::PatternBand>& bands = {},
-                              const QString& title_override = {},
-                              const QString& value_label_override = {});
-    // Live t-test: a result tab that shows intermediate t-curves and the
-    // max|t|-vs-traces history while the job runs. See ttest_run.h.
-    void showLagResult(const LagResult& r, const BivariateWindow& w,
-                       const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                       const std::shared_ptr<TrsFile>& file, const QString& file_name,
-                       int32_t trace_count, bool abs_value, bool sanity);
-    void showBivariateResult(const BivariateResult& r, const BivariateWindow& a,
-                             const BivariateWindow& b,
-                             const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                             const QString& file_name, bool sanity);
-    void showPatternTTestResult(const std::vector<Pattern>& pats,
-                                const std::vector<std::shared_ptr<TTestAccumulator>>& accs,
-                                std::vector<std::vector<float>> ts,
-                                const std::vector<std::vector<float>>& t1s,
-                                const std::vector<int64_t>& n0s, const std::vector<int64_t>& n1s,
-                                int32_t count, bool abs_value, const QString& run_kind,
-                                bool show_first);
     bool runAlignPatternsChainStep(const ChainStep& step, QWidget* msg_parent, QString& err);
-    std::shared_ptr<LiveTTestView> createLiveTTestTab(const QString& title, int32_t total,
-                                                       bool abs_value,
-                                                       const std::shared_ptr<TTestLive>& live);
-    void applyLiveTTestSnapshot(LiveTTestView& v,
-                                const std::shared_ptr<const LiveTTestSnapshot>& snap);
-
-    // Chain "Run T-test" step: resolves the step's trace range (the last
-    // alignment's range if use_last_alignment and one exists, else the
-    // step's own first_trace/trace_count), then calls computeTTest() +
-    // buildTTestResultTab(). Returns false (with err set) on failure.
-    bool runTTestChainStep(const ChainStep& step, QWidget* msg_parent, QString& err);
 
     // --- Background jobs -------------------------------------------------
     // Long analyses run on worker threads via jobs_ so one dataset's t-test
