@@ -39,7 +39,12 @@ run test_heatmap 300 "$build/tests/test_heatmap"
 scenarios=$(ctest --test-dir "$build" -N -R '^gui_soak\.' | sed -n 's/.*gui_soak\.//p')
 [ -n "$scenarios" ] || failed+=("no gui_soak scenarios found")
 for sc in $scenarios; do
-    run "gui_soak $sc" 600 "$build/tests/gui_soak" --scenario "$sc" --loops 2
+    # A session where everything hangs must not eat the whole job.
+    if [ ${#failed[@]} -ge 3 ]; then
+        failed+=("stopped after 3 failures, the remaining scenarios did not run")
+        break
+    fi
+    run "gui_soak $sc" 180 "$build/tests/gui_soak" --scenario "$sc" --loops 2
 done
 rm -f "$log"
 

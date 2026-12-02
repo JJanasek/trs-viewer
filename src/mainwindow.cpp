@@ -12940,7 +12940,7 @@ void MainWindow::onRunCpa() {
     sp_m->setToolTip("Number of model evaluations (0 to M-1). 256 for a full AES key byte.");
     fl_hyp->addRow("M:", sp_m);
     const std::vector<LabelModel> label_models = labelModels(h);
-    auto* cmb_model = new QComboBox;
+    auto* cmb_model = new QComboBox(grp_hyp);   // owned even when it gets no row below
     cmb_model->setObjectName("cpa_model");
     cmb_model->addItem("AES S-box, key byte (a template to edit)");
     for (const LabelModel& lm : label_models) cmb_model->addItem(lm.name);
