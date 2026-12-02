@@ -1180,7 +1180,7 @@ struct GuiTestAccess {
             w.runAnalysis("cpa");
             w.onChainEditor();
             w.onPatternEditor();
-            w.showAlignDialog();
+            w.onAlignTraces();
         });
     }
 };

@@ -119,25 +119,6 @@ struct Dataset {
 // consumer (t-test, export, the baked preview) actually calls.
 ResolvedAlignment resolveAlignmentTile(const Dataset& ds, int32_t tile_idx);
 
-// Loops tile_idx over [0, n_samples_total/tile_size), calling alignByPeak/
-// alignByXCorr once per tile — unmodified, serially (alignByXCorr already
-// parallelises internally via OpenMP; nesting a parallel loop around this
-// would oversubscribe) — with ref_first_sample offset by tile_idx*tile_size,
-// assembling the per-tile results into one flattened
-// out.shifts[local_trace*n_tiles+tile_idx] array (out.scores likewise, for
-// XCorr). Requires file->header().num_samples % tile_size == 0 (clear error
-// otherwise). progress is called with combined
-// (tile_idx*num_traces+done, n_tiles*num_traces) so it spans the whole run;
-// returns false (with error set) and leaves `out` untouched — not partially
-// filled — on cancellation or a per-tile failure.
-bool runTiledAlignment(
-    TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
-    int32_t first_trace, int32_t num_traces, int32_t ref_trace_offset,
-    int32_t ref_trace_count,
-    int64_t ref_first_sample, int64_t ref_num_samples, int32_t search_half,
-    int32_t tile_size, bool is_peak, bool peak_use_abs, float min_correlation,
-    AlignResult& out, AlignProgress progress, std::string& error);
-
 struct CpaResult;
 struct BitScanResult;
 
@@ -177,6 +158,17 @@ public:
     void setResultToolbar(QWidget* toolbar) override;
     PlotWidget* activePlot() override { return plotWidget(); }
     int shownFirstTrace() const override { return spin_first_->value(); }
+    int shownTraceCount() const override { return spin_count_->value(); }
+    bool drawAlignedTraces(PlotWidget* plot, const std::vector<int32_t>& shifts, int32_t first_trace,
+                           int output_mode, int max_traces, QWidget* parent,
+                           int64_t base_sample, int64_t window_len) override {
+        return buildAlignedTraces(plot, shifts, first_trace, output_mode, max_traces, parent,
+                                  base_sample, window_len);
+    }
+    bool applyAlignment(const std::vector<int32_t>& shifts, int32_t first_trace, int output_mode,
+                        int32_t tile_size, int32_t tile_idx, QWidget* parent, QString& err) override {
+        return computeAndStoreAlignment(shifts, first_trace, output_mode, tile_size, tile_idx, parent, err);
+    }
     void showStatus(const QString& text, int ms) override;
     std::vector<Pattern> activePatterns() const override;
     TraceSource tracesOf(const std::shared_ptr<TrsFile>& file) const override;
@@ -322,15 +314,6 @@ private:
     // unaligned/result tabs.
     void rebakeAlignedView();
 
-    // Builds and shows the Align Traces dialog — the actual implementation
-    // behind the onAlignTraces() slot. Split out so the Chain Editor's
-    // "Align Traces…" add-step action can open the very same interactive
-    // dialog (drag-on-plot region, Run, results table) instead of a blind
-    // parameter form: pass a non-null onAddToChain and "Apply to Main View"
-    // additionally captures its just-used parameters into a ChainStep and
-    // hands it to the callback, on top of its normal behavior. Passing
-    // nullptr (the plain onAlignTraces() case) leaves that button unchanged.
-    void showAlignDialog(std::function<void(const ChainStep&)> onAddToChain = nullptr);
 
     // Reads `shifts` into `count` (up to `max_display`) baked, aligned
     // traces on `pw` — raw sample window per shifts[i]/output_mode

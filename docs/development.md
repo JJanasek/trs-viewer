@@ -8,6 +8,7 @@ trs-viewer/
 ├── modules/                    # Self-registering modules, one folder each (modules.md)
 │   ├── clip/                   # Example: a pipeline stage in one file
 │   ├── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
+│   ├── align/                  # Align Traces dialog
 │   ├── average/                # Average Trace: the analysis and the chain step
 │   ├── cpa/                    # CPA dialog, run and result window
 │   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies

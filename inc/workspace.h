@@ -116,6 +116,28 @@ public:
     virtual void resetPlotMode() = 0;
     virtual void onPlotModeChosen(QObject* context, std::function<void()> fn) = 0;
 
+    // How many traces the active tab is showing (the side panel's "Count").
+    virtual int shownTraceCount() const = 0;
+
+    // Draws the active tab's traces shifted by `shifts` into `plot` (the
+    // tab's own or another), at most max_traces of them, through the tab's
+    // pipeline. shifts[i] belongs to trace first_trace + i; output_mode as in
+    // applyAlignment(). base_sample / window_len bound the samples read
+    // (window_len 0 = the whole trace): one tile's bounds for a tiled
+    // alignment. False if nothing was drawn (the user was told on `parent`).
+    virtual bool drawAlignedTraces(PlotWidget* plot, const std::vector<int32_t>& shifts,
+                                   int32_t first_trace, int output_mode, int max_traces,
+                                   QWidget* parent, int64_t base_sample, int64_t window_len) = 0;
+
+    // Makes `shifts` the active tab's alignment (undoable) and redraws its
+    // traces aligned. shifts[i] belongs to trace first_trace + i; with
+    // tile_size > 0 there is one shift per (trace, tile) and tile_idx is the
+    // tile to show. output_mode: 0 = pad with the average, 1 = pad with zero,
+    // 2 = crop. False with err set on failure; `parent` is for its questions.
+    virtual bool applyAlignment(const std::vector<int32_t>& shifts, int32_t first_trace,
+                                int output_mode, int32_t tile_size, int32_t tile_idx,
+                                QWidget* parent, QString& err) = 0;
+
     // Makes the tab that owns `plot` the active one. False if no tab does.
     virtual bool activateTabOf(PlotWidget* plot) = 0;
 

@@ -3,6 +3,9 @@
 // A tab's stored trace alignment, and reading one tile's shifts out of it.
 // Shared by the main window (the Dataset) and by analyses (workspace.h).
 
+#include "align.h"
+#include "processing.h"
+#include "trs_file.h"
 #include <cstdint>
 #include <vector>
 
@@ -58,3 +61,23 @@ struct TraceAlignment {
         return sliceAlignmentTile(shifts, tile_size, num_samples, tile_idx, first_sample, n_samples);
     }
 };
+
+// Loops tile_idx over [0, n_samples_total/tile_size), calling alignByPeak/
+// alignByXCorr once per tile — unmodified, serially (alignByXCorr already
+// parallelises internally via OpenMP; nesting a parallel loop around this
+// would oversubscribe) — with ref_first_sample offset by tile_idx*tile_size,
+// assembling the per-tile results into one flattened
+// out.shifts[local_trace*n_tiles+tile_idx] array (out.scores likewise, for
+// XCorr). Requires file->header().num_samples % tile_size == 0 (clear error
+// otherwise). progress is called with combined
+// (tile_idx*num_traces+done, n_tiles*num_traces) so it spans the whole run;
+// returns false (with error set) and leaves `out` untouched — not partially
+// filled — on cancellation or a per-tile failure.
+// Defined in mainwindow.cpp.
+bool runTiledAlignment(
+    TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
+    int32_t first_trace, int32_t num_traces, int32_t ref_trace_offset,
+    int32_t ref_trace_count,
+    int64_t ref_first_sample, int64_t ref_num_samples, int32_t search_half,
+    int32_t tile_size, bool is_peak, bool peak_use_abs, float min_correlation,
+    AlignResult& out, AlignProgress progress, std::string& error);
