@@ -612,6 +612,17 @@ static std::vector<std::shared_ptr<ITransform>> clonePipeline(
     return out;
 }
 
+static QString describePipeline(const std::vector<std::shared_ptr<ITransform>>& pipeline) {
+    QStringList names;
+    for (const auto& stage : pipeline) names << QString::fromStdString(stage->name());
+    return names.join(" → ");
+}
+
+static QString exportPipelineText(const std::vector<std::shared_ptr<ITransform>>& pipeline) {
+    return pipeline.empty() ? QString("Pipeline: Off")
+                            : QString("Pipeline: %1").arg(describePipeline(pipeline));
+}
+
 // True if the pipeline keeps sample positions (so result index i is raw
 // sample first + i and time can be derived).
 static bool keepsSamplePositions(const std::vector<std::shared_ptr<ITransform>>& pl) {
@@ -702,8 +713,7 @@ MainWindow::MainWindow(QWidget* parent)
     spin_count_->setValue(1);
     btn_apply_ = new QPushButton("Reload Traces");
     btn_apply_->setToolTip("Load the trace range above from the file.\n"
-                           "A computed alignment is kept and shown as shifts; a baked "
-                           "\"Apply to Main View\" copy goes back to the live view.");
+                           "Return to the file-backed plot and keep the active alignment.");
     connect(btn_apply_, &QPushButton::clicked, this, &MainWindow::onApplyTraces);
     connect(spin_first_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, [this](int v){ spin_data_idx_->setValue(v); });
@@ -809,7 +819,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     // Alignment & view state — the layers on top of the pipeline that used
     // to be invisible: a stored alignment (reused by reload, export and the
-    // analyses) and whether the plot is a baked "Apply to Main View" copy.
+    // analyses) and whether the plot is a baked "Use Alignment for This Dataset" copy.
     QGroupBox*   grp_align = new QGroupBox("Alignment && View");
     grp_align_ = grp_align;
     QVBoxLayout* al        = new QVBoxLayout(grp_align);
@@ -818,7 +828,7 @@ MainWindow::MainWindow(QWidget* parent)
     auto* btn_align_run = new QPushButton("Align…");
     btn_align_run->setToolTip("Open Process › Align Traces");
     connect(btn_align_run, &QPushButton::clicked, this, &MainWindow::onAlignTraces);
-    btn_align_discard_ = new QPushButton("Discard");
+    btn_align_discard_ = new QPushButton("Clear Alignment");
     btn_align_discard_->setToolTip("Forget the stored alignment and patterns, so reload, export "
                                    "and the analyses use unshifted traces again (Ctrl+Z undoes)");
     connect(btn_align_discard_, &QPushButton::clicked, this, &MainWindow::onDiscardAlignment);
@@ -828,8 +838,7 @@ MainWindow::MainWindow(QWidget* parent)
     lbl_view_state_ = new QLabel;
     lbl_view_state_->setWordWrap(true);
     btn_go_live_ = new QPushButton("Back to Live View");
-    btn_go_live_->setToolTip("Replace the baked \"Apply to Main View\" copy with the live, "
-                             "file-backed traces. The alignment is kept and shown as shifts.");
+    btn_go_live_->setToolTip("Return to the file-backed plot and keep the active alignment.");
     connect(btn_go_live_, &QPushButton::clicked, this, &MainWindow::onApplyTraces);
     al->addWidget(lbl_align_state_);
     al->addLayout(align_btns);
@@ -1920,7 +1929,7 @@ void MainWindow::updateStateIndicators() {
     for (int i = 0; i < tab_bar_->count() && i < static_cast<int>(datasets_.size()); i++) {
         const Dataset& d = datasets_[static_cast<size_t>(i)];
         QString text = d.display_name;
-        if (!d.is_result && !d.plot_file_backed && d.file) text += "  [baked]";
+        if (!d.is_result && !d.plot_file_backed && d.file) text += "  [aligned preview]";
         if (tab_bar_->tabText(i) != text) tab_bar_->setTabText(i, text);
         tab_bar_->setTabTextColor(i, d.is_result ? result_col : QColor());
         tab_bar_->setTabToolTip(i, d.is_result ? "Analysis result (no source file)"
@@ -1957,50 +1966,56 @@ void MainWindow::updateStateIndicators() {
 
     int patterns_aligned = 0;
     for (const auto& p : ds.patterns) patterns_aligned += p.res.aligned ? 1 : 0;
-    const bool aligned = !ds.align_shifts.empty() || patterns_aligned > 0;
-    const bool baked   = !ds.plot_file_backed;
+    const bool aligned = !ds.align_shifts.empty();
+    const bool baked = !ds.plot_file_backed;
+    const auto& header = ds.file->header();
+    const auto tile_count = ds.align_tile_size > 0
+        ? std::max<int64_t>(1, header.num_samples / ds.align_tile_size) : 1;
+    const int64_t aligned_count = static_cast<int64_t>(ds.align_shifts.size()) / tile_count;
+    const int64_t aligned_end = ds.align_first_trace + aligned_count;
 
     if (lbl_align_state_) {
-        QString pat_line;
-        if (!ds.patterns.empty())
-            pat_line = QString("Patterns: %1 (%2 aligned)").arg(ds.patterns.size()).arg(patterns_aligned);
-        if (ds.align_shifts.empty()) {
-            lbl_align_state_->setText(pat_line.isEmpty() ? QString("No alignment") : pat_line);
-        } else {
-            int32_t max_abs = 0;
-            size_t  discarded = 0;
-            for (int32_t v : ds.align_shifts) {
-                if (v == kAlignDiscardShift) { discarded++; continue; }
-                max_abs = std::max(max_abs, v < 0 ? -v : v);
-            }
-            const QLocale l;
-            QString txt;
-            if (ds.align_tile_size > 0) {
-                txt = QString("Tiled alignment · tile %1 samples").arg(l.toString(ds.align_tile_size));
-            } else {
-                txt = QString("%1 traces from #%2 · samples %3–%4")
-                          .arg(l.toString(static_cast<qlonglong>(ds.align_shifts.size())))
-                          .arg(ds.align_first_trace)
-                          .arg(l.toString(static_cast<qlonglong>(ds.align_first_sample)))
-                          .arg(l.toString(static_cast<qlonglong>(ds.align_first_sample + ds.align_n_samples)));
-            }
-            txt += QString("\nMax shift ±%1").arg(max_abs);
-            if (discarded) txt += QString(" · %1 discarded").arg(discarded);
-            if (!pat_line.isEmpty()) txt += "\n" + pat_line;
-            lbl_align_state_->setText(txt);
+        QString text = "Trace alignment off";
+        if (aligned) {
+            text = aligned_count == 1
+                ? QString("Trace alignment active · trace #%1").arg(ds.align_first_trace)
+                : QString("Trace alignment active · traces #%1–#%2")
+                    .arg(ds.align_first_trace).arg(aligned_end - 1);
+            if (ds.align_tile_size > 0)
+                text += QString("\n%1 tiles of %2 samples").arg(tile_count).arg(ds.align_tile_size);
         }
+        if (!ds.patterns.empty())
+            text += QString("\nPattern alignment · %1 of %2 regions").arg(patterns_aligned).arg(ds.patterns.size());
+        lbl_align_state_->setText(text);
     }
-    if (btn_align_discard_) btn_align_discard_->setEnabled(aligned);
-    if (lbl_view_state_)
-        lbl_view_state_->setText(baked ? "View: <b>Baked</b> — a frozen aligned copy, rebuilt "
-                                         "after pipeline edits"
-                                       : "View: Live (read from the file)");
+    if (btn_align_discard_) btn_align_discard_->setEnabled(aligned || !ds.patterns.empty());
+    const int shown = plotWidget()->traceCount();
+    if (lbl_view_state_) {
+        QString view = "Plot: Live";
+        if (baked) {
+            view = "Plot: Aligned preview";
+            if (ds.align_tile_size > 0) view += QString(" · tile %1").arg(ds.align_baked_tile);
+        } else if (aligned) {
+            int covered = 0;
+            if (ds.align_tile_size == 0) {
+                for (int i = 0; i < shown; ++i) {
+                    const int64_t index = static_cast<int64_t>(ds.plot_first_trace) + i - ds.align_first_trace;
+                    if (index >= 0 && index < aligned_count &&
+                        ds.align_shifts[static_cast<size_t>(index)] != kAlignDiscardShift)
+                        ++covered;
+                }
+            }
+            view += QString(" · alignment on %1 of %2 shown").arg(covered).arg(shown);
+        }
+        lbl_view_state_->setText(view);
+    }
     if (btn_go_live_) btn_go_live_->setVisible(baked);
     QStringList parts;
     const QLocale loc;
-    const int total = ds.file->header().num_traces;
-    const int shown = plotWidget()->traceCount();
-    if (shown == 1)
+    const int total = header.num_traces;
+    if (baked)
+        parts << QString("Previewing %1 of %2 traces").arg(loc.toString(shown)).arg(loc.toString(total));
+    else if (shown == 1)
         parts << QString("Showing trace %1 of %2").arg(loc.toString(ds.plot_first_trace))
                      .arg(loc.toString(total));
     else if (shown > 1)
@@ -2018,13 +2033,14 @@ void MainWindow::updateStateIndicators() {
         return QString("<span style='background:%2; color:%1; font-weight:600;'>"
                        "&nbsp;%3&nbsp;</span>").arg(fg.name(), bg.name(), text);
     };
-    parts << (aligned ? chip("Aligned", tk.success, tk.success_bg) : QString("Not aligned"));
-    if (baked) parts << chip("Baked", tk.warn, tk.warn_bg) + " (Back to Live View to undo)";
+    parts << (aligned ? chip("Trace alignment active", tk.success, tk.success_bg)
+                      : QString("Trace alignment off"));
+    if (patterns_aligned > 0) parts << QString("%1 aligned patterns").arg(patterns_aligned);
+    if (baked) parts << chip("Aligned preview", tk.warn, tk.warn_bg);
     if (lbl_state_) lbl_state_->setText(parts.join("  ·  "));
 
     QString title = ds.display_name;
-    if (baked)        title += " (baked)";
-    else if (aligned) title += " (aligned)";
+    if (baked) title += " (aligned preview)";
     setWindowTitle(title + " — TRS Viewer");
 }
 
@@ -2423,7 +2439,7 @@ void MainWindow::onApplyTraces() {
     // wipes the view, so capture it first and restore afterward (clamped to
     // whatever the reloaded traces actually span). A dataset with no prior
     // view (first load) falls back to a full reset instead.
-    // A baked "Apply to Main View" copy has its own sample axis (cropped or
+    // A baked "Use Alignment for This Dataset" copy has its own sample axis (cropped or
     // resampled); its view doesn't carry over to the file's traces.
     const bool    had_view    = plotWidget()->totalSamples() > 0 && activeDs().plot_file_backed;
     const int64_t saved_start = plotWidget()->viewStart();
@@ -2482,7 +2498,7 @@ void MainWindow::onApplyTraces() {
     // shift per displayed trace, and this loop's shift_idx math has no way
     // to know which tile to show. Rather than misindex into it (silently
     // wrong, though bounds-checked so not a crash), just leave the raw
-    // traces unshifted here — the baked "Apply to Main View" preview is the
+    // traces unshifted here — the baked "Use Alignment for This Dataset" preview is the
     // only place tiled alignment is shown visually; see the plan notes.
     {
         QSignalBlocker blocker(plotWidget());
@@ -2772,6 +2788,7 @@ void MainWindow::rebuildTransformList() {
         const int hi = stageHelpIndexForName(nm);
         list_transforms_->item(i)->setToolTip(hi >= 0 ? stageHelpTooltip(hi) : nm);
     }
+    emit pipelineListChanged();
     updateStateIndicators();
 }
 
@@ -3267,6 +3284,110 @@ static QCheckBox* addAlignmentGroup(QFormLayout* fl, bool has_alignment,
     return chk;
 }
 
+struct TraceExportOptions {
+    std::vector<std::shared_ptr<ITransform>> pipeline;
+    ResolvedAlignment alignment;
+    int32_t alignment_first = 0;
+    int32_t first = 0;
+    int32_t count = 0;
+    int32_t written = 0;
+    int64_t sample_first = 0;
+    int64_t sample_count = 0;
+    int64_t output_samples = 0;
+    int64_t read_end = 0;
+};
+
+static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
+    QFormLayout* form, const Dataset& ds, QSpinBox* first, QSpinBox* count, QPushButton* export_button)
+{
+    const auto& h = ds.file->header();
+    const int64_t samples = h.num_samples;
+    const int32_t traces = h.num_traces;
+    const int32_t tile_size = ds.align_tile_size;
+    const bool has_alignment = ds.align_n_samples > 0 && !ds.align_shifts.empty();
+    QSpinBox* tile = nullptr;
+    QCheckBox* crop = nullptr;
+    auto* align = addAlignmentGroup(form, has_alignment,
+        ds.align_first_trace, static_cast<int>(ds.align_shifts.size()), 0,
+        tile_size, samples, ds.align_baked_tile, first, count, &tile, &crop);
+    align->setText("Apply active trace alignment");
+    align->setToolTip("Apply the stored shifts to the exported samples. Traces without a usable shift are skipped.");
+    if (crop) crop->setChecked(ds.align_first_sample > 0 || ds.align_n_samples < samples);
+
+    auto output = std::make_shared<TraceExportOptions>();
+    output->pipeline = clonePipeline(ds.pipeline);
+    output->alignment_first = ds.align_first_trace;
+
+    auto* summary = new QLabel;
+    summary->setTextFormat(Qt::PlainText);
+    summary->setWordWrap(true);
+    form->addRow(summary);
+    const QString pipeline_text = exportPipelineText(output->pipeline);
+    const bool has_patterns = std::any_of(ds.patterns.begin(), ds.patterns.end(),
+        [](const Pattern& pattern) { return pattern.res.aligned; });
+    auto refresh = [=]() {
+        output->first = first->value();
+        output->count = std::min(count->value(), traces - output->first);
+        output->written = output->count;
+        output->sample_first = 0;
+        output->sample_count = samples;
+        output->read_end = 0;
+        QString alignment_text = "Alignment: Off";
+        QString error;
+
+        if (align->isChecked()) {
+            const auto& shifts = output->alignment.shifts;
+            const int64_t start = std::max<int64_t>(0, output->first - output->alignment_first);
+            const int64_t end = std::min<int64_t>(shifts.size(),
+                static_cast<int64_t>(output->first) + output->count - output->alignment_first);
+            output->written = 0;
+            for (int64_t i = start; i < end; ++i)
+                if (shifts[static_cast<size_t>(i)] != kAlignDiscardShift) ++output->written;
+
+            alignment_text = "Alignment: On · zero-pad edges";
+            if (tile) {
+                output->sample_first = output->alignment.first_sample;
+                output->sample_count = output->alignment.n_samples;
+                alignment_text += QString(" · tile %1").arg(tile->value());
+            }
+            if (output->written == 0) {
+                error = "No aligned traces in the selected range.";
+            } else if (crop && crop->isChecked()) {
+                alignment_text = "Alignment: On · crop to common range";
+                if (cropRangeForShifts(shifts, output->alignment_first, output->first, output->count,
+                                      samples, output->sample_first, output->sample_count, error))
+                    output->read_end = samples;
+            }
+        } else if (!has_alignment && has_patterns) {
+            alignment_text = "Alignment: Off · this export uses whole-trace or tiled shifts.";
+        } else if (!has_alignment) {
+            alignment_text = "Alignment: Off · no active trace alignment.";
+        }
+
+        output->output_samples = processedCountForRaw(output->pipeline, output->sample_count);
+        QString size_text = QString("%L1 traces × %L2 samples per trace")
+            .arg(output->written).arg(output->output_samples);
+        if (output->written < output->count)
+            size_text += QString(" · %L1 skipped").arg(output->count - output->written);
+        summary->setText(pipeline_text + "\n" + alignment_text + "\n" +
+                         (error.isEmpty() ? size_text : error));
+        export_button->setEnabled(error.isEmpty());
+    };
+    auto updateAlignment = [=, stored_shifts = ds.align_shifts]() {
+        output->alignment = align->isChecked()
+            ? sliceAlignmentTile(stored_shifts, tile_size, samples, tile ? tile->value() : 0, 0, samples)
+            : ResolvedAlignment{};
+        refresh();
+    };
+    QObject::connect(align, &QCheckBox::toggled, summary, updateAlignment);
+    if (tile) QObject::connect(tile, &QSpinBox::valueChanged, summary, updateAlignment);
+    if (crop) QObject::connect(crop, &QCheckBox::toggled, summary, refresh);
+    QObject::connect(first, &QSpinBox::valueChanged, summary, refresh);
+    QObject::connect(count, &QSpinBox::valueChanged, summary, refresh);
+    updateAlignment();
+    return output;
+}
+
 void MainWindow::onExportTrs() {
     if (!hasActiveDs() || activeDs().is_result) {
         QMessageBox::information(this, "Export TRS", "No file loaded.");
@@ -3292,19 +3413,10 @@ void MainWindow::onExportTrs() {
     fl->addRow("Count:",       sp_count);
     addSelectAllTracesButton(fl, sp_first, sp_count, n);
 
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const int  n_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    QSpinBox* sp_tile = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentGroup(fl, has_alignment,
-        activeDs().align_first_trace, static_cast<int>(activeDs().align_shifts.size()),
-        n_discarded, activeDs().align_tile_size, h.num_samples, activeDs().align_baked_tile,
-        sp_first, sp_count, &sp_tile, &chk_crop);
-
-    auto* bb = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Export");
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
     fl->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &range_dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &range_dlg, &QDialog::reject);
@@ -3312,52 +3424,23 @@ void MainWindow::onExportTrs() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(range_dlg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    int32_t first = static_cast<int32_t>(sp_first->value());
-    int32_t count = static_cast<int32_t>(sp_count->value());
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> shifts;
-    int64_t base_sample = 0, window_len = 0, read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-        shifts      = resolved.shifts;
-        base_sample = resolved.first_sample;
-        window_len  = resolved.n_samples;
-        if (chk_crop && chk_crop->isChecked()) {
-            QString crop_err;
-            if (!cropRangeForShifts(shifts, activeDs().align_first_trace, first, count,
-                                     h.num_samples, base_sample, window_len, crop_err)) {
-                QMessageBox::warning(this, "Export", crop_err);
-                return;
-            }
-            // Reads deliberately reach outside the (narrowed) output window —
-            // that extra data is exactly what fills the edges instead of zeros.
-            read_lo = 0;
-            read_hi = h.num_samples;
-        }
-    }
-
     QString path = QFileDialog::getSaveFileName(
         this, "Export processed TRS", recentDir("trs"), "TRS files (*.trs)");
     if (path.isEmpty()) return;
     updateRecentDir("trs", path);
 
     QProgressDialog progress("Exporting traces…", "Cancel",
-                             0, count, this);
+                             0, output->count, this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(500);
 
     QString err;
     int32_t n_written = 0;
-    // The file and pipeline as they are now: the progress dialog below runs the
-    // event loop, where the tab can be closed or its pipeline edited.
-    const std::shared_ptr<TrsFile> src = activeDs().file;
-    const auto src_pipeline = clonePipeline(activeDs().pipeline);
-    const int32_t src_shifts_first = activeDs().align_first_trace;
-    bool ok = exportTracesToTrs(path, src.get(), first, count,
-                                shifts, src_shifts_first,
-                                src_pipeline, &progress, err, &n_written,
-                                base_sample, window_len, read_lo, read_hi);
-    progress.setValue(count);
+    bool ok = exportTracesToTrs(path, run_file.get(), output->first, output->count,
+                                output->alignment.shifts, output->alignment_first, output->pipeline,
+                                &progress, err, &n_written, output->sample_first,
+                                output->sample_count, 0, output->read_end);
+    progress.setValue(output->count);
 
     if (!ok)
         QMessageBox::critical(this, "Export failed", err);
@@ -5182,18 +5265,10 @@ void MainWindow::onExportNpy() {
     fl->addRow("Count:",       sp_count);
     addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
 
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const int  n_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    QSpinBox* sp_tile = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentGroup(fl, has_alignment,
-        activeDs().align_first_trace, static_cast<int>(activeDs().align_shifts.size()),
-        n_discarded, activeDs().align_tile_size, h.num_samples, activeDs().align_baked_tile,
-        sp_first, sp_count, &sp_tile, &chk_crop);
-
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Export");
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
     fl->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
@@ -5201,57 +5276,26 @@ void MainWindow::onExportNpy() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    int32_t first = static_cast<int32_t>(sp_first->value());
-    int32_t count = static_cast<int32_t>(sp_count->value());
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> shifts;
-    int64_t base_sample = 0, window_len = 0, read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-        shifts      = resolved.shifts;
-        base_sample = resolved.first_sample;
-        window_len  = resolved.n_samples;
-        if (chk_crop && chk_crop->isChecked()) {
-            QString crop_err;
-            if (!cropRangeForShifts(shifts, activeDs().align_first_trace, first, count,
-                                     h.num_samples, base_sample, window_len, crop_err)) {
-                QMessageBox::warning(this, "Export", crop_err);
-                return;
-            }
-            // Reads deliberately reach outside the (narrowed) output window —
-            // that extra data is exactly what fills the edges instead of zeros.
-            read_lo = 0;
-            read_hi = h.num_samples;
-        }
-    }
-
     QString path = QFileDialog::getSaveFileName(
         this, "Export traces as NPY", recentDir("npy"), "NumPy files (*.npy)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
 
-    QProgressDialog prog("Exporting…", "Cancel", 0, count, this);
+    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
     prog.setWindowModality(Qt::WindowModal);
     prog.setMinimumDuration(400);
 
     QString err;
     int32_t n_written = 0;
-    // The file and pipeline as they are now: the progress dialog below runs the
-    // event loop, where the tab can be closed or its pipeline edited.
-    const std::shared_ptr<TrsFile> src = activeDs().file;
-    const auto src_pipeline = clonePipeline(activeDs().pipeline);
-    const int32_t src_shifts_first = activeDs().align_first_trace;
-    bool ok = exportTracesToNpy(path, src.get(), first, count,
-                                 shifts, src_shifts_first,
-                                 src_pipeline, this, &prog, err, &n_written,
-                                 base_sample, window_len, read_lo, read_hi);
+    bool ok = exportTracesToNpy(path, run_file.get(), output->first, output->count,
+                                output->alignment.shifts, output->alignment_first, output->pipeline,
+                                this, &prog, err, &n_written, output->sample_first,
+                                output->sample_count, 0, output->read_end);
     if (!ok) {
         if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
     } else {
-        int64_t out_samples = (window_len > 0) ? window_len : h.num_samples;
-        for (const auto& t : activeDs().pipeline) out_samples = t->transformedCount(out_samples);
         QMessageBox::information(this, "Exported",
-            QString("Saved %1 × %2 matrix to:\n%3").arg(n_written).arg(out_samples).arg(path));
+            QString("Saved %1 × %2 matrix to:\n%3").arg(n_written).arg(output->output_samples).arg(path));
     }
 }
 
@@ -5275,18 +5319,10 @@ void MainWindow::onExportNpz() {
     fl->addRow("Count:",       sp_count);
     addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
 
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const int  n_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    QSpinBox* sp_tile = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentGroup(fl, has_alignment,
-        activeDs().align_first_trace, static_cast<int>(activeDs().align_shifts.size()),
-        n_discarded, activeDs().align_tile_size, h.num_samples, activeDs().align_baked_tile,
-        sp_first, sp_count, &sp_tile, &chk_crop);
-
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Export");
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
     if (h.data_length > 0)
         fl->addRow(new QLabel(QString("<i>Will also export data.npy (%1 bytes/trace)</i>")
                                   .arg(h.data_length)));
@@ -5297,66 +5333,30 @@ void MainWindow::onExportNpz() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    int32_t first = static_cast<int32_t>(sp_first->value());
-    int32_t count = static_cast<int32_t>(sp_count->value());
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> shifts;
-    int64_t base_sample = 0, window_len = 0, read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-        shifts      = resolved.shifts;
-        base_sample = resolved.first_sample;
-        window_len  = resolved.n_samples;
-        if (chk_crop && chk_crop->isChecked()) {
-            QString crop_err;
-            if (!cropRangeForShifts(shifts, activeDs().align_first_trace, first, count,
-                                     h.num_samples, base_sample, window_len, crop_err)) {
-                QMessageBox::warning(this, "Export", crop_err);
-                return;
-            }
-            // Reads deliberately reach outside the (narrowed) output window —
-            // that extra data is exactly what fills the edges instead of zeros.
-            read_lo = 0;
-            read_hi = h.num_samples;
-        }
-    }
-
-    {
-        // The traces, and their .npy bytes written into the archive.
-        int64_t eff = window_len > 0 ? window_len : h.num_samples;
-        for (const auto& t : activeDs().pipeline) eff = t->transformedCount(eff);
-        if (!confirmMemory(this, 2 * static_cast<int64_t>(count) * eff * 4, "The export"))
-            return;
-    }
+    const int64_t bytes = 2 * static_cast<int64_t>(output->written) * output->output_samples * sizeof(float);
+    if (!confirmMemory(this, bytes, "The export")) return;
 
     QString path = QFileDialog::getSaveFileName(
         this, "Export traces as NPZ", recentDir("npy"), "NumPy archives (*.npz)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
 
-    QProgressDialog prog("Exporting…", "Cancel", 0, count, this);
+    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
     prog.setWindowModality(Qt::WindowModal);
     prog.setMinimumDuration(400);
 
     QString err;
     int32_t n_written = 0;
-    // The file and pipeline as they are now: the progress dialog below runs the
-    // event loop, where the tab can be closed or its pipeline edited.
-    const std::shared_ptr<TrsFile> src = activeDs().file;
-    const auto src_pipeline = clonePipeline(activeDs().pipeline);
-    const int32_t src_shifts_first = activeDs().align_first_trace;
-    bool ok = exportTracesToNpz(path, src.get(), first, count,
-                                 shifts, src_shifts_first,
-                                 src_pipeline, &prog, err, &n_written,
-                                 base_sample, window_len, read_lo, read_hi);
+    bool ok = exportTracesToNpz(path, run_file.get(), output->first, output->count,
+                                output->alignment.shifts, output->alignment_first, output->pipeline,
+                                &prog, err, &n_written, output->sample_first,
+                                output->sample_count, 0, output->read_end);
     if (!ok) {
         if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
     } else {
-        int64_t out_samples = (window_len > 0) ? window_len : h.num_samples;
-        for (const auto& t : activeDs().pipeline) out_samples = t->transformedCount(out_samples);
         QMessageBox::information(this, "Exported",
             QString("Saved %1 × %2 traces%3 to:\n%4")
-                .arg(n_written).arg(out_samples)
+                .arg(n_written).arg(output->output_samples)
                 .arg(h.data_length > 0 ? " + data" : "")
                 .arg(path));
     }
@@ -10463,19 +10463,23 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
 // ---------------------------------------------------------------------------
 // Builds up to max_display aligned traces (raw window per shifts[i]/
 // output_mode, pipeline applied) onto pw. Shared by Align Traces' "Show in
-// New Window"/"Apply to Main View" buttons and the Chain "Align" step.
+// New Window"/"Use Alignment for This Dataset" buttons and the Chain "Align" step.
 // output_mode: 0=avg-pad, 1=zero-pad, 2=crop to common range (untiled only —
 // see mainwindow.h for base_sample/window_len). Returns false (and warns on
 // msg_parent) if crop mode leaves no common range, or a large-allocation
 // warning is declined.
 // ---------------------------------------------------------------------------
-bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& shifts,
+bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment,
                                      int32_t first_tr, int output_mode, int max_display,
-                                     QWidget* msg_parent,
-                                     int64_t base_sample, int64_t window_len)
+                                     QWidget* msg_parent, bool replace_main_plot)
 {
-    const TrsHeader& h = activeDs().file->header();
-    if (window_len <= 0) window_len = h.num_samples;
+    const auto file = activeDs().file;
+    const auto pipeline = clonePipeline(activeDs().pipeline);
+    const QPointer<PlotWidget> plot_guard(pw);
+    const TrsHeader& h = file->header();
+    const auto& shifts = alignment.shifts;
+    const int64_t base_sample = alignment.first_sample;
+    const int64_t window_len = alignment.n_samples;
     // A non-default window means the caller resolved one tile's own bounds —
     // "Crop to common range" doesn't make sense there (per-tile crop bounds
     // reassembling into one trace is ambiguous), so it's only honored when
@@ -10483,26 +10487,13 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
     const bool tiled_window = (base_sample != 0 || window_len != h.num_samples);
     int32_t num_tr = static_cast<int32_t>(shifts.size());
 
-    int64_t out_start, out_len;
+    int64_t out_start = base_sample, out_len = window_len;
     if (output_mode == 2 && !tiled_window) {
-        int64_t crop_start = 0;
-        int64_t crop_end   = h.num_samples;
-        for (int i = 0; i < num_tr; i++) {
-            int64_t s = shifts[static_cast<size_t>(i)];
-            if (s == kAlignDiscardShift) continue;   // excluded — ignore for crop range
-            crop_start = std::max(crop_start, -s);
-            crop_end   = std::min(crop_end, h.num_samples - s);
-        }
-        if (crop_end <= crop_start) {
-            QMessageBox::warning(msg_parent, "Align Traces",
-                "No common valid range after cropping (shifts too large).");
+        QString err;
+        if (!cropRangeForShifts(shifts, first_tr, first_tr, num_tr, h.num_samples, out_start, out_len, err)) {
+            QMessageBox::warning(msg_parent, "Align Traces", err);
             return false;
         }
-        out_start = crop_start;
-        out_len   = crop_end - crop_start;
-    } else {
-        out_start = base_sample;
-        out_len   = window_len;
     }
     // Valid raw-sample bounds for the shift-adjusted read below: the whole
     // file untiled, one tile's own [base_sample, +window_len) when tiled.
@@ -10511,37 +10502,34 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
 
     // Effective sample count after the processing pipeline — an expanding
     // stage (e.g. STFT) needs a larger buffer than out_len.
-    int64_t effective_len = out_len;
-    for (const auto& t : activeDs().pipeline)
-        effective_len = t->transformedCount(effective_len);
+    const int64_t effective_len = processedCountForRaw(pipeline, out_len);
 
     // Memory estimate: an expanding pipeline stage (e.g. STFT) combined with
     // "Full trace" mode (out_len = the entire raw trace) can need far more
     // memory than the raw file itself, especially for "Show in New Window"
-    // (and the Chain step) which — unlike "Apply to Main View" — has no cap
+    // (and the Chain step) which — unlike "Use Alignment for This Dataset" — has no cap
     // on how many traces it builds. Warn before allocating instead of
     // crashing partway through.
-    {
-        int64_t n_kept = 0;
-        for (int i = 0; i < num_tr; i++)
-            if (shifts[static_cast<size_t>(i)] != kAlignDiscardShift) n_kept++;
-        int64_t n_to_build = std::min<int64_t>(n_kept, max_display);
-        int64_t bytes_per_trace = std::max(out_len, effective_len)
-                                 * static_cast<int64_t>(sizeof(float));
-        int64_t total_bytes = bytes_per_trace * n_to_build;
-        if (!confirmMemory(msg_parent, total_bytes,
-                           QString("Building %1 aligned trace(s)").arg(n_to_build)))
-            return false;
+    const int to_build = static_cast<int>(std::min<int64_t>(max_display,
+        std::count_if(shifts.begin(), shifts.end(), [](int32_t shift) { return shift != kAlignDiscardShift; })));
+    const int64_t bytes_per_trace = std::max(out_len, effective_len) * static_cast<int64_t>(sizeof(float));
+    if (!confirmMemory(msg_parent, bytes_per_trace * to_build,
+                       QString("Building %1 aligned trace(s)").arg(to_build)))
+        return false;
+    if (!plot_guard) return false;
+    if (replace_main_plot) {
+        if (!returnToFile(file, msg_parent)) return false;
+        saveSnapshot();
+        pw->clearTraces();
     }
 
     int shown = 0;
     struct BusyEnd { MainWindow* w; ~BusyEnd() { w->hideBusy(); } } busy_end{this};
-    const int to_build = static_cast<int>(std::min<int64_t>(max_display,
-        std::count_if(shifts.begin(), shifts.end(), [](int32_t s) { return s != kAlignDiscardShift; })));
     for (int i = 0; i < num_tr && shown < max_display; i++) {
         int64_t shift = static_cast<int64_t>(shifts[static_cast<size_t>(i)]);
         if (shift == kAlignDiscardShift) continue;   // below correlation threshold
         showBusy("Building aligned traces…", shown, to_build);
+        if (!plot_guard) return false;
 
         auto data = std::make_shared<std::vector<float>>(
             static_cast<size_t>(std::max(out_len, effective_len)), 0.0f);
@@ -10553,7 +10541,7 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
         int64_t dst_off   = src_start - raw_start;
 
         if (src_start < src_end)
-            activeDs().file->readSamples(first_tr + i, src_start,
+            file->readSamples(first_tr + i, src_start,
                                    src_end - src_start,
                                    data->data() + static_cast<size_t>(dst_off));
 
@@ -10577,9 +10565,9 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
         // Apply the processing pipeline so the displayed/baked trace is the
         // aligned *result of the pipeline* — the same processed signal the
         // alignment search itself matched against, not the raw trace.
-        for (const auto& t : activeDs().pipeline) t->reset();
+        for (const auto& t : pipeline) t->reset();
         int64_t n_out = out_len;
-        for (const auto& t : activeDs().pipeline)
+        for (const auto& t : pipeline)
             n_out = t->apply(data->data(), n_out, 0);
         data->resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
 
@@ -10591,13 +10579,15 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
                          .arg(shift));
         shown++;
     }
+    alignment.first_sample = out_start;
+    alignment.n_samples = out_len;
     return true;
 }
 
 // ---------------------------------------------------------------------------
 // Commits shifts (possibly a tile-flattened array, when tile_size > 0) as
 // the active dataset's alignment and bakes a NUM_COLORS preview of tile_idx
-// into the main plot — exactly what Align Traces' "Apply to Main View" does,
+// into the main plot — exactly what Align Traces' "Use Alignment for This Dataset" does,
 // factored out so the Chain "Align" step can reuse it after running
 // alignByPeak/alignByXCorr (or runTiledAlignment) itself.
 // ---------------------------------------------------------------------------
@@ -10605,58 +10595,29 @@ bool MainWindow::computeAndStoreAlignment(const std::vector<int32_t>& shifts, in
                                            int output_mode, int32_t tile_size, int32_t tile_idx,
                                            QWidget* msg_parent, QString& err)
 {
-    const TrsHeader& h = activeDs().file->header();
+    const auto file = activeDs().file;
+    const auto& h = file->header();
+    auto resolved = sliceAlignmentTile(shifts, tile_size, h.num_samples, tile_idx, 0, h.num_samples);
+    if (tile_size > 0 && output_mode == 2) output_mode = 1;
 
-    // Resolve tile_idx's own plain per-trace shifts + sample window out of
-    // `shifts` — untiled (tile_size==0), this is `shifts` itself with the
-    // whole-file window.
-    ResolvedAlignment resolved = sliceAlignmentTile(shifts, tile_size, h.num_samples, tile_idx,
-                                                      0, h.num_samples);
-
-    // Crop-mode range (untiled only — "Crop to common range" is disabled in
-    // the UI when tiled, since per-tile crop bounds reassembling into one
-    // trace is ambiguous; a stale tiled step still requesting it silently
-    // falls back to the tile's own window here instead of crashing).
-    int64_t out_start = resolved.first_sample, out_len = resolved.n_samples;
-    if (output_mode == 2 && tile_size <= 0) {
-        int32_t num_tr = static_cast<int32_t>(shifts.size());
-        int64_t crop_start = 0, crop_end = h.num_samples;
-        for (int i = 0; i < num_tr; i++) {
-            int32_t sraw = shifts[static_cast<size_t>(i)];
-            if (sraw == kAlignDiscardShift) continue;   // excluded — ignore for crop range
-            int64_t s = static_cast<int64_t>(sraw);
-            crop_start = std::max(crop_start, -s);
-            crop_end   = std::min(crop_end, h.num_samples - s);
-        }
-        if (crop_end > crop_start) { out_start = crop_start; out_len = crop_end - crop_start; }
-    }
-
-    // Store alignment state (including any kAlignDiscardShift entries) for
-    // later reuse by t-test/CPA/cross-correlation/export.
-    saveSnapshot();
-    activeDs().align_first_trace  = first_tr;
-    activeDs().align_first_sample = out_start;
-    activeDs().align_n_samples    = out_len;
-    activeDs().align_shifts.assign(shifts.begin(), shifts.end());
-    activeDs().align_tile_size    = tile_size;
-    activeDs().align_baked_tile   = tile_idx;
-
-    // Show only NUM_COLORS representative traces in the main plot. These
-    // are in-memory baked-in traces — mark as not file-backed so drag-align
-    // on them won't overwrite the stored alignment state.
-    // buildAlignedTraces() already applied activeDs().pipeline to produce
-    // them, so the plot's own live transforms must stay empty here —
-    // otherwise the pipeline would be applied a second time on top of the
-    // already-processed result.
-    plotWidget()->clearTraces();
-    if (!buildAlignedTraces(plotWidget(), resolved.shifts, first_tr, output_mode, NUM_COLORS,
-                             msg_parent, resolved.first_sample, resolved.n_samples)) {
+    if (!buildAlignedTraces(plotWidget(), resolved, first_tr, output_mode, NUM_COLORS, msg_parent, true) ||
+        !returnToFile(file, msg_parent)) {
         err = "Failed to build aligned preview.";
         return false;
     }
+
+    Dataset& ds = activeDs();
+    ds.align_first_trace = first_tr;
+    ds.align_first_sample = resolved.first_sample;
+    ds.align_n_samples = resolved.n_samples;
+    ds.align_shifts = shifts;
+    ds.align_tile_size = tile_size;
+    ds.align_baked_tile = tile_idx;
+    ds.plot_file_backed = false;
+
+    // The preview already contains the processed samples.
     plotWidget()->setTransforms({});
     plotWidget()->resetView();
-    activeDs().plot_file_backed = false;
     preparePlot("Drawing the aligned traces…");
     updateUndoButton();   // also refreshes btn_unapply_'s enabled state
     return true;
@@ -10924,12 +10885,6 @@ void MainWindow::onPatternEditor() {
     auto toDisplay = [=](const Units& u, int64_t raw) {
         return u.pipe ? processedCountForRaw(u.pl, raw) : raw;
     };
-    auto describePipeline = [](const std::vector<std::shared_ptr<ITransform>>& pl) {
-        QStringList names;
-        for (const auto& t : pl) names << QString::fromStdString(t->name());
-        return names.join(" → ");
-    };
-
     // ---- model <-> table ----
     auto refreshing = std::make_shared<bool>(false);
     // Cell widgets inside the table re-render the table, which is built by
@@ -11413,11 +11368,22 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
     // take raw sample positions/counts (see rawCountForProcessedCount()).
     // Identity when there's no pipeline, so this is a no-op in the common case.
     const int64_t proc_total = processedCountForRaw(activeDs().pipeline, h.num_samples);
+    auto displayed_pipeline = std::make_shared<std::vector<std::shared_ptr<ITransform>>>(activeDs().pipeline);
 
     auto* dlg = new QDialog(this);
     dlg->setWindowTitle("Align Traces");
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     auto* vl = new QVBoxLayout(dlg);
+    auto* lbl_pipeline = new QLabel;
+    lbl_pipeline->setTextFormat(Qt::PlainText);
+    lbl_pipeline->setWordWrap(true);
+    vl->addWidget(lbl_pipeline);
+    auto showPipeline = [=]() {
+        lbl_pipeline->setText(displayed_pipeline->empty()
+            ? QString("Calculate shifts from the source samples")
+            : QString("Calculate shifts using %1").arg(describePipeline(*displayed_pipeline)));
+    };
+    showPipeline();
 
     // ── Parameters ───────────────────────────────────────────────────────────
     auto* grp = new QGroupBox("Parameters");
@@ -11470,37 +11436,37 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
                          "Drag to mark the reference region — releasing the "
                          "mouse confirms it immediately, no Enter needed.");
 
+    const QPointer<PlotWidget> source_plot = plotWidget();
     connect(btn_draw, &QPushButton::clicked, dlg, [=]() {
-        plotWidget()->clearCropRanges();
-        plotWidget()->setCropAutoConfirm(true);
-        plotWidget()->setMode(InteractionMode::CropSelect);
+        if (!source_plot || !returnToFile(dlg_file, dlg)) return;
+        source_plot->clearCropRanges();
+        source_plot->setCropAutoConfirm(true);
+        source_plot->setMode(InteractionMode::CropSelect);
         btn_draw->setText("Drawing… (drag on plot)");
         btn_draw->setEnabled(false);
     });
 
-    // A QObject parented to dlg so the connection is torn down when the dialog
-    // closes, even if the user never finishes drawing.
-    auto* crop_guard = new QObject(dlg);
-    connect(plotWidget(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = plotWidget()->cropRanges();
-        if (ranges.empty()) return;
+    connect(source_plot, &PlotWidget::cropRangesChanged, dlg, [=]() {
+        const auto& ranges = source_plot->cropRanges();
+        if (btn_draw->isEnabled() || ranges.empty()) return;
         auto [s, e] = ranges.back();
-        int64_t ps = processedCountForRaw(activeDs().pipeline, s);
-        int64_t pe = processedCountForRaw(activeDs().pipeline, e);
+        int64_t ps = processedCountForRaw(*displayed_pipeline, s);
+        int64_t pe = processedCountForRaw(*displayed_pipeline, e);
         sp_ref_first->setValue(static_cast<int>(ps));
         sp_ref_len->setValue(static_cast<int>(std::max<int64_t>(2, pe - ps)));
         // Restore normal mode and re-enable button
-        plotWidget()->setCropAutoConfirm(false);
-        plotWidget()->setMode(InteractionMode::Pan);
+        source_plot->setCropAutoConfirm(false);
+        source_plot->setMode(InteractionMode::Pan);
         btn_draw->setText("Draw on plot →");
         btn_draw->setEnabled(true);
     });
 
     // Restore Pan mode if the dialog is closed mid-draw
     connect(dlg, &QDialog::finished, dlg, [=](int) {
-        plotWidget()->setCropAutoConfirm(false);
-        if (plotWidget()->mode() == InteractionMode::CropSelect)
-            plotWidget()->setMode(InteractionMode::Pan);
+        if (!source_plot || btn_draw->isEnabled()) return;
+        source_plot->setCropAutoConfirm(false);
+        if (source_plot->mode() == InteractionMode::CropSelect)
+            source_plot->setMode(InteractionMode::Pan);
     });
 
     auto* region_row = new QWidget;
@@ -11628,7 +11594,7 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
     auto* run_row = new QWidget;
     auto* run_hl  = new QHBoxLayout(run_row);
     run_hl->setContentsMargins(0, 0, 0, 0);
-    auto* btn_run = new QPushButton("Run");
+    auto* btn_run = new QPushButton("Calculate Alignment");
     auto* btn_load_shifts = new QPushButton("Load Shifts from File…");
     btn_load_shifts->setToolTip(
         "Load a previously-exported (trace,offset) shift table instead of "
@@ -11636,7 +11602,19 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
         "traces manually omitted.");
     run_hl->addWidget(btn_run);
     run_hl->addWidget(btn_load_shifts);
+    btn_load_shifts->setVisible(!onAddToChain);
+    if (onAddToChain) {
+        auto* lbl_import = new QLabel("For a CSV, use Add step → Load Shifts in the Chain Editor.");
+        lbl_import->setWordWrap(true);
+        vl->addWidget(lbl_import);
+    }
     vl->addWidget(run_row);
+
+    auto* lbl_result_state = new QLabel("Calculate or load shifts, then choose whether to use them for this dataset.");
+    if (onAddToChain)
+        lbl_result_state->setText("Calculate shifts, then use them for this dataset and add the settings to the chain.");
+    lbl_result_state->setWordWrap(true);
+    vl->addWidget(lbl_result_state);
 
     // ── Results (shown after a successful run) ────────────────────────────────
     // Tile selector — shown only when the current result is tiled (Run with
@@ -11681,75 +11659,113 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
         "Crop: trim all traces to the sample range where every trace has real data.\n"
         "Crop is unavailable when tiled — per-tile crop bounds reassembling into "
         "one trace is ambiguous.");
-    // "Crop to common range" doesn't make sense when tiled (see tooltip
-    // above) — disable that combo entry, and bounce a current selection of
-    // it back to avg-pad, whenever Tile size is set.
     auto* combo_output_model = qobject_cast<QStandardItemModel*>(combo_output->model());
-    auto updateCropAvailability = [=]() {
-        bool tiled_now = sp_tile_size->value() > 0;
-        if (combo_output_model) {
-            if (auto* item = combo_output_model->item(2)) item->setEnabled(!tiled_now);
-        }
-        if (tiled_now && combo_output->currentIndex() == 2)
-            combo_output->setCurrentIndex(0);
-    };
-    connect(sp_tile_size, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
-            [updateCropAvailability](int){ updateCropAvailability(); });
-    updateCropAvailability();
-    auto* btn_show  = new QPushButton("Show in New Window…");
-    auto* btn_apply = new QPushButton(onAddToChain ? "Apply to Main View + Add to Chain"
-                                                     : "Apply to Main View");
-    btn_apply->setToolTip(onAddToChain
-        ? "Replace the main plot with the aligned traces, and capture these exact "
-          "parameters (method, range, reference, region, search window, threshold, "
-          "output mode) as an Align step in the chain being built."
-        : "Replace the main plot with the aligned traces.");
-    auto* btn_export_shifts = new QPushButton("Export Shifts…");
-    btn_export_shifts->setToolTip(
-        "Save the (trace,offset) table shown above to a text file — omitted/"
-        "discarded traces are left out, so it can later be reloaded with "
-        "some traces intentionally excluded.");
+    auto* btn_show  = new QPushButton("Preview Aligned Traces…");
+    auto* btn_apply = new QPushButton(onAddToChain ? "Use Alignment and Add to Chain"
+                                                     : "Use Alignment for This Dataset");
+    btn_apply->setToolTip("Make these shifts active for supported analyses and trace exports, "
+                          "and show an aligned preview in the main plot.");
+    auto* btn_export_shifts = new QPushButton("Save Shift Table (CSV)…");
+    btn_export_shifts->setToolTip("Write trace IDs and offsets. The active alignment stays as it is.");
+    auto* output_buttons = new QHBoxLayout;
+    output_hl->addWidget(new QLabel("Preview edges"));
     output_hl->addWidget(combo_output);
-    output_hl->addWidget(btn_show);
-    output_hl->addWidget(btn_apply);
-    output_hl->addWidget(btn_export_shifts);
+    output_hl->addStretch();
+    output_buttons->addWidget(btn_show);
+    output_buttons->addWidget(btn_export_shifts);
+    output_buttons->addWidget(btn_apply);
     output_row->hide();
-    vl->addWidget(output_row);
+    auto* results_layout = new QVBoxLayout;
+    results_layout->addWidget(output_row);
+    results_layout->addLayout(output_buttons);
+    vl->addLayout(results_layout);
 
-    // Shared mutable state between Run and Show. result_ptr->shifts is the
-    // flattened tile-aware array when result_tile_size_ptr's value is > 0
-    // (size == num_traces*n_tiles), a plain per-trace array otherwise —
-    // result_first_tr_ptr remembers the first_tr that produced it, so the
-    // Tile selector's own valueChanged handler (which has no other way to
-    // know it) can re-run showResults() with the right trace numbering.
-    auto result_ptr           = std::make_shared<AlignResult>();
-    auto result_tile_size_ptr = std::make_shared<int32_t>(0);
-    auto result_first_tr_ptr  = std::make_shared<int32_t>(0);
+    struct AlignmentDraft {
+        AlignResult result;
+        ChainStep settings;
+        bool stale = false;
+        bool loaded = false;
+        int input_revision = 0;
+    };
+    auto draft = std::make_shared<AlignmentDraft>();
+    auto refreshDraftActions = [=]() {
+        const bool available = !draft->result.shifts.empty();
+        const bool current = available && !draft->stale;
+        const bool tiled = draft->settings.align_tile_size > 0;
+        output_row->setVisible(available);
+        btn_show->setVisible(available);
+        btn_apply->setVisible(available);
+        btn_export_shifts->setVisible(available);
+        btn_show->setEnabled(current);
+        btn_apply->setEnabled(current);
+        btn_export_shifts->setEnabled(current && !tiled);
+        btn_export_shifts->setToolTip(tiled
+            ? "A CSV stores one offset per trace. To write aligned samples for a tile, use a trace export."
+            : "Write trace IDs and offsets. The active alignment stays as it is.");
+        if (combo_output_model)
+            if (auto* item = combo_output_model->item(2)) item->setEnabled(!tiled);
+        if (tiled && combo_output->currentIndex() == 2) combo_output->setCurrentIndex(0);
+        if (available)
+            lbl_result_state->setText(draft->stale
+                ? (draft->loaded ? "Inputs changed. Load the shift table again or calculate new shifts."
+                                 : "Inputs changed. Calculate alignment again to use these settings.")
+                : "Shifts ready. Use Alignment activates them for this dataset.");
+    };
+    refreshDraftActions();
+
+    auto invalidateDraft = [=]() {
+        ++draft->input_revision;
+        draft->stale = true;
+        refreshDraftActions();
+    };
+    for (auto* input : {sp_tr_first, sp_tr_count, sp_ref, sp_ref_count, sp_ref_first,
+                        sp_ref_len, sp_search, sp_tile_size})
+        connect(input, &QSpinBox::valueChanged, dlg, invalidateDraft);
+    for (auto* input : {combo_method, combo_peak})
+        connect(input, &QComboBox::currentIndexChanged, dlg, invalidateDraft);
+    connect(chk_discard, &QCheckBox::toggled, dlg, invalidateDraft);
+    connect(sp_min_corr, &QDoubleSpinBox::valueChanged, dlg, invalidateDraft);
+
+    connect(this, &MainWindow::pipelineListChanged, dlg, [=]() {
+        const auto dataset = std::find_if(datasets_.begin(), datasets_.end(),
+            [&](const Dataset& ds) { return ds.file == dlg_file; });
+        if (dataset == datasets_.end() || dataset->pipeline == *displayed_pipeline) return;
+        *displayed_pipeline = dataset->pipeline;
+        showPipeline();
+        const int64_t samples = processedCountForRaw(*displayed_pipeline, h.num_samples);
+        const QSignalBlocker block_first(sp_ref_first), block_len(sp_ref_len), block_search(sp_search);
+        sp_ref_first->setMaximum(static_cast<int>(std::clamp<int64_t>(samples - 1, 0, INT_MAX)));
+        sp_ref_len->setMaximum(static_cast<int>(std::clamp<int64_t>(samples, 2, INT_MAX)));
+        sp_search->setMaximum(static_cast<int>(std::clamp<int64_t>(samples / 2, 1, INT_MAX)));
+        // Imported offsets are in source sample units and can use any pipeline.
+        if (!draft->loaded) invalidateDraft();
+    });
 
     // Populates the results table + reveals the output controls from
-    // whatever's currently in result_ptr — shared by a live Run and by
+    // the current draft — shared by a live Run and by
     // loading a shift table from a file, so both end up in the same state.
-    // When tiled, result_ptr->shifts is the flattened
+    // When tiled, draft->result.shifts is the flattened
     // shifts[local_trace*n_tiles+tile_idx] array — iterates local_trace and
     // indexes accordingly, showing first_tr+local_trace (not first_tr+i) in
     // the Trace column, same as every other tile-aware consumer.
-    auto showResults = [=](int32_t first_tr) {
-        const int32_t tsz = *result_tile_size_ptr;
+    auto showResults = [=]() {
+        const int32_t first_tr = draft->settings.first_trace;
+        const int32_t tsz = draft->settings.align_tile_size;
         const int32_t n_tiles = tsz > 0
             ? static_cast<int32_t>(h.num_samples / tsz) : 1;
         const int32_t sel_tile = std::clamp(
             static_cast<int32_t>(sp_result_tile->value()), 0, std::max(0, n_tiles - 1));
         const int32_t num_tr = (tsz > 0 && n_tiles > 0)
-            ? static_cast<int32_t>(result_ptr->shifts.size()) / n_tiles
-            : static_cast<int32_t>(result_ptr->shifts.size());
-        const auto& scores = result_ptr->scores;
+            ? static_cast<int32_t>(draft->result.shifts.size()) / n_tiles
+            : static_cast<int32_t>(draft->result.shifts.size());
+        const auto& scores = draft->result.scores;
         int n_discarded = 0;
         tbl->setRowCount(0);
         for (int local_trace = 0; local_trace < num_tr; local_trace++) {
             int idx = (tsz > 0) ? local_trace * n_tiles + sel_tile : local_trace;
             int row = tbl->rowCount();
             tbl->insertRow(row);
-            const int32_t shift = result_ptr->shifts[static_cast<size_t>(idx)];
+            const int32_t shift = draft->result.shifts[static_cast<size_t>(idx)];
             const bool discarded = (shift == kAlignDiscardShift);
             if (discarded) n_discarded++;
 
@@ -11786,55 +11802,58 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
             sp_result_tile->setRange(0, std::max(0, n_tiles - 1));
             sp_result_tile->setValue(sel_tile);
         }
-        output_row->show();
+        refreshDraftActions();
         dlg->adjustSize();
     };
     connect(sp_result_tile, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
-            [=](int){ showResults(*result_first_tr_ptr); });
+            [=](int){ showResults(); });
 
     // ── Run ──────────────────────────────────────────────────────────────────
     connect(btn_run, &QPushButton::clicked, dlg, [=]() {
         if (!returnToFile(dlg_file, dlg)) return;
-        int32_t first_tr = static_cast<int32_t>(sp_tr_first->value());
-        int32_t num_tr   = static_cast<int32_t>(sp_tr_count->value());
-        num_tr = std::min(num_tr, h.num_traces - first_tr);
-        if (num_tr <= 0) {
+        ChainStep settings;
+        settings.kind = ChainStep::Kind::Align;
+        settings.align_method = combo_method->currentIndex();
+        settings.first_trace = sp_tr_first->value();
+        settings.trace_count = std::min(sp_tr_count->value(), h.num_traces - settings.first_trace);
+        settings.ref_offset = sp_ref->value() - settings.first_trace;
+        settings.ref_count = sp_ref_count->value();
+        settings.ref_first = sp_ref_first->value();
+        settings.ref_len = sp_ref_len->value();
+        settings.search_half = sp_search->value();
+        settings.peak_use_abs = combo_peak->currentIndex() == 0;
+        const bool is_peak = settings.align_method == 0;
+        settings.discard_enabled = !is_peak && chk_discard->isChecked();
+        settings.min_corr = sp_min_corr->value();
+        settings.align_tile_size = sp_tile_size->value();
+
+        if (settings.trace_count <= 0) {
             QMessageBox::warning(dlg, "Align Traces", "No traces in range.");
             return;
         }
-
-        int32_t ref_abs = static_cast<int32_t>(sp_ref->value());
-        int32_t ref_off = ref_abs - first_tr;
-        if (ref_off < 0 || ref_off >= num_tr) {
+        if (settings.ref_offset < 0 || settings.ref_offset >= settings.trace_count) {
             QMessageBox::warning(dlg, "Align Traces",
                 QString("Reference trace %1 is outside the selected range [%2, %3).")
-                    .arg(ref_abs).arg(first_tr).arg(first_tr + num_tr));
+                    .arg(sp_ref->value()).arg(settings.first_trace)
+                    .arg(settings.first_trace + settings.trace_count));
             return;
         }
-        int32_t ref_count = static_cast<int32_t>(sp_ref_count->value());
 
-        // sp_ref_first/sp_ref_len/sp_search are pipeline-processed sample
-        // units (see comment at the top of onAlignTraces); convert to raw
-        // sample positions/counts here, right before calling into align.cpp,
-        // which — like the rest of the app — works in raw terms and applies
-        // the pipeline itself.
-        // Copies: the progress loop below runs the event loop, where the tab
-        // can be closed or its pipeline edited.
+        // Alignment works in source samples, while the form uses processed samples.
         const auto pipeline_now = clonePipeline(activeDs().pipeline);
-        const std::shared_ptr<TrsFile> file_now = activeDs().file;
-        int64_t proc_ref_first = static_cast<int64_t>(sp_ref_first->value());
-        int64_t proc_ref_end   = proc_ref_first + static_cast<int64_t>(sp_ref_len->value());
-        int64_t ref_first = rawStartForProcessedIndex(pipeline_now, proc_ref_first, h.num_samples);
-        int64_t ref_end   = rawCountForProcessedCount(pipeline_now, proc_ref_end,   h.num_samples);
-        int64_t ref_len   = std::max<int64_t>(1, ref_end - ref_first);
-        int32_t shalf     = static_cast<int32_t>(std::max<int64_t>(1,
-            rawStartForProcessedIndex(pipeline_now, sp_search->value(), h.num_samples)));
-        bool    use_abs   = (combo_peak->currentIndex() == 0);
-        bool    is_peak   = (combo_method->currentIndex() == 0);
+        const auto file_now = activeDs().file;
+        const int input_revision = draft->input_revision;
+        const int64_t ref_first = rawStartForProcessedIndex(pipeline_now, settings.ref_first, h.num_samples);
+        const int64_t ref_end = rawCountForProcessedCount(
+            pipeline_now, settings.ref_first + settings.ref_len, h.num_samples);
+        const int64_t ref_len = std::max<int64_t>(1, ref_end - ref_first);
+        const int32_t shalf = static_cast<int32_t>(std::max<int64_t>(1,
+            rawStartForProcessedIndex(pipeline_now, settings.search_half, h.num_samples)));
+        const float min_corr = settings.discard_enabled ? static_cast<float>(settings.min_corr) : -2.0f;
 
         QProgressDialog prog(
             is_peak ? "Finding peaks…" : "Cross-correlating…",
-            "Cancel", 0, num_tr, dlg);
+            "Cancel", 0, settings.trace_count, dlg);
         prog.setWindowModality(Qt::WindowModal);
         prog.setMinimumDuration(300);
         prog.setValue(0);
@@ -11846,29 +11865,22 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
             return !prog.wasCanceled();
         };
 
-        const bool  discard_enabled = !is_peak && chk_discard->isChecked();
-        const float min_corr        = discard_enabled
-            ? static_cast<float>(sp_min_corr->value()) : -2.0f;
-        const int32_t tile_size_val = static_cast<int32_t>(sp_tile_size->value());
-
+        AlignResult result;
         std::string err;
         bool ok;
-        if (tile_size_val > 0) {
+        if (settings.align_tile_size > 0) {
             ok = runTiledAlignment(file_now.get(), pipeline_now,
-                                    first_tr, num_tr, ref_off, ref_count,
-                                    ref_first, ref_len, shalf, tile_size_val,
-                                    is_peak, use_abs, min_corr,
-                                    *result_ptr, progress_fn, err);
+                                    settings.first_trace, settings.trace_count, settings.ref_offset, settings.ref_count,
+                                    ref_first, ref_len, shalf, settings.align_tile_size,
+                                    is_peak, settings.peak_use_abs, min_corr, result, progress_fn, err);
         } else if (is_peak) {
             ok = alignByPeak(file_now.get(), pipeline_now,
-                             first_tr, num_tr, ref_off, ref_count,
-                             ref_first, ref_len, shalf, use_abs,
-                             *result_ptr, progress_fn, err);
+                             settings.first_trace, settings.trace_count, settings.ref_offset, settings.ref_count,
+                             ref_first, ref_len, shalf, settings.peak_use_abs, result, progress_fn, err);
         } else {
             ok = alignByXCorr(file_now.get(), pipeline_now,
-                              first_tr, num_tr, ref_off, ref_count,
-                              ref_first, ref_len, shalf, min_corr,
-                              *result_ptr, progress_fn, err);
+                              settings.first_trace, settings.trace_count, settings.ref_offset, settings.ref_count,
+                              ref_first, ref_len, shalf, min_corr, result, progress_fn, err);
         }
         prog.setValue(prog.maximum());
 
@@ -11879,18 +11891,11 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
             return;
         }
 
-        *result_tile_size_ptr = tile_size_val;
-        *result_first_tr_ptr  = first_tr;
-        // A tiled result can't round-trip through the flat (trace,offset)
-        // CSV format — see the Export Shifts handler below.
-        btn_export_shifts->setEnabled(tile_size_val == 0);
-        btn_export_shifts->setToolTip(tile_size_val == 0
-            ? "Save the (trace,offset) table shown above to a text file — omitted/"
-              "discarded traces are left out, so it can later be reloaded with "
-              "some traces intentionally excluded."
-            : "Export/Load Shifts doesn't support tiled alignment yet — use the "
-              "per-tile Export (TRS/NPY/NPZ) buttons instead.");
-        showResults(first_tr);
+        draft->result = std::move(result);
+        draft->settings = settings;
+        draft->stale = draft->input_revision != input_revision;
+        draft->loaded = false;
+        showResults();
     });
 
     // ── Load shifts from file ───────────────────────────────────────────────
@@ -11908,38 +11913,44 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
         int32_t first_tr = 0;
         int bad_lines = 0;
         QString err;
-        if (!loadShiftsCsv(path, first_tr, result_ptr->shifts, err, &bad_lines)) {
+        AlignResult result;
+        if (!loadShiftsCsv(path, first_tr, result.shifts, err, &bad_lines)) {
             QMessageBox::critical(dlg, "Load failed", err);
             return;
         }
-        result_ptr->scores.clear();   // not available from a file — table shows blank scores
-        // A loaded (trace,offset) CSV is always a flat, untiled table.
-        *result_tile_size_ptr = 0;
-        *result_first_tr_ptr  = first_tr;
-        btn_export_shifts->setEnabled(true);
-        btn_export_shifts->setToolTip(
-            "Save the (trace,offset) table shown above to a text file — omitted/"
-            "discarded traces are left out, so it can later be reloaded with "
-            "some traces intentionally excluded.");
-
-        sp_tr_first->setValue(first_tr);
-        sp_tr_count->setValue(static_cast<int>(result_ptr->shifts.size()));
-        showResults(first_tr);
+        if (first_tr < 0 || first_tr >= h.num_traces ||
+            result.shifts.size() > static_cast<size_t>(h.num_traces - first_tr)) {
+            QMessageBox::warning(dlg, "Load shifts", "The shift table contains trace IDs outside this dataset.");
+            return;
+        }
+        draft->result = std::move(result);
+        draft->settings = {};
+        draft->settings.first_trace = first_tr;
+        draft->settings.trace_count = static_cast<int32_t>(draft->result.shifts.size());
+        draft->stale = false;
+        draft->loaded = true;
+        {
+            const QSignalBlocker block_first(sp_tr_first), block_count(sp_tr_count), block_tile(sp_tile_size);
+            sp_tr_first->setValue(first_tr);
+            sp_tr_count->setValue(draft->settings.trace_count);
+            sp_tile_size->setValue(0);
+        }
+        showResults();
 
         if (bad_lines > 0)
             QMessageBox::warning(dlg, "Load shifts",
                 QString("Loaded %1 trace(s); skipped %2 unparseable line(s).")
-                    .arg(result_ptr->shifts.size()).arg(bad_lines));
+                    .arg(draft->result.shifts.size()).arg(bad_lines));
     });
 
     // ── Export shifts to file ───────────────────────────────────────────────
     // saveShiftsCsv()'s flat (trace,offset) format has no room for a tile
-    // axis, so exporting a tiled result_ptr->shifts (btn_export_shifts is
+    // axis, so exporting a tiled draft->result.shifts (btn_export_shifts is
     // also disabled in that case — this is a belt-and-braces guard) would
     // silently write the wrong thing rather than erroring.
     connect(btn_export_shifts, &QPushButton::clicked, dlg, [=]() {
-        if (result_ptr->shifts.empty()) return;
-        if (*result_tile_size_ptr > 0) {
+        if (draft->stale || draft->result.shifts.empty()) return;
+        if (draft->settings.align_tile_size > 0) {
             QMessageBox::critical(dlg, "Export Shifts",
                 "Export/Load Shifts doesn't support tiled alignment yet — use the "
                 "per-tile Export (TRS/NPY/NPZ) buttons instead.");
@@ -11951,12 +11962,12 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("align_shifts", path);
 
-        int32_t first_tr = static_cast<int32_t>(sp_tr_first->value());
+        const int32_t first_tr = draft->settings.first_trace;
         int32_t n_written = static_cast<int32_t>(std::count_if(
-            result_ptr->shifts.begin(), result_ptr->shifts.end(),
+            draft->result.shifts.begin(), draft->result.shifts.end(),
             [](int32_t s) { return s != kAlignDiscardShift; }));
         QString err;
-        if (!saveShiftsCsv(path, first_tr, result_ptr->shifts, err)) {
+        if (!saveShiftsCsv(path, first_tr, draft->result.shifts, err)) {
             QMessageBox::critical(dlg, "Export failed", err);
             return;
         }
@@ -11969,24 +11980,13 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
     // result/range/output-mode — thin wrapper around buildAlignedTraces(),
     // which also backs the Chain "Align" step (see mainwindow.h). Resolves
     // the selected tile (if any) via sliceAlignmentTile() first, since
-    // result_ptr->shifts may still be the flattened tile-aware array.
-    auto buildAligned = [=](PlotWidget* pw, int max_display = INT_MAX) -> bool {
-        int32_t tsz = *result_tile_size_ptr;
-        int32_t tile_idx = tsz > 0 ? static_cast<int32_t>(sp_result_tile->value()) : 0;
-        ResolvedAlignment resolved = sliceAlignmentTile(result_ptr->shifts, tsz, h.num_samples,
-                                                          tile_idx, 0, h.num_samples);
-        return buildAlignedTraces(pw, resolved.shifts,
-                                   static_cast<int32_t>(sp_tr_first->value()),
-                                   combo_output->currentIndex(), max_display, dlg,
-                                   resolved.first_sample, resolved.n_samples);
-    };
-
+    // draft->result.shifts may still be the flattened tile-aware array.
     connect(btn_show, &QPushButton::clicked, dlg, [=]() {
         if (!returnToFile(dlg_file, dlg)) return;
-        if (result_ptr->shifts.empty()) return;
-        int32_t tsz = *result_tile_size_ptr;
+        if (draft->stale || draft->result.shifts.empty()) return;
+        int32_t tsz = draft->settings.align_tile_size;
         int32_t tile_idx = tsz > 0 ? static_cast<int32_t>(sp_result_tile->value()) : 0;
-        ResolvedAlignment resolved = sliceAlignmentTile(result_ptr->shifts, tsz, h.num_samples,
+        ResolvedAlignment resolved = sliceAlignmentTile(draft->result.shifts, tsz, h.num_samples,
                                                           tile_idx, 0, h.num_samples);
         int32_t num_tr = static_cast<int32_t>(std::count_if(
             resolved.shifts.begin(), resolved.shifts.end(),
@@ -12000,7 +12000,11 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
         auto* pw  = new PlotWidget(vdlg);
         vl2->addWidget(pw);
 
-        if (!buildAligned(pw)) { vdlg->deleteLater(); return; }
+        if (!buildAlignedTraces(pw, resolved, draft->settings.first_trace,
+                                combo_output->currentIndex(), INT_MAX, dlg)) {
+            vdlg->deleteLater();
+            return;
+        }
 
         pw->resetView();
         vdlg->resize(1100, 500);
@@ -12009,44 +12013,16 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
 
     connect(btn_apply, &QPushButton::clicked, dlg, [=]() {
         if (!returnToFile(dlg_file, dlg)) return;
-        if (result_ptr->shifts.empty()) return;
-        const int32_t tsz = *result_tile_size_ptr;
-        // The tile applied is whatever the current result was actually
-        // produced with (result_tile_size_ptr), not sp_tile_size's live
-        // value — the user may have changed Tile size after Running without
-        // Running again, in which case result_ptr->shifts is still shaped
-        // for the old tile_size and must be resolved accordingly.
-        const int32_t apply_tile_idx = tsz > 0 ? static_cast<int32_t>(sp_result_tile->value()) : 0;
+        if (draft->stale || draft->result.shifts.empty()) return;
+        ChainStep settings = draft->settings;
+        settings.output_mode = combo_output->currentIndex();
+        settings.align_preview_tile = settings.align_tile_size > 0 ? sp_result_tile->value() : 0;
         QString err;
-        if (!computeAndStoreAlignment(result_ptr->shifts,
-                                       static_cast<int32_t>(sp_tr_first->value()),
-                                       combo_output->currentIndex(), tsz, apply_tile_idx, dlg, err))
-            return;   // buildAlignedTraces() already showed the warning, if any
+        if (!computeAndStoreAlignment(draft->result.shifts, settings.first_trace, settings.output_mode,
+                                       settings.align_tile_size, settings.align_preview_tile, dlg, err))
+            return;
 
-        if (onAddToChain) {
-            // Same fields btn_run just used to produce result_ptr->shifts —
-            // captured from the dialog's own widgets rather than duplicated
-            // into a separate blind parameter form, so adding an Align step
-            // to a chain means actually running it against the current view
-            // first, same as using this dialog normally.
-            ChainStep s;
-            s.kind            = ChainStep::Kind::Align;
-            s.align_method    = combo_method->currentIndex();
-            s.first_trace     = static_cast<int32_t>(sp_tr_first->value());
-            s.trace_count     = static_cast<int32_t>(sp_tr_count->value());
-            s.ref_offset      = static_cast<int32_t>(sp_ref->value()) - s.first_trace;
-            s.ref_count       = static_cast<int32_t>(sp_ref_count->value());
-            s.ref_first       = static_cast<int64_t>(sp_ref_first->value());
-            s.ref_len         = static_cast<int64_t>(sp_ref_len->value());
-            s.search_half     = static_cast<int32_t>(sp_search->value());
-            s.peak_use_abs    = (combo_peak->currentIndex() == 0);
-            s.discard_enabled = chk_discard->isChecked();
-            s.min_corr        = sp_min_corr->value();
-            s.output_mode     = combo_output->currentIndex();
-            s.align_tile_size    = tsz;
-            s.align_preview_tile = apply_tile_idx;
-            onAddToChain(s);
-        }
+        if (onAddToChain) onAddToChain(settings);
         dlg->accept();
     });
 
@@ -12504,10 +12480,10 @@ void MainWindow::onChainEditor() {
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     auto* vl = new QVBoxLayout(dlg);
 
-    vl->addWidget(new QLabel(
-        "A saved, ordered sequence of steps — build it once, then Run it "
-        "(or save it and load it back later) instead of redoing the same "
-        "clicks by hand every time."));
+    auto* lbl_workflow = new QLabel(
+        "Run executes these steps on the active dataset. Save Workflow writes the step settings as JSON.");
+    lbl_workflow->setWordWrap(true);
+    vl->addWidget(lbl_workflow);
 
     auto* list = new QListWidget;
     vl->addWidget(list, 1);
@@ -12594,6 +12570,9 @@ void MainWindow::onChainEditor() {
         // very chain computes it), so this can't reflect or sync against
         // *current* alignment state the way the interactive export dialogs'
         // checkbox does — it just controls what happens when this step runs.
+        auto* lbl_processing = new QLabel("Export uses the pipeline active when this step runs.");
+        lbl_processing->setWordWrap(true);
+        fl->addRow(lbl_processing);
         auto* chk_align = new QCheckBox("Apply alignment shifts (if any) when this step runs");
         chk_align->setChecked(true);
         chk_align->setToolTip("If the dataset has a stored alignment when this step "
@@ -12698,7 +12677,7 @@ void MainWindow::onChainEditor() {
     };
 
     // ── Run T-test: reuses the real, interactive config dialog (see
-    // showAlignDialog()'s "Apply to Main View + Add to Chain" for why) — its
+    // showAlignDialog()'s "Use Alignment and Add to Chain" for why) — its
     // own "Add to Chain" checkbox captures the parameters and actually runs
     // the t-test, showing the same result tab as the menu action. ─────────
     auto addRunTTestStep = [=]() {
@@ -12713,7 +12692,8 @@ void MainWindow::onChainEditor() {
     auto* btn_up       = new QPushButton("↑");
     auto* btn_down     = new QPushButton("↓");
     auto* btn_load     = new QPushButton("Load…");
-    auto* btn_save     = new QPushButton("Save…");
+    auto* btn_save     = new QPushButton("Save Workflow (JSON)…");
+    btn_save->setToolTip("Save the listed steps for later. Run executes the workflow.");
     auto* btn_run      = new QPushButton("Run");
 
     connect(btn_add_step, &QPushButton::clicked, dlg, [=]() {
@@ -12955,7 +12935,7 @@ void MainWindow::onRunCpa() {
     mem->bind(sp_m, "hypotheses");
     connect(cfg, &QObject::destroyed, cfg, [mem]() { delete mem; });
 
-    // Alignment shifts option — populated by the last "Apply to Main View"
+    // Alignment shifts option — populated by the last "Use Alignment for This Dataset"
     // run. Tiled alignment isn't supported here yet, so it counts as "no
     // alignment" (checkbox off and disabled, with its own tooltip).
     const bool has_alignment  = (activeDs().align_n_samples > 0) && (activeDs().align_tile_size <= 0);
@@ -15097,6 +15077,7 @@ void MainWindow::onExportDataset() {
     // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
     const std::shared_ptr<TrsFile> run_file = activeDs().file;
     const TrsHeader& h = run_file->header();
+    const auto ds_pipeline = clonePipeline(activeDs().pipeline);
 
     // ── Configuration dialog ──────────────────────────────────────────────
     QDialog cfg(this);
@@ -15179,6 +15160,25 @@ void MainWindow::onExportDataset() {
         delete lw->takeItem(row);
     });
 
+    auto rawSampleCount = [&]() {
+        const int64_t remaining = h.num_samples - sp_s_first->value();
+        return sp_s_count->value() == 0 ? remaining : std::min<int64_t>(sp_s_count->value(), remaining);
+    };
+    auto* summary = new QLabel;
+    summary->setTextFormat(Qt::PlainText);
+    summary->setWordWrap(true);
+    vl_cfg->addWidget(summary);
+    const QString pipeline_text = exportPipelineText(ds_pipeline);
+    auto refreshSummary = [&]() {
+        const int count = std::min(sp_count->value(), h.num_traces - sp_first->value());
+        summary->setText(QString("%1\nAlignment: Off · Dataset export writes unshifted samples.\n"
+                                 "%L2 traces × %L3 samples per trace")
+            .arg(pipeline_text).arg(count).arg(processedCountForRaw(ds_pipeline, rawSampleCount())));
+    };
+    for (auto* input : {sp_first, sp_count, sp_s_first, sp_s_count})
+        connect(input, &QSpinBox::valueChanged, &cfg, refreshSummary);
+    refreshSummary();
+
     auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     cfg_bb->button(QDialogButtonBox::Ok)->setText("Export");
     connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, [&]() {
@@ -15198,20 +15198,11 @@ void MainWindow::onExportDataset() {
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
     // ── Resolve parameters ────────────────────────────────────────────────
-    const int32_t first   = sp_first->value();
-    const int32_t count   = sp_count->value();
+    const int32_t first = sp_first->value();
+    const int32_t count = std::min(sp_count->value(), h.num_traces - first);
     const int64_t s_first = sp_s_first->value();
-    const int64_t s_count = sp_s_count->value();
-    const int64_t raw_ns  = (s_count == 0)
-        ? (h.num_samples - s_first)
-        : std::min<int64_t>(s_count, h.num_samples - s_first);
-
-    int64_t eff_ns = raw_ns;
-    // Copies: the progress loop below runs the event loop, where the tab can
-    // be closed or its pipeline edited.
-    const auto ds_pipeline = clonePipeline(activeDs().pipeline);
-    for (const auto& t : ds_pipeline)
-        eff_ns = t->transformedCount(eff_ns);
+    const int64_t raw_ns = rawSampleCount();
+    const int64_t eff_ns = processedCountForRaw(ds_pipeline, raw_ns);
 
     // Memory estimate
     // The trace matrix, and its .npy bytes written into the archive.

@@ -2,7 +2,7 @@
 
 **File → Export → Dataset (NPZ)…**
 
-Writes an NPZ holding the processed trace matrix plus **any number of named label arrays derived from the auxiliary data bytes** — the machine-learning-friendly counterpart to plain NPZ export, which can only dump the raw data block.
+Writes an NPZ holding the pipeline-processed, unshifted trace matrix plus **any number of named label arrays derived from the auxiliary data bytes** — the machine-learning-friendly counterpart to plain NPZ export, which can only dump the raw data block.
 
 Each label is defined by a byte offset, a byte count and an extraction type:
 

@@ -983,6 +983,139 @@ struct GuiTestAccess {
         drv.step([]() { QApplication::processEvents(); return true; });
     }
 
+    // The calculations, stored shifts and exported samples must describe the
+    // same trace IDs even if the configuration is edited between actions.
+    void scenarioAlignmentExport() {
+        const QDir output = QFileInfo(file).dir();
+        const QString csv = output.filePath("alignment-offsets.csv");
+        drv.then([this, csv]() {
+            QFile shift_file(csv);
+            if (!shift_file.open(QIODevice::WriteOnly)) {
+                drv.fail("could not write fixture shifts");
+                return;
+            }
+            shift_file.write("0,3\n1,3\n3,3\n");
+            w.addTransformToPipeline(std::make_shared<ScaleTransform>(2.0f));
+        });
+
+        auto setFile = [](const QString& path) {
+            return [path](QDialog* dialog) {
+                auto* picker = qobject_cast<QFileDialog*>(dialog);
+                if (!picker) return false;
+                auto* name = picker->findChild<QLineEdit*>("fileNameEdit");
+                if (!name) return false;
+                name->setText(path);
+                QMetaObject::invokeMethod(picker, "accept", Qt::QueuedConnection);
+                return true;
+            };
+        };
+        auto hasText = [](QDialog* dialog, const QString& text) {
+            for (auto* label : dialog->findChildren<QLabel*>())
+                if (label->text().contains(text)) return true;
+            return false;
+        };
+
+        drv.onDialog("Align Traces", [](QDialog* d) { return clickButton(d, "Calculate Alignment"); });
+        drv.onDialog("Align Traces", [this, hasText](QDialog* d) {
+            auto* apply = button(d, "Use Alignment for This Dataset");
+            if (!apply || !apply->isVisible()) return false;
+            if (!hasText(d, "Shifts ready") || !w.activeDs().align_shifts.empty())
+                drv.fail("calculated shifts should initially be a draft");
+            QSpinBox* first = nullptr;
+            for (auto* form : d->findChildren<QFormLayout*>()) {
+                for (int row = 0; row < form->rowCount(); ++row) {
+                    auto* label = form->itemAt(row, QFormLayout::LabelRole);
+                    auto* text = label ? qobject_cast<QLabel*>(label->widget()) : nullptr;
+                    if (text && text->text() == "Traces:")
+                        first = form->itemAt(row, QFormLayout::FieldRole)->widget()->findChild<QSpinBox*>();
+                }
+            }
+            if (!first) {
+                drv.fail("missing first trace control");
+                return false;
+            }
+            first->setValue(5);
+            if (apply->isEnabled() || button(d, "Save Shift Table")->isEnabled() ||
+                !hasText(d, "Inputs changed"))
+                drv.fail("editing the trace range must invalidate the calculated shifts");
+            return clickButton(d, "Load Shifts from File");
+        });
+        drv.onDialog("Load alignment shifts", setFile(csv));
+        drv.onDialog("Align Traces", [this, hasText](QDialog* d) {
+            auto* apply = button(d, "Use Alignment for This Dataset");
+            if (!apply || !apply->isEnabled()) return false;
+            if (!hasText(d, "Shifts ready") || !w.activeDs().align_shifts.empty())
+                drv.fail("loaded shifts should initially be a draft");
+            clickLater(apply);
+            return true;
+        });
+        drv.then([this]() { w.onAlignTraces(); });
+        drv.step([this]() {
+            return drv.dialogsAnswered() && w.activeDs().align_shifts.size() == 4;
+        });
+        drv.then([this]() {
+            if (w.activeDs().align_first_trace != 0 || !w.lbl_align_state_->text().contains("active"))
+                drv.fail("applying the CSV should keep its original trace IDs");
+            w.onApplyTraces();
+            if (!w.lbl_view_state_->text().contains("Live") || w.activeDs().align_shifts.size() != 4)
+                drv.fail("returning to the live plot must retain the active shifts");
+        });
+
+        for (bool aligned : {true, false}) {
+            const QString out = output.filePath(aligned ? "aligned-export.npz" : "unshifted-export.npz");
+            drv.then([out]() { QFile::remove(out); });
+            drv.onDialog("Export as NPZ", [this, aligned, hasText](QDialog* d) {
+                auto* use_alignment = qobject_cast<QCheckBox*>(button(d, "Apply active trace alignment"));
+                if (!use_alignment || !use_alignment->isChecked()) {
+                    drv.fail("active shifts should default on");
+                    return clickOk(d);
+                }
+                if (!hasText(d, "Pipeline: Scale") || !hasText(d, "Alignment: On") || !hasText(d, "1 skipped"))
+                    drv.fail("export should summarize the processing and skipped trace before saving");
+                if (aligned) {
+                    auto* crop = qobject_cast<QCheckBox*>(button(d, "Crop to common range"));
+                    if (crop) crop->setChecked(true);
+                    else drv.fail("missing crop option");
+                    if (!hasText(d, "crop to common range")) drv.fail("crop choice missing from summary");
+                } else {
+                    use_alignment->setChecked(false);
+                    if (!hasText(d, "Alignment: Off") || hasText(d, "skipped"))
+                        drv.fail("export summary did not update after turning shifts off");
+                }
+                return clickOk(d);
+            });
+            drv.onDialog("Export traces as NPZ", setFile(out));
+            drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
+            drv.then([this]() { w.onExportNpz(); });
+            drv.step([this]() { return drv.dialogsAnswered(); });
+            drv.then([this, aligned, out]() {
+                const auto source = w.activeDs().file;
+                const int before = tabs();
+                w.openNpyTraces(out);
+                if (tabs() != before + 1) {
+                    drv.fail("could not reopen exported NPZ");
+                    return;
+                }
+                const auto exported = w.datasets_.back().file;
+                const auto& h = exported->header();
+                if (h.num_traces != (aligned ? 3 : 4) || h.num_samples != (aligned ? 3997 : 4000) ||
+                    exported->readSample(0, 100) != 2 * source->readSample(0, aligned ? 103 : 100))
+                    drv.fail("exported shape or samples differ from the selected processing");
+                w.closeDatasetAt(tabs() - 1);
+            });
+        }
+        drv.onDialog("Export Dataset — configuration", [this, hasText](QDialog* d) {
+            if (!hasText(d, "Pipeline: Scale") || !hasText(d, "Dataset export writes unshifted samples"))
+                drv.fail("Dataset export must disclose that it writes unshifted samples");
+            QMetaObject::invokeMethod(d, "reject", Qt::QueuedConnection);
+            return true;
+        });
+        drv.then([this]() { w.onExportDataset(); });
+        drv.step([this]() { return drv.dialogsAnswered(); });
+        closeAllTabs();
+        openTestFile();
+    }
+
     void scenarioSnapshots() {
         useFileTab();
         drv.then([this]() {
@@ -1176,6 +1309,7 @@ int main(int argc, char** argv) {
             else if (scenario == "cpa_top_curves") t.scenarioCpaTopCurves();
             else if (scenario == "plot_whole_trace") t.scenarioPlotWholeTrace();
             else if (scenario == "export_npz")   t.scenarioExportNpz();
+            else if (scenario == "alignment_export") t.scenarioAlignmentExport();
             else if (scenario == "npy_labels")   t.scenarioNpyLabels();
             else if (scenario == "combined_npy") t.scenarioCombinedNpy();
             else if (scenario == "snapshots")    t.scenarioSnapshots();

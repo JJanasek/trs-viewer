@@ -78,7 +78,7 @@ struct Dataset {
     // above plot_widget when this tab holds a derived result.
     QWidget*             extra_toolbar      = nullptr;
 
-    // Alignment state (populated by "Apply to Main View" or drag-align)
+    // Alignment state (populated by "Use Alignment for This Dataset" or drag-align)
     std::vector<int32_t> align_shifts;
     int32_t              align_first_trace  = 0;
     int64_t              align_first_sample = 0;
@@ -184,6 +184,9 @@ public:
     // free functions.
     static QString recentDir(const QString& key);
     static void    updateRecentDir(const QString& key, const QString& file_path);
+
+signals:
+    void pipelineListChanged();
 
 protected:
     // Drop .trs/.npy/.npz files anywhere on the window to open them.
@@ -384,38 +387,23 @@ private:
     // behind the onAlignTraces() slot. Split out so the Chain Editor's
     // "Align Traces…" add-step action can open the very same interactive
     // dialog (drag-on-plot region, Run, results table) instead of a blind
-    // parameter form: pass a non-null onAddToChain and "Apply to Main View"
+    // parameter form: pass a non-null onAddToChain and "Use Alignment for This Dataset"
     // additionally captures its just-used parameters into a ChainStep and
     // hands it to the callback, on top of its normal behavior. Passing
     // nullptr (the plain onAlignTraces() case) leaves that button unchanged.
     void showAlignDialog(std::function<void(const ChainStep&)> onAddToChain = nullptr);
 
-    // Reads `shifts` into `count` (up to `max_display`) baked, aligned
-    // traces on `pw` — raw sample window per shifts[i]/output_mode
-    // (0=avg-pad,1=zero-pad,2=crop), pipeline applied same as the rest of
-    // the app. base_sample/window_len (default 0/0, meaning "the whole
-    // trace") bound both the output window and the raw read: 0 for
-    // window_len means h.num_samples, otherwise the read is clamped to
-    // [base_sample, base_sample+window_len) instead of the whole file — so
-    // a tile's own bounds, passed by a tiled caller, stop a large shift from
-    // pulling in a neighboring tile's samples. "Crop to common range"
-    // (output_mode==2) is only honored when base_sample==0 and
-    // window_len==h.num_samples (untiled); a tiled caller requesting it
-    // silently falls back to the tile's own window instead. Shared by Align
-    // Traces' "Show in New Window"/"Apply to Main View" and the Chain
-    // "Align" step. Returns false (and shows a warning on msg_parent) if
-    // crop mode leaves no common range, or the user declines a
-    // large-allocation warning.
-    bool buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& shifts,
-                             int32_t first_tr, int output_mode, int max_display,
-                             QWidget* msg_parent,
-                             int64_t base_sample = 0, int64_t window_len = 0);
+    // Build an aligned preview using the resolved shifts and source window.
+    // On success, alignment's window reflects any applied edge crop.
+    bool buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment,
+                            int32_t first_tr, int output_mode, int max_display,
+                            QWidget* msg_parent, bool replace_main_plot = false);
 
     // Commits an already-computed, possibly tile-flattened shifts vector as
     // the active dataset's alignment (saveSnapshot + align_first_trace/
     // align_shifts/align_tile_size/align_baked_tile) and bakes a
     // NUM_COLORS-trace preview of tile_idx into the main plot — exactly what
-    // Align Traces' "Apply to Main View" button does, factored out so the
+    // Align Traces' "Use Alignment for This Dataset" button does, factored out so the
     // Chain "Align" step can reuse it after running alignByPeak/alignByXCorr
     // (or runTiledAlignment) itself. tile_size==0/tile_idx==0 is the untiled
     // case (today's exact behavior). Returns false (with err set) if
