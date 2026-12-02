@@ -122,6 +122,13 @@ bool scoreVariable(const ClassStats& st, size_t v, PoiMethod m, int min_count,
     return true;
 }
 
+void keepRange(std::vector<float>& score, int64_t lo, int64_t hi) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const int64_t n = static_cast<int64_t>(score.size());
+    for (int64_t i = 0; i < std::min(lo, n); i++) score[static_cast<size_t>(i)] = nan;
+    for (int64_t i = std::max<int64_t>(hi, 0); i < n; i++) score[static_cast<size_t>(i)] = nan;
+}
+
 std::vector<int32_t> topK(const std::vector<float>& score, int k, int min_dist) {
     // NaN or ±inf scores (a constant sample, too few traces) never win.
     auto key = [&](int32_t i) {

@@ -404,6 +404,136 @@ TEST(TaRun, ProfileAndAttackACapture) {
     EXPECT_FALSE(ta::runAttack(a, rs, {}, [](const std::string&) {}, err));
 }
 
+// Each target in its own window: two bytes leaking in different places
+// (bits of key[0] at 100, of key[1] at 300) are both found, where one
+// --window around either leak finds only that one.
+TEST(TaRun, TargetsInTheirOwnWindows) {
+    QTemporaryDir dir;
+    const QString cap = dir.filePath("run");
+    QDir().mkpath(cap);
+    const int n = 1200, ns = 400;
+    std::mt19937 rng(5);
+    std::normal_distribution<float> noise(0, 1);
+    std::vector<int16_t> x(static_cast<size_t>(n) * ns);
+    std::vector<uint8_t> key(static_cast<size_t>(n) * 2);
+    for (int t = 0; t < n; t++) {
+        for (int b = 0; b < 2; b++) key[static_cast<size_t>(t) * 2 + b] = static_cast<uint8_t>(rng());
+        for (int s = 0; s < ns; s++) {
+            float v = 100 * noise(rng);
+            if (s == 100) v += 150 * (key[static_cast<size_t>(t) * 2] & 1);
+            if (s == 300) v += 150 * (key[static_cast<size_t>(t) * 2 + 1] & 1);
+            x[static_cast<size_t>(t) * ns + s] = static_cast<int16_t>(v);
+        }
+    }
+    {
+        const auto bytes = buildNpyBytes("<i2", n, ns, x.data(), x.size() * 2);
+        QFile f(cap + "/traces.npy");
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()));
+    }
+    QString qerr;
+    ASSERT_TRUE(saveNpz(cap + "/labels.npz", {{"key.npy", buildNpyBytes("|u1", n, 2, key.data(), key.size())}}, qerr));
+
+    ta::RunSettings rs;
+    rs.threads = 2;
+    rs.mem = int64_t(256) << 20;
+    std::string err;
+    const auto quiet = [](const std::string&) {};
+    // Accuracy of bit 0 (variable 0) and bit 8 (variable 8) on traces 900:.
+    auto accuracy = [&](const std::string& model, double& b0, double& b8) {
+        ta::AttackStep a;
+        a.data.files = {cap.toStdString()};
+        a.data.traces = "900:";
+        a.model = model;
+        a.out = dir.filePath("post.npz").toStdString();
+        ASSERT_TRUE(ta::runAttack(a, rs, {}, quiet, err)) << err;
+        ta::NpzFile post;
+        ASSERT_TRUE(ta::readNpz(a.out, post, err)) << err;
+        std::vector<double> logp;
+        std::vector<int64_t> truth, sh, sh2;
+        ASSERT_TRUE(ta::getArray(post, "logp", logp, sh, err)) << err;
+        ASSERT_TRUE(ta::getArray(post, "truth", truth, sh2, err)) << err;
+        ASSERT_EQ(sh, (std::vector<int64_t>{300, 16, 2}));
+        int ok0 = 0, ok8 = 0;
+        for (int t = 0; t < 300; t++) {
+            for (int v : {0, 8}) {
+                const double* l = logp.data() + (static_cast<size_t>(t) * 16 + v) * 2;
+                const bool ok = (l[1] > l[0]) == (truth[static_cast<size_t>(t) * 16 + v] == 1);
+                (v ? ok8 : ok0) += ok;
+            }
+        }
+        b0 = ok0 / 300.0;
+        b8 = ok8 / 300.0;
+    };
+
+    ta::ProfileStep p;
+    p.data.files = {cap.toStdString()};
+    p.data.traces = "0:900";
+    p.data.window = "40:";
+    p.k = 3;
+    p.min_dist = 2;
+    p.model = dir.filePath("m.npz").toStdString();
+    // key[0] relative to the --window start (40 + 10 = 50), key[1] from the trace start
+    p.targets = {"key[0]:bits@+10:+110", "key[1]:bits@250:350"};
+    ASSERT_TRUE(ta::runProfile(p, rs, {}, quiet, err)) << err;
+    ta::ModelFile m;
+    ASSERT_TRUE(ta::loadModel(p.model, m, err)) << err;
+    ASSERT_EQ(m.vars.size(), 16u);
+    // the model reads the hull 50:350; each variable's points lie in its own window
+    EXPECT_EQ(m.meta.value("first_sample").toDouble(), 50);
+    EXPECT_EQ(m.meta.value("raw_ns").toDouble(), 300);
+    for (size_t v = 0; v < 16; v++)
+        for (int32_t q : m.templates[v].pois) {
+            if (v < 8) { EXPECT_GE(q, 0); EXPECT_LT(q, 100); }
+            else { EXPECT_GE(q, 200); EXPECT_LT(q, 300); }
+        }
+    EXPECT_EQ(m.templates[0].pois[0], 50);    // raw 100
+    EXPECT_EQ(m.templates[8].pois[0], 250);   // raw 300
+    double b0 = 0, b8 = 0;
+    accuracy(p.model, b0, b8);
+    EXPECT_GT(b0, 0.7);
+    EXPECT_GT(b8, 0.7);
+
+    // One --window around key[0]'s leak: key[1] reads chance.
+    p.targets = {"key[0]:bits", "key[1]:bits"};
+    p.data.window = "50:150";
+    ASSERT_TRUE(ta::runProfile(p, rs, {}, quiet, err)) << err;
+    accuracy(p.model, b0, b8);
+    EXPECT_GT(b0, 0.7);
+    EXPECT_LT(b8, 0.62);
+
+    // A target without a window keeps --window; the hull covers both.
+    p.data.window = "50:150";
+    p.targets = {"key[0]:bits", "key[1]:bits@+200:+300"};
+    ASSERT_TRUE(ta::runProfile(p, rs, {}, quiet, err)) << err;
+    accuracy(p.model, b0, b8);
+    EXPECT_GT(b0, 0.7);
+    EXPECT_GT(b8, 0.7);
+
+    // ta poi restricts its points the same way.
+    ta::PoiStep ps;
+    ps.data = p.data;
+    ps.targets = {"key[0]:bits@+150:+250", "key[1]:bits"};
+    ps.k = 2;
+    ps.out = dir.filePath("poi.npz").toStdString();
+    ASSERT_TRUE(ta::runPoi(ps, rs, {}, quiet, err)) << err;
+    ta::NpzFile pf;
+    ASSERT_TRUE(ta::readNpz(ps.out, pf, err)) << err;
+    std::vector<int64_t> top, sh;
+    ASSERT_TRUE(ta::getArray(pf, "pois_snr", top, sh, err)) << err;
+    ASSERT_EQ(sh[0], 16);
+    for (int64_t v = 0; v < 8; v++)
+        for (int64_t j = 0; j < sh[1]; j++) {
+            const int64_t q = top[static_cast<size_t>(v * sh[1] + j)];
+            if (q >= 0) { EXPECT_GE(q, 150); EXPECT_LT(q, 250); }
+        }
+
+    // Errors: a window past the traces' end.
+    p.targets = {"key[0]:bits@+300:+400"};
+    EXPECT_FALSE(ta::runProfile(p, rs, {}, quiet, err));
+    EXPECT_NE(err.find("after the end of the traces"), std::string::npos) << err;
+}
+
 namespace {
 
 // A masked-style leak: two samples a·m and (2b−1)·a·m + noise. The class

@@ -396,6 +396,35 @@ TEST(TaScan, RunsOnACapture) {
     s.k = 0;
     s.out = full_out;
 
+    // Targets in their own windows: a variable is fitted only on tiles inside
+    // its window (key[0] in raw 40:100, key[1] in raw 100:200; the hull 40:200).
+    s.targets = {"key[0]:bits@+0:+60", "key[1]:bits@100:200"};
+    s.tiles = {10};
+    s.out = dir.filePath("scan_own.npz").toStdString();
+    ASSERT_TRUE(ta::runScan(s, rs, {}, [](const std::string&) {}, err)) << err;
+    ta::NpzFile fo;
+    ASSERT_TRUE(ta::readNpz(s.out, fo, err)) << err;
+    std::vector<int64_t> starts_o;
+    std::vector<double> pio, nullo;
+    ASSERT_TRUE(ta::getArray(fo, "starts_10", starts_o, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(fo, "pi_10", pio, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(fo, "null_pi_10", nullo, sh, err)) << err;
+    const int64_t To = static_cast<int64_t>(starts_o.size());
+    ASSERT_EQ(sh, (std::vector<int64_t>{16, To}));
+    for (int64_t vv = 0; vv < 16; vv++)
+        for (int64_t t = 0; t < To; t++) {
+            const int64_t s0 = starts_o[static_cast<size_t>(t)];
+            const bool inside = vv < 8 ? s0 + 10 <= 60 : s0 >= 60;
+            EXPECT_EQ(std::isfinite(pio[static_cast<size_t>(vv * To + t)]), inside) << vv << " " << s0;
+            EXPECT_EQ(std::isfinite(nullo[static_cast<size_t>(vv * To + t)]), inside) << vv << " " << s0;
+        }
+    const auto row_o = pio.begin() + 10 * To;   // key.b10 leaks at raw 120 = hull position 80
+    const auto best_o = std::max_element(row_o, row_o + To, [](double a, double b) {
+        return (std::isfinite(a) ? a : -1e9) < (std::isfinite(b) ? b : -1e9); }) - row_o;
+    EXPECT_TRUE(starts_o[static_cast<size_t>(best_o)] == 75 || starts_o[static_cast<size_t>(best_o)] == 80);
+    s.targets = {"key[1]:bits"};
+    s.out = full_out;
+
     s.tiles = {500};
     EXPECT_FALSE(ta::runScan(s, rs, {}, [](const std::string&) {}, err));
     EXPECT_NE(err.find("longer than the window"), std::string::npos);

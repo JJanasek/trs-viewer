@@ -87,7 +87,8 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
 #endif
     if (step.targets.empty()) { err = "Give at least one --target."; return false; }
     Dataset ds;
-    if (!openDataset(step.data, ds, err)) return false;
+    std::vector<std::pair<int64_t, int64_t>> range;   // per target: its window in the dataset
+    if (!openDatasetFor(step.data, step.targets, ds, range, err)) return false;
     const int64_t budget = memBudget(rs);
     if (!labelsFit(step.targets, ds, budget, err)) return false;
     VariableSet vs;
@@ -153,6 +154,8 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
                 err = vs.vars[v].name + ": " + err;
                 return false;
             }
+            const auto& r = range[static_cast<size_t>(vs.vars[v].spec)];
+            keepRange(s, r.first, r.second);
             const auto top = topK(s, step.k, step.min_dist);
             std::copy(top.begin(), top.end(), pois.begin() + static_cast<int64_t>(v) * step.k);
             best[v] = top.empty() ? 0.0f : s[static_cast<size_t>(top[0])];
@@ -223,7 +226,8 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     if (step.targets.empty()) { err = "Give at least one --target."; return false; }
     if (step.model.empty()) { err = "Give --model, the file to write."; return false; }
     Dataset ds;
-    if (!openDataset(step.data, ds, err)) return false;
+    std::vector<std::pair<int64_t, int64_t>> range;   // per target: its window in the dataset
+    if (!openDatasetFor(step.data, step.targets, ds, range, err)) return false;
     const int64_t budget = memBudget(rs);
     if (!labelsFit(step.targets, ds, budget, err)) return false;
     VariableSet vs;
@@ -269,7 +273,12 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         if (!accumulateLinear(ds, vs, st, budget - need,
                               [&](int64_t d, int64_t t) { return !progress || progress("pass 1 (regression)", d, t); }, drops, err))
             return false;
-        for (size_t v = 0; v < V; v++) pois[v] = topK(st.r2(v), step.k, step.min_dist);
+        for (size_t v = 0; v < V; v++) {
+            std::vector<float> r2 = st.r2(v);
+            const auto& r = range[static_cast<size_t>(vs.vars[v].spec)];
+            keepRange(r2, r.first, r.second);
+            pois[v] = topK(r2, step.k, step.min_dist);
+        }
     } else {
         const int64_t need = ClassStats::bytes(vs.vars, ds.L);
         log("profiling on " + std::to_string(n) + " traces, " + std::to_string(ds.L) + " samples, "
@@ -296,6 +305,8 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
                 err = vs.vars[v].name + ": " + err;
                 return false;
             }
+            const auto& r = range[static_cast<size_t>(vs.vars[v].spec)];
+            keepRange(s, r.first, r.second);
             pois[v] = topK(s, P, step.min_dist);
         }
         if (auto_pre_k) log("pre-k (points before " + std::string(reduceName(step.fit.reduce)) + "): " + std::to_string(auto_pre_k));
@@ -978,7 +989,8 @@ bool runCrossfit(const CrossfitStep& step, const RunSettings& rs, const Progress
     std::vector<int32_t> all;
     {
         Dataset ds;
-        if (!openDataset(step.profile.data, ds, err)) return false;
+        std::vector<std::pair<int64_t, int64_t>> range;
+        if (!openDatasetFor(step.profile.data, step.profile.targets, ds, range, err)) return false;
         all = ds.traces;
     }
     const int64_t n = static_cast<int64_t>(all.size());

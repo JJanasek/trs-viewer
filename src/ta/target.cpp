@@ -45,9 +45,38 @@ ClassScript& classScript() {
 
 void setClassScript(ClassScript fn) { classScript() = std::move(fn); }
 
-bool parseTargetSpec(const std::string& text, TargetSpec& out, std::string& err) {
+bool splitTargetWindow(const std::string& text, std::string& spec, TargetWindow& w, std::string& err) {
+    w = TargetWindow{};
+    spec = text;
+    const auto at = text.rfind('@');
+    if (at == std::string::npos) return true;
+    const std::string win = text.substr(at + 1);
+    const auto colon = win.find(':');
+    auto side = [](std::string part, bool& plus, int64_t& v) {
+        plus = !part.empty() && part[0] == '+';
+        if (plus) part.erase(0, 1);
+        return toInt(part, v) && v >= 0;
+    };
+    bool plus_lo = false, plus_hi = false;
+    if (colon == std::string::npos || !side(win.substr(0, colon), plus_lo, w.lo) || !side(win.substr(colon + 1), plus_hi, w.hi)
+        || plus_lo != plus_hi || w.hi <= w.lo) {
+        err = "target '" + text + "': its window is @+A:+B (raw samples after the --window start) or @A:B "
+              "(from the trace start), with A < B";
+        return false;
+    }
+    w.given = true;
+    w.relative = plus_lo;
+    spec = text.substr(0, at);
+    return true;
+}
+
+bool parseTargetSpec(const std::string& full, TargetSpec& out, std::string& err) {
     out = TargetSpec{};
-    out.text = text;
+    std::string text;
+    TargetWindow w;
+    if (!splitTargetWindow(full, text, w, err)) return false;
+    out.window = w;
+    out.text = full;
     if (text.rfind("python:", 0) == 0) {
         out.kind = Kind::Python;
         out.source = "python";

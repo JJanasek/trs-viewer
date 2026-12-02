@@ -85,6 +85,33 @@ TEST(TaTarget, SpecsParse) {
         EXPECT_FALSE(ta::parseTargetSpec(bad, s, err)) << bad;
 }
 
+// TARGET@+A:+B: the target's own window, relative to the --window start;
+// @A:B from the trace start.
+TEST(TaTarget, OwnWindowsParse) {
+    ta::TargetSpec s;
+    std::string err;
+    ASSERT_TRUE(ta::parseTargetSpec("s_prep[16]:bits@+36000:+104000", s, err)) << err;
+    EXPECT_EQ(s.source, "s_prep");
+    EXPECT_EQ(s.kind, ta::Kind::Bits);
+    EXPECT_TRUE(s.window.given);
+    EXPECT_TRUE(s.window.relative);
+    EXPECT_EQ(s.window.lo, 36000);
+    EXPECT_EQ(s.window.hi, 104000);
+    EXPECT_EQ(s.text, "s_prep[16]:bits@+36000:+104000");
+    ASSERT_TRUE(ta::parseTargetSpec("lam[0:4]:hw32@100:250", s, err)) << err;
+    EXPECT_FALSE(s.window.relative);
+    EXPECT_EQ(s.sel_hi, 4);
+    EXPECT_EQ(s.window.lo, 100);
+    ASSERT_TRUE(ta::parseTargetSpec("python:my@dir/cls.py@+0:+10", s, err)) << err;
+    EXPECT_EQ(s.script, "my@dir/cls.py");
+    EXPECT_TRUE(s.window.given);
+    ASSERT_TRUE(ta::parseTargetSpec("lam:bits", s, err)) << err;
+    EXPECT_FALSE(s.window.given);
+    for (const char* bad : {"lam:bits@", "lam:bits@+5", "lam:bits@+5:10", "lam:bits@10:5", "lam:bits@5:5",
+                            "lam:bits@-5:10", "lam:bits@+a:+b"})
+        EXPECT_FALSE(ta::parseTargetSpec(bad, s, err)) << bad;
+}
+
 TEST(TaTarget, BitNumberingMatchesLittleEndianWords) {
     Synthetic s(4);
     ta::VariableSet vs;

@@ -42,6 +42,35 @@ same passes over the traces.
 - **Names:** two targets that give a variable the same name are an error.
 - **Words:** `hw32`/`hw16` selections must start on a word boundary.
 
+### A window per target
+
+Targets that leak in different parts of the trace each take their own
+window, appended to the spec:
+
+```bash
+trs-cli ta profile --data capture/ --window 0:500000 \
+    --target 's_prep[16]:bits@+36000:+104000' \
+    --target 'itoh[16]:bits@+356000:+425000' ...
+```
+
+- `@+A:+B` counts raw samples from the `--window` start; `@A:B` (no `+`)
+  from the trace start. A target without `@` keeps `--window`.
+- The traces are read once, over the smallest range that covers every
+  target's window; each variable's points (`poi`, `profile`) or tiles
+  (`scan`) are only taken inside its own window. In `ta poi` output, scores
+  outside it are NaN.
+- The model records that covering range as its window, so `attack` and
+  `crossfit` need nothing more.
+- The window may end past `--window`, but not past the traces' end.
+- Only with a pipeline that keeps the number of samples (filters, shifts),
+  since the windows are given in raw samples.
+
+With one `--window` for both targets above, the second one gets the first
+one's points and reads chance. A typical sequence: `scan` finds the leaking
+regions, each becomes its target's window, and `profile` or `crossfit` picks
+the top-k points inside it. A list of windows per iteration is easier to
+write with a short script that generates the options than as an option.
+
 A Python target is a script with `get_classes(labels)`:
 - `labels` is a dict of NumPy arrays by label name; for example,
   `labels["lam"]` is `(n, 32)` `uint8`.
@@ -239,6 +268,8 @@ trs-cli ta scan --data capture/ --require ok --target 'lam:hw' \
   second-order leakage between any two of its samples; this keeps a band of
   the covariance per class, so its memory grows with the number of classes. Rare classes, such as the extreme HW values of
   a 32-bit word, need `--min-class-count` around 20.
+- **Target windows:** a target with its own window (`lam[0]:hw@+1000:+3000`)
+  is only fitted on the tiles inside it; its other tiles are NaN.
 
 The traces are read in blocks, never per tile. With `--k 0`, one pass over
 the fit traces gives the class means and the covariance of every pair of
@@ -302,9 +333,9 @@ are counted and reported per reason, in every command.
 
 ## Not yet
 
-- **Per-variable windows:** several regions, each with its own shifts (one
+- **Per-target shifts:** each target window with its own shifts (one
   pattern per region). For now one `--shifts` (a CSV or `FILE#pattern`) for
-  all variables.
+  all targets.
 - **Accumulating over traces for a fixed key:** rank vs. number of traces.
 - **Masked or conditional templates.**
 - **Whole-word enumeration** of a linear model over 2^32 values, like

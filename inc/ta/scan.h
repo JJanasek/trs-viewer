@@ -58,6 +58,10 @@ public:
     // Template inputs per tile: the tile's width, or k.
     int64_t points() const;
 
+    // Each variable's own part of the window [lo, hi) (a target's window):
+    // only tiles inside it are fitted. Default: the whole window.
+    void setRanges(const std::vector<std::pair<int64_t, int64_t>>& per_variable);
+
     // Pass 1, fit traces: nb rows of L samples, their classes (nb × vars)
     // and, with the control, the shuffled classes.
     void addFit(const float* x, int64_t nb, const uint16_t* classes, const uint16_t* null_classes);
@@ -90,6 +94,7 @@ public:
 
 private:
     size_t slot(int kind, int64_t t, size_t v) const;
+    bool inRange(int64_t t, size_t v) const;
     const ClassStats& stats(int kind) const { return kind ? null_ : real_; }
     PoiGram::Var bandGram(int kind, int64_t t, size_t v) const;
     double* classBand(int kind, size_t v, int32_t c);
@@ -122,6 +127,7 @@ private:
     bool have_shift_ = false;
     // k > 0: points per kind × tile × variable (window indices).
     std::vector<std::vector<int32_t>> pois_;
+    std::vector<std::pair<int64_t, int64_t>> ranges_;   // per variable; empty = the whole window
     int64_t t0_ = 0, t1_ = 0;                          // the batch
     std::vector<std::unique_ptr<PoiGram>> grams_;      // k > 0: per batch tile × kind
     std::vector<Fitted> fits_;                         // per batch tile × kind × variable

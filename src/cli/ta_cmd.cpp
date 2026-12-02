@@ -35,6 +35,8 @@ const char* kTaUsage =
     "         --shifts shifts.csv\n"
     "targets: --target SPEC (repeatable): lam:bits  lam[3]:byte  lam[0]:low4  lam:hw\n"
     "         lam[0:4]:hw32  x:hw16  inputs[0:256]:value[-3328..3328]  data[0]:byte\n"
+    "         SPEC@+A:+B  its own window, raw samples from the --window start (@A:B: from\n"
+    "         the trace start); the traces are read over all targets' windows\n"
     "poi:     --method snr,sosd,sost,t,corr,f  --k 20  --min-dist 1  --min-class-count 2\n"
     "         --out poi.npz  --stats-out stats.npz  --stats-in stats.npz (merge)\n"
     "profile: --poi snr|sosd|sost|t|corr|f  --k 20  --min-dist 1  --reduce samples|pca|lda\n"

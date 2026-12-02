@@ -16,7 +16,7 @@ trs-cli ta --help
 |---|---|
 | `--data PATH` (repeatable, or positional) | trace file, capture folder, `.trslist`; several are one set |
 | `--traces A:B` | trace numbers A to B−1 of the file (either side optional, negative counts from the end), before `--require` and `--shifts` leave any out — so the same `--traces` picks the same traces whatever the filters |
-| `--window A:B` | raw samples to use |
+| `--window A:B` | raw samples to use (a target can have its own: `--target 'lam:bits@+100:+900'`, see [Targets](features/template-attack.md#a-window-per-target)) |
 | `--shuffle SEED` | shuffle the traces (the same on every machine) before `--traces` |
 | `--split-file idx.npy` | exactly these trace numbers (e.g. a NumPy split) |
 | `--require LABEL` | leave out traces where the label is 0 (e.g. `ok`) |

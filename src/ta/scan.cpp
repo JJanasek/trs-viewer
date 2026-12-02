@@ -95,6 +95,24 @@ size_t TileScanner::slot(int kind, int64_t t, size_t v) const {
     return (static_cast<size_t>(kind) * starts_.size() + static_cast<size_t>(t)) * vars_.size() + v;
 }
 
+void TileScanner::setRanges(const std::vector<std::pair<int64_t, int64_t>>& per_variable) {
+    ranges_ = per_variable;
+    const int kinds = with_null_ ? 2 : 1;
+    for (size_t v = 0; v < vars_.size() && v < ranges_.size(); v++) {
+        bool any = false;
+        for (int64_t t = 0; t < tiles() && !any; t++) any = inRange(t, v);
+        if (!any)
+            for (int k = 0; k < kinds; k++)
+                failure_[static_cast<size_t>(k) * vars_.size() + v] = "no tile fits inside its window";
+    }
+}
+
+bool TileScanner::inRange(int64_t t, size_t v) const {
+    if (v >= ranges_.size()) return true;
+    const int64_t s0 = starts_[static_cast<size_t>(t)];
+    return s0 >= ranges_[v].first && s0 + tc_.tile <= ranges_[v].second;
+}
+
 bool TileScanner::fitted(int kind, int64_t t, size_t v) const { return fitted_[slot(kind, t, v)] != 0; }
 
 const std::string& TileScanner::failure(int kind, size_t v) const { return failure_[static_cast<size_t>(kind) * vars_.size() + v]; }
@@ -189,6 +207,7 @@ bool TileScanner::choosePoints(std::string& err) {
             }
             #pragma omp parallel for schedule(static)
             for (int64_t t = 0; t < tiles(); t++) {
+                if (!inRange(t, v)) continue;
                 const int64_t s0 = starts_[static_cast<size_t>(t)];
                 const std::vector<float> part(score.begin() + s0, score.begin() + s0 + tc_.tile);
                 std::vector<int32_t> p = topK(part, tc_.k, tc_.min_dist);
@@ -291,6 +310,7 @@ bool TileScanner::fit(const std::function<bool(int64_t, int64_t)>& progress, std
         for (int64_t t = a; t < b; t++)
             for (int k = 0; k < kinds; k++)
                 for (size_t v = 0; v < V; v++) {
+                    if (!inRange(t, v)) continue;
                     PoiGram::Var g;
                     std::vector<int32_t> pois;
                     Template tm;
@@ -414,11 +434,14 @@ bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progre
     if (step.targets.empty()) { err = "Give at least one --target."; return false; }
     if (step.tiles.empty()) { err = "Give --tile, the width of the scanned windows in samples (a list compares sizes)."; return false; }
     Dataset ds;
-    if (!openDataset(step.data, ds, err)) return false;
+    std::vector<std::pair<int64_t, int64_t>> range;   // per target: its window in the dataset
+    if (!openDatasetFor(step.data, step.targets, ds, range, err)) return false;
     const int64_t budget = memBudget(rs);
     VariableSet vs;
     if (!buildVariables(step.targets, *ds.file, ds.traces, vs, err)) return false;
     const size_t V = vs.vars.size();
+    std::vector<std::pair<int64_t, int64_t>> var_range(V);
+    for (size_t v = 0; v < V; v++) var_range[v] = range[static_cast<size_t>(vs.vars[v].spec)];
     for (int64_t W : step.tiles)
         if (W > ds.L) {
             err = "--tile " + std::to_string(W) + " is longer than the window (" + std::to_string(ds.L) + " samples).";
@@ -512,6 +535,7 @@ bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progre
             + (passes > 1 ? "; " + std::to_string(passes) + " batches of tiles" : ""));
 
         TileScanner sc(vs.vars, ds.L, tc, step.fit, with_null);
+        sc.setRanges(var_range);
         const std::string tag = step.tiles.size() > 1 ? " (tile " + std::to_string(W) + ")" : "";
         DropCounts d1;
         if (!streamRows(ds, fit_pos, budget - fixed, prog("scan: fit pass" + tag),
