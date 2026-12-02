@@ -26,6 +26,7 @@ const char* kTaUsage =
     "  evaluate accuracy, guessing entropy, perceived information, group ranks\n"
     "  calibrate  temperatures from validation posteriors → a calibrated copy of the model\n"
     "  crossfit   k-fold profile + attack: posteriors for every trace from models that never saw it\n"
+    "  scan     a template on every tile of the window, scored on held-out traces: where the leakage is\n"
     "  run      a recipe: steps as JSON, keys named like the options (trs-cli ta run r.json\n"
     "           [--set steps.1.k=40]); any command with --dump-recipe prints its recipe\n"
     "\n"
@@ -47,6 +48,8 @@ const char* kTaUsage =
     "         --beta-ridge R regularises the regression\n"
     "calibrate: --posteriors val_post.npz --model m.npz --out m_cal.npz [--global]\n"
     "crossfit: profile options + --folds K --out post.npz [--format logpmf|prob|llr]\n"
+    "scan:    --tile W  [--stride S (W/2)]  [--holdout 0.25]  [--split-seed 1]  [--null-seed 1|off]\n"
+    "         [--shrink oas|none|ALPHA  --ridge R  --prior ...  --min-class-count 2  --missing ...]  [--out scan.npz]\n"
     "evaluate: --posteriors post.npz  --groups auto|words|bytes|all|none  --bins 4000  --report r.json\n"
     "profile --null-labels SEED: shuffle the labels first (a control; nothing should be learnt)\n"
     "general: --threads 4  --mem 4G  --quiet\n";
@@ -263,11 +266,14 @@ int runRecipe(const Args& args) {
         } else if (kind == "crossfit") {
             ta::CrossfitStep s;
             rc = applyPairs("crossfit", pairs, s, rs, ta::applyCrossfitKey) ? runStep("crossfit", s, rs, ta::runCrossfit) : 2;
+        } else if (kind == "scan") {
+            ta::ScanStep s;
+            rc = applyPairs("scan", pairs, s, rs, ta::applyScanKey) ? runStep("scan", s, rs, ta::runScan) : 2;
         } else if (kind == "evaluate") {
             ta::EvaluateStep s;
             rc = applyPairs("evaluate", pairs, s, rs, ta::applyEvaluateKey) ? runStep("evaluate", s, rs, ta::runEvaluate) : 2;
         } else {
-            std::fprintf(stderr, "ta run: %s: step %d: unknown kind '%s' (poi, profile, attack, evaluate, calibrate, crossfit)\n", path.c_str(), i, kind.c_str());
+            std::fprintf(stderr, "ta run: %s: step %d: unknown kind '%s' (poi, profile, attack, evaluate, calibrate, crossfit, scan)\n", path.c_str(), i, kind.c_str());
         }
         if (rc != 0) return rc;
     }
@@ -290,6 +296,7 @@ int taCommand(int argc, char** argv, int start) {
     if (cmd == "evaluate") return runCmd<ta::EvaluateStep>("evaluate", args, ta::applyEvaluateKey, ta::runEvaluate);
     if (cmd == "calibrate") return runCmd<ta::CalibrateStep>("calibrate", args, ta::applyCalibrateKey, ta::runCalibrate);
     if (cmd == "crossfit") return runCmd<ta::CrossfitStep>("crossfit", args, ta::applyCrossfitKey, ta::runCrossfit);
+    if (cmd == "scan") return runCmd<ta::ScanStep>("scan", args, ta::applyScanKey, ta::runScan);
     std::fprintf(stderr, "trs-cli ta: unknown command '%s'\n\n%s", cmd.c_str(), kTaUsage);
     return 2;
 }

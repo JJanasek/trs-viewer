@@ -73,6 +73,20 @@ struct CrossfitStep {
     std::string format = "logpmf";
 };
 
+// A template on every window of the trace, fitted on part of the traces and
+// scored on the rest: where the leakage is, without guessing --window.
+struct ScanStep {
+    DataSpec data;
+    std::vector<std::string> targets;
+    int64_t tile = 0;         // samples per window (required)
+    int64_t stride = 0;       // 0: tile / 2
+    double holdout = 0.25;    // fraction of the traces scored, not fitted
+    int64_t split_seed = 1;
+    int64_t null_seed = 1;    // the shuffled-label control's seed; −1: no control
+    FitConfig fit{Reduce::Samples, 0, "oas"};
+    std::string out;          // scan .npz (optional)
+};
+
 struct EvaluateStep {
     std::string posteriors;           // from ta attack
     std::string report;               // .json report (optional)
@@ -90,6 +104,7 @@ KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::str
 KeyResult applyAttackKey(AttackStep& a, const std::string& key, const std::string& value, std::string& err);
 KeyResult applyEvaluateKey(EvaluateStep& e, const std::string& key, const std::string& value, std::string& err);
 KeyResult applyCalibrateKey(CalibrateStep& c, const std::string& key, const std::string& value, std::string& err);
+KeyResult applyScanKey(ScanStep& s, const std::string& key, const std::string& value, std::string& err);
 KeyResult applyCrossfitKey(CrossfitStep& c, const std::string& key, const std::string& value, std::string& err);
 
 // "4G", "512M", "1000000" → bytes; false if malformed.

@@ -194,6 +194,37 @@ KeyResult applyCalibrateKey(CalibrateStep& c, const std::string& key, const std:
     return KeyResult::Unknown;
 }
 
+KeyResult applyScanKey(ScanStep& s, const std::string& key, const std::string& value, std::string& err) {
+    if (const KeyResult r = applyDataKey(s.data, key, value, err); r != KeyResult::Unknown) return r;
+    if (key == "target") { s.targets.push_back(value); return KeyResult::Used; }
+    if (key == "tile")   return intKey(key, value, 1, 1000000, s.tile, err);
+    if (key == "stride") return intKey(key, value, 1, 100000000, s.stride, err);
+    if (key == "split_seed") return intKey(key, value, 0, INT64_MAX, s.split_seed, err);
+    if (key == "null_seed") {
+        if (value == "off") { s.null_seed = -1; return KeyResult::Used; }
+        return intKey(key, value, 0, INT64_MAX, s.null_seed, err);
+    }
+    if (key == "holdout") {
+        char* end = nullptr;
+        s.holdout = std::strtod(value.c_str(), &end);
+        if (!(end && *end == '\0') || !(s.holdout > 0 && s.holdout < 1)) {
+            err = "holdout: a fraction between 0 and 1";
+            return KeyResult::Error;
+        }
+        return KeyResult::Used;
+    }
+    if (key == "out") { s.out = value; return KeyResult::Used; }
+    // The template's own settings, parsed as profile parses them.
+    if (key == "shrink" || key == "ridge" || key == "prior" || key == "min_class_count" || key == "missing") {
+        ProfileStep p;
+        p.fit = s.fit;
+        const KeyResult r = applyProfileKey(p, key, value, err);
+        s.fit = p.fit;
+        return r;
+    }
+    return KeyResult::Unknown;
+}
+
 KeyResult applyCrossfitKey(CrossfitStep& c, const std::string& key, const std::string& value, std::string& err) {
     int64_t v = 0;
     if (key == "folds") { const KeyResult r = intKey(key, value, 2, 100, v, err); c.folds = static_cast<int>(v); return r; }

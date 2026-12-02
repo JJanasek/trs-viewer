@@ -35,6 +35,12 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
 bool runCalibrate(const CalibrateStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                   std::string& err);
 
+// Templates on every tile of the window, fitted on part of the traces and
+// scored on the rest (with a shuffled-label control); writes the scores per
+// variable and tile.
+bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
+             std::string& err);
+
 // k-fold profile + attack: posteriors for every trace from models that never saw it.
 bool runCrossfit(const CrossfitStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                  std::string& err);

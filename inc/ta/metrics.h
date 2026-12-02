@@ -21,6 +21,22 @@ struct VarMetrics {
     int64_t clamped = 0;        // log p(true) that were below the clamp (or −inf)
 };
 
+// The running sums behind VarMetrics, for metrics gathered a block of traces
+// at a time (ta scan). evalVariable and evalRanks are built on it.
+class MetricsAcc {
+public:
+    // One trace: the rank of its true class (0 = first, ties half), whether
+    // it ranked strictly first, and log p(true) (natural log; NaN, −inf and
+    // anything below log 1e-12 are clamped there).
+    void add(double rank, bool first, double logp_true);
+    // One trace's normalised log-probabilities (C) and true class y.
+    void addRow(const float* logp, int32_t C, int32_t y);
+    VarMetrics finish(int32_t C, const std::vector<double>& log_prior) const;
+private:
+    int64_t n_ = 0, clamped_ = 0;
+    double ok_ = 0, top5_ = 0, rank_ = 0, l2r_ = 0, lp_ = 0;
+};
+
 // logp: n × stride, the variable's C classes at offset; truth per trace (−1 = unknown).
 // A NaN p(true) counts as the worst rank. `valid` (n, optional) skips traces.
 VarMetrics evalVariable(const float* logp, int64_t n, int64_t stride, int32_t C, const int32_t* truth,
