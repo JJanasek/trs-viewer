@@ -84,14 +84,18 @@ TEST(TaScan, TilesMatchTemplatesFittedOnTheTile) {
     const std::vector<ta::Variable> vars{hwVar(), bitVar()};
     ta::FitConfig cfg;
     cfg.shrink = "oas";
-    ta::TileScanner sc(vars, L, W, S, cfg, true);
+    ta::TileConfig tc;
+    tc.tile = W;
+    tc.stride = S;
+    ta::TileScanner sc(vars, L, tc, cfg, true);
     ASSERT_EQ(sc.tiles(), 11);   // starts 0, 3, …, 30; 33 + 8 > 40
     const auto nullc = shuffledClasses(fit.cls, fit.n, 5);
     // two blocks of different size, as the stream gives them
     sc.addFit(fit.x.data(), 300, fit.cls.data(), nullc.data());
     sc.addFit(fit.x.data() + 300 * L, 400, fit.cls.data() + 600, nullc.data() + 600);
     std::string err;
-    ASSERT_TRUE(sc.fit(0, sc.tiles(), {}, err)) << err;
+    sc.beginBatch(0, sc.tiles());
+    ASSERT_TRUE(sc.fit({}, err)) << err;
     sc.addTest(test.x.data(), 100, test.cls.data());
     sc.addTest(test.x.data() + 100 * L, 150, test.cls.data() + 200);
 
@@ -133,6 +137,97 @@ TEST(TaScan, TilesMatchTemplatesFittedOnTheTile) {
     }
 }
 
+// With --k, each tile's template uses its k best points by SNR of the fit
+// traces (the control's by SNR of the shuffled labels), and equals a
+// template fitted on those points.
+TEST(TaScan, PointsModeMatchesTemplatesOnTheChosenPoints) {
+    const int L = 48, W = 16, S = 8, K = 3;
+    const Synthetic fit(800, L, 11), test(300, L, 12);
+    const std::vector<ta::Variable> vars{hwVar(), bitVar()};
+    ta::FitConfig cfg;
+    cfg.shrink = "oas";
+    ta::TileConfig tc;
+    tc.tile = W;
+    tc.stride = S;
+    tc.k = K;
+    tc.min_dist = 2;
+    ta::TileScanner sc(vars, L, tc, cfg, true);
+    ASSERT_EQ(sc.tiles(), 5);
+    ASSERT_EQ(sc.points(), K);
+    const auto nullc = shuffledClasses(fit.cls, fit.n, 5);
+    sc.addFit(fit.x.data(), fit.n, fit.cls.data(), nullc.data());
+    std::string err;
+    ASSERT_TRUE(sc.choosePoints(err)) << err;
+
+    // the points: top K of each tile by SNR of the fit statistics only
+    for (int kind = 0; kind < 2; kind++) {
+        ta::ClassStats st(vars, L);
+        st.add(fit.x.data(), fit.n, (kind ? nullc : fit.cls).data());
+        for (size_t v = 0; v < 2; v++) {
+            std::vector<float> score;
+            ASSERT_TRUE(ta::scoreVariable(st, v, ta::PoiMethod::SNR, cfg.min_class_count, vars[v].class_value, score, err)) << err;
+            for (int64_t t = 0; t < sc.tiles(); t++) {
+                const int64_t s0 = sc.starts()[static_cast<size_t>(t)];
+                std::vector<int32_t> want = ta::topK(std::vector<float>(score.begin() + s0, score.begin() + s0 + W), K, 2);
+                for (int32_t& i : want) i += static_cast<int32_t>(s0);
+                std::sort(want.begin(), want.end());
+                EXPECT_EQ(sc.tilePoints(kind, t, v), want) << "kind " << kind << " var " << v << " tile " << t;
+            }
+        }
+    }
+    // the hw leak (samples 20, 21) is picked by the tile [16, 32)
+    const std::vector<int32_t> p = sc.tilePoints(0, 2, 0);
+    EXPECT_NE(std::find(p.begin(), p.end(), 20), p.end());
+
+    // two batches; the templates of the second checked against a direct fit
+    sc.beginBatch(0, 2);
+    sc.addPointFit(fit.x.data(), fit.n, fit.cls.data(), nullc.data());
+    ASSERT_TRUE(sc.fit({}, err)) << err;
+    sc.addTest(test.x.data(), test.n, test.cls.data());
+    sc.beginBatch(2, sc.tiles());
+    sc.addPointFit(fit.x.data(), 500, fit.cls.data(), nullc.data());
+    sc.addPointFit(fit.x.data() + 500 * L, 300, fit.cls.data() + 1000, nullc.data() + 1000);
+    std::vector<ta::Template> refs;
+    for (int64_t t = 2; t < sc.tiles(); t++)
+        for (int kind = 0; kind < 2; kind++)
+            for (size_t v = 0; v < 2; v++) {
+                const std::vector<int32_t> pts = sc.tilePoints(kind, t, v);
+                ta::PoiGram gram(vars, {pts, pts});
+                gram.add(fit.x.data(), fit.n, L, (kind ? nullc : fit.cls).data());
+                ta::Template ref, got;
+                ASSERT_TRUE(ta::fitTemplate(gram.var(v), pts, vars[v], cfg, ref, err)) << err;
+                ASSERT_TRUE(sc.tileTemplate(kind, t, v, got, err)) << err;
+                EXPECT_LT((ref.cov - got.cov).cwiseAbs().maxCoeff(), 1e-7 * ref.cov.cwiseAbs().maxCoeff());
+                EXPECT_LT((ref.means - got.means).cwiseAbs().maxCoeff(), 1e-7);
+                refs.push_back(ref);
+            }
+    ASSERT_TRUE(sc.fit({}, err)) << err;
+    sc.addTest(test.x.data(), test.n, test.cls.data());
+    size_t r = 0;
+    for (int64_t t = 2; t < sc.tiles(); t++)
+        for (int kind = 0; kind < 2; kind++)
+            for (size_t v = 0; v < 2; v++, r++) {
+                const ta::Template& ref = refs[r];
+                const int C = vars[v].n_classes;
+                std::vector<float> logp(static_cast<size_t>(test.n) * C);
+                std::vector<int32_t> truth(static_cast<size_t>(test.n));
+                std::vector<double> row(static_cast<size_t>(C)), xs(ref.pois.size());
+                std::vector<float> xp(ref.pois.size());
+                for (int i = 0; i < test.n; i++) {
+                    for (size_t j = 0; j < ref.pois.size(); j++) xp[j] = test.x[static_cast<size_t>(i) * L + ref.pois[j]];
+                    ref.score(xp.data(), row.data());
+                    for (int c = 0; c < C; c++) logp[static_cast<size_t>(i) * C + c] = static_cast<float>(row[static_cast<size_t>(c)]);
+                    truth[static_cast<size_t>(i)] = test.cls[static_cast<size_t>(i) * 2 + v];
+                }
+                std::vector<double> lp(ref.log_prior.data(), ref.log_prior.data() + C);
+                const ta::VarMetrics want = ta::evalVariable(logp.data(), test.n, C, C, truth.data(), 1, lp);
+                EXPECT_NEAR(sc.metrics(kind, t, v).pi, want.pi, 1e-5);
+            }
+    // the first batch was scored too
+    EXPECT_EQ(sc.metrics(0, 0, 0).n, test.n);
+    EXPECT_GT(sc.metrics(0, 2, 0).pi, 0.1);
+}
+
 // The best tile holds the leak; tiles away from it, and the control, carry
 // no information.
 TEST(TaScan, FindsTheLeakAndTheControlStaysAtChance) {
@@ -141,11 +236,15 @@ TEST(TaScan, FindsTheLeakAndTheControlStaysAtChance) {
     const std::vector<ta::Variable> vars{hwVar(), bitVar()};
     ta::FitConfig cfg;
     cfg.shrink = "oas";
-    ta::TileScanner sc(vars, L, W, S, cfg, true);
+    ta::TileConfig tc;
+    tc.tile = W;
+    tc.stride = S;
+    ta::TileScanner sc(vars, L, tc, cfg, true);
     const auto nullc = shuffledClasses(fit.cls, fit.n, 7);
     sc.addFit(fit.x.data(), fit.n, fit.cls.data(), nullc.data());
     std::string err;
-    ASSERT_TRUE(sc.fit(0, sc.tiles(), {}, err)) << err;
+    sc.beginBatch(0, sc.tiles());
+    ASSERT_TRUE(sc.fit({}, err)) << err;
     sc.addTest(test.x.data(), test.n, test.cls.data());
 
     for (size_t v = 0; v < 2; v++) {
@@ -204,7 +303,7 @@ TEST(TaScan, RunsOnACapture) {
     s.data.files = {cap.toStdString()};
     s.data.window = "40:";
     s.targets = {"key[1]:bits"};
-    s.tile = 10;
+    s.tiles = {10};
     s.out = dir.filePath("scan.npz").toStdString();
     std::vector<std::string> lines;
     ASSERT_TRUE(ta::runScan(s, rs, {}, [&](const std::string& l) { lines.push_back(l); }, err)) << err;
@@ -214,12 +313,12 @@ TEST(TaScan, RunsOnACapture) {
     EXPECT_EQ(f.meta.value("format").toString(), "trs-ta-scan");
     std::vector<int64_t> starts, fit_tr, test_tr, sh;
     std::vector<double> pi, null_pi;
-    ASSERT_TRUE(ta::getArray(f, "starts", starts, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(f, "starts_10", starts, sh, err)) << err;
     const int64_t T = static_cast<int64_t>(starts.size());
     EXPECT_EQ(T, 31);   // 160 samples, tiles of 10 every 5
-    ASSERT_TRUE(ta::getArray(f, "pi", pi, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(f, "pi_10", pi, sh, err)) << err;
     EXPECT_EQ(sh, (std::vector<int64_t>{8, T}));
-    ASSERT_TRUE(ta::getArray(f, "null_pi", null_pi, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(f, "null_pi_10", null_pi, sh, err)) << err;
     ASSERT_TRUE(ta::getArray(f, "fit_traces", fit_tr, sh, err)) << err;
     ASSERT_TRUE(ta::getArray(f, "test_traces", test_tr, sh, err)) << err;
     EXPECT_EQ(test_tr.size(), 250u);
@@ -253,8 +352,8 @@ TEST(TaScan, RunsOnACapture) {
     ta::NpzFile f2;
     ASSERT_TRUE(ta::readNpz(s.out, f2, err)) << err;
     std::vector<double> pi2, null2;
-    ASSERT_TRUE(ta::getArray(f2, "pi", pi2, sh, err)) << err;
-    ASSERT_TRUE(ta::getArray(f2, "null_pi", null2, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(f2, "pi_10", pi2, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(f2, "null_pi_10", null2, sh, err)) << err;
     ASSERT_EQ(pi2.size(), pi.size());
     for (size_t i = 0; i < pi.size(); i++) {
         EXPECT_DOUBLE_EQ(pi2[i], pi[i]) << i;
@@ -262,7 +361,42 @@ TEST(TaScan, RunsOnACapture) {
     }
     s.out = full_out;
 
-    s.tile = 500;
+    // Several sizes, wide ones from their best points: the leak is found at
+    // each size, and the k-mode numbers don't depend on the batches.
+    s.tiles = {10, 40};
+    s.k = 4;
+    s.out = dir.filePath("scan_k.npz").toStdString();
+    lines.clear();
+    ASSERT_TRUE(ta::runScan(s, rs, {}, [&](const std::string& l) { lines.push_back(l); }, err)) << err;
+    bool overall = false;
+    for (const std::string& l : lines) overall |= l.find("best tile over all sizes") != std::string::npos;
+    EXPECT_TRUE(overall);
+    ta::NpzFile fk;
+    ASSERT_TRUE(ta::readNpz(s.out, fk, err)) << err;
+    std::vector<int64_t> starts40, points40;
+    std::vector<double> pik;
+    ASSERT_TRUE(ta::getArray(fk, "starts_40", starts40, sh, err)) << err;
+    ASSERT_TRUE(ta::getArray(fk, "points_40", points40, sh, err)) << err;
+    EXPECT_EQ(sh, (std::vector<int64_t>{8, static_cast<int64_t>(starts40.size()), 4}));
+    ASSERT_TRUE(ta::getArray(fk, "pi_40", pik, sh, err)) << err;
+    const int64_t T40 = static_cast<int64_t>(starts40.size());
+    const auto row40 = pik.begin() + v * T40;
+    const int64_t b40 = std::max_element(row40, row40 + T40) - row40;
+    EXPECT_LE(starts40[static_cast<size_t>(b40)], 80);
+    EXPECT_GT(starts40[static_cast<size_t>(b40)] + 40, 80);
+    EXPECT_GT(*std::max_element(row40, row40 + T40), 0.2);
+    s.out = dir.filePath("scan_k_batched.npz").toStdString();
+    ASSERT_TRUE(ta::runScan(s, tight, {}, [](const std::string&) {}, err)) << err;
+    ta::NpzFile fk2;
+    ASSERT_TRUE(ta::readNpz(s.out, fk2, err)) << err;
+    std::vector<double> pik2;
+    ASSERT_TRUE(ta::getArray(fk2, "pi_40", pik2, sh, err)) << err;
+    ASSERT_EQ(pik2.size(), pik.size());
+    for (size_t i = 0; i < pik.size(); i++) EXPECT_DOUBLE_EQ(pik2[i], pik[i]) << i;
+    s.k = 0;
+    s.out = full_out;
+
+    s.tiles = {500};
     EXPECT_FALSE(ta::runScan(s, rs, {}, [](const std::string&) {}, err));
     EXPECT_NE(err.find("longer than the window"), std::string::npos);
 }

@@ -173,37 +173,50 @@ templated only if every fold's model templated it.
 ## Scanning for the leaking windows
 
 `ta scan` answers "where does it leak?" without guessing `--window`. It fits
-a template on every tile of the window (`--tile W` samples, every
-`--stride S`, default W/2) and scores each tile on held-out traces:
+a template on every tile of the window and scores each tile on held-out
+traces:
 
 ```bash
 trs-cli ta scan --data capture/ --require ok --target 'lam:hw' \
-    --tile 50 --out scan.npz --threads 2 --mem 1G
+    --tile 200,1000,5000 --k 20 --min-dist 3 --min-class-count 20 \
+    --out scan.npz --threads 2 --mem 1G
 ```
 
+- **Tiles:** `--tile W` samples every `--stride S` (default W/2, so a leak on
+  a tile border is still inside one tile). A list of sizes compares them on
+  the same split: the right scale isn't known in advance.
+- **Template points:** `--k N` uses each tile's N best points by `--poi`
+  (default SNR, `--min-dist` apart), chosen on the fit traces only; that is
+  what wide tiles need. `--k 0` (the default) uses every sample of the tile,
+  which suits narrow tiles.
 - **Split:** `--holdout 0.25` of the traces (with every label known), picked
   by a seeded shuffle (`--split-seed 1`), are only scored; the rest are only
   fitted on. The trace numbers of both are in the output, so a later
   profile can use the same split.
 - **Score:** perceived information of the held-out traces (bits per trace),
-  not accuracy. For HW targets accuracy is high even without leakage, because
-  the middle class is the most common.
+  not accuracy: for HW targets accuracy is high even without leakage,
+  because the middle class is the most common. Being held out, it doesn't
+  favour bigger tiles or more points; they only win if their template
+  generalises, so sizes can be compared.
 - **Control:** the same templates fitted on shuffled labels
-  (`--null-seed 1`, `off` to skip) and scored on the real ones. With
-  thousands of tiles the best tile is partly luck; the control's best tile
-  shows how much luck alone reaches, and the summary counts the tiles above
-  it. To be sure of a tile, confirm it with `profile` + `attack` on traces
-  the scan never saw.
-- **Templates:** pooled Gaussian on all W samples of the tile, the same fit as
-  `profile --reduce samples` (`--shrink` defaults to `oas` here; `--ridge`,
-  `--prior`, `--min-class-count`, `--missing` as in profile).
+  (`--null-seed 1`, `off` to skip; with `--k`, the control also picks its
+  points on the shuffled labels) and scored on the real ones. With many
+  tiles the best one is partly luck; the control's best tile shows how much
+  luck alone reaches, and the summary counts the tiles above it. Confirm a
+  find with `profile` + `attack` on traces the scan never saw.
+- **Templates:** pooled Gaussian, the same fit as `profile` (`--shrink`
+  defaults to `oas` here; `--ridge`, `--prior`, `--min-class-count`,
+  `--missing` as in profile). Rare classes, such as the extreme HW values of
+  a 32-bit word, need `--min-class-count` around 20.
 
-The cost doesn't grow with the number of tiles in passes over the data: one
-pass computes the class means and the covariance of every pair of samples
-less than a tile apart (L × W numbers); every tile's covariance is a block of
-it. Fitted tiles are scored in batches that fit `--mem`, one pass over the
-held-out traces per batch. 2,500 tiles of 50 samples over 62,500 samples, 32
-HW targets and 1,000 traces take about 9 s with two threads.
+The traces are read in blocks, never per tile. With `--k 0`, one pass over
+the fit traces gives the class means and the covariance of every pair of
+samples less than a tile apart (L × W numbers); every tile's covariance is a
+block of it. With `--k`, a first pass gives the class statistics that pick
+the points, and one more pass per batch of tiles gives their covariances.
+Tiles are fitted and scored in batches that fit `--mem`, with one pass over
+the held-out traces per batch. On 1,000 traces of 62,500 samples, 32 HW
+targets at three tile sizes with `--k 20` fit in 1 GB with two threads.
 
 ## Evaluation
 
@@ -242,7 +255,7 @@ with `json.loads(z["meta"].tobytes())`.
 | posteriors (version 2) | `logp` (n, variables, classes) normalised natural logs; or `prob` (linear, for SCALib `set_evidence`); or `llr` (log p1/p0); or `topk:K` — `idx` (n, variables, K) int32 classes, most likely first, `logp` (n, variables, K) their float32 log-probabilities and `log_rest` (n, variables) the log of the rest. Always `truth` (−1 = unknown, or outside the model's classes), `truth_rank` and `truth_logp`, `valid` (0 = the trace couldn't be read; its rows are the prior), `traces`, `n_classes`, `log_prior` (the prior included in `logp`), `fitted`; crossfit adds `fold`. |
 | poi | `score_<method>` (variables, samples), `pois_<method>` (variables, k) |
 | statistics | per-class sums from pass 1, for `--stats-in` |
-| scan | `starts` (tiles) first sample of each tile in the window; `pi`, `accuracy`, `mean_log2_rank` (variables, tiles), NaN where no template could be fitted; `null_pi` (variables, tiles) of the control; `fit_traces`, `test_traces`. `meta` holds the variables, tile, stride, window, pipeline, split and template settings. |
+| scan | per tile size W: `starts_W` (tiles) first sample of each tile in the window; `pi_W`, `accuracy_W`, `mean_log2_rank_W` (variables, tiles), NaN where no template could be fitted; `null_pi_W` of the control; with `--k`, `points_W` (variables, tiles, k) the template's points. Also `fit_traces`, `test_traces`. `meta` holds the variables, the sizes and strides, k, window, pipeline, split and template settings. |
 
 `attack` takes the window and pipeline from the model and checks:
 - the window matches the model's (leave `--window` out);

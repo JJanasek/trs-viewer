@@ -78,8 +78,11 @@ struct CrossfitStep {
 struct ScanStep {
     DataSpec data;
     std::vector<std::string> targets;
-    int64_t tile = 0;         // samples per window (required)
-    int64_t stride = 0;       // 0: tile / 2
+    std::vector<int64_t> tiles;   // samples per window, one or more sizes (required)
+    int64_t stride = 0;       // 0: each size's tile / 2
+    int k = 0;                // template points per tile; 0: every sample of the tile
+    int min_dist = 1;         // between those points
+    PoiMethod poi = PoiMethod::SNR;   // picks them
     double holdout = 0.25;    // fraction of the traces scored, not fitted
     int64_t split_seed = 1;
     int64_t null_seed = 1;    // the shuffled-label control's seed; −1: no control

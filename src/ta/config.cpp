@@ -1,5 +1,6 @@
 #include "ta/config.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -197,8 +198,21 @@ KeyResult applyCalibrateKey(CalibrateStep& c, const std::string& key, const std:
 KeyResult applyScanKey(ScanStep& s, const std::string& key, const std::string& value, std::string& err) {
     if (const KeyResult r = applyDataKey(s.data, key, value, err); r != KeyResult::Unknown) return r;
     if (key == "target") { s.targets.push_back(value); return KeyResult::Used; }
-    if (key == "tile")   return intKey(key, value, 1, 1000000, s.tile, err);
+    if (key == "tile") {   // one size, or several: "200,1000,5000"
+        std::stringstream ss(value);
+        std::string part;
+        while (std::getline(ss, part, ',')) {
+            int64_t w = 0;
+            if (intKey(key, part, 2, 100000000, w, err) == KeyResult::Error) return KeyResult::Error;
+            if (std::find(s.tiles.begin(), s.tiles.end(), w) == s.tiles.end()) s.tiles.push_back(w);
+        }
+        return KeyResult::Used;
+    }
     if (key == "stride") return intKey(key, value, 1, 100000000, s.stride, err);
+    int64_t v = 0;
+    if (key == "k")        { const KeyResult r = intKey(key, value, 0, 100000, v, err); s.k = static_cast<int>(v); return r; }
+    if (key == "min_dist") { const KeyResult r = intKey(key, value, 1, 1000000, v, err); s.min_dist = static_cast<int>(v); return r; }
+    if (key == "poi") return parsePoiMethod(value, s.poi, err) ? KeyResult::Used : KeyResult::Error;
     if (key == "split_seed") return intKey(key, value, 0, INT64_MAX, s.split_seed, err);
     if (key == "null_seed") {
         if (value == "off") { s.null_seed = -1; return KeyResult::Used; }

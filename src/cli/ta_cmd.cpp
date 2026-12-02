@@ -48,8 +48,10 @@ const char* kTaUsage =
     "         --beta-ridge R regularises the regression\n"
     "calibrate: --posteriors val_post.npz --model m.npz --out m_cal.npz [--global]\n"
     "crossfit: profile options + --folds K --out post.npz [--format logpmf|prob|llr]\n"
-    "scan:    --tile W  [--stride S (W/2)]  [--holdout 0.25]  [--split-seed 1]  [--null-seed 1|off]\n"
-    "         [--shrink oas|none|ALPHA  --ridge R  --prior ...  --min-class-count 2  --missing ...]  [--out scan.npz]\n"
+    "scan:    --tile W[,W2,...] (several sizes compared on the same split)  [--stride S (W/2)]\n"
+    "         [--k N (the N best points per tile, for wide tiles; 0 = every sample)  --poi snr|...  --min-dist 1]\n"
+    "         [--holdout 0.25]  [--split-seed 1]  [--null-seed 1|off]  [--out scan.npz]\n"
+    "         [--shrink oas|none|ALPHA  --ridge R  --prior ...  --min-class-count 2  --missing ...]\n"
     "evaluate: --posteriors post.npz  --groups auto|words|bytes|all|none  --bins 4000  --report r.json\n"
     "profile --null-labels SEED: shuffle the labels first (a control; nothing should be learnt)\n"
     "general: --threads 4  --mem 4G  --quiet\n";
