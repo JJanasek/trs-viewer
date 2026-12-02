@@ -191,7 +191,8 @@ What the `Workspace` offers:
 | Call | What it does |
 |---|---|
 | `window()` | The main window: parent for dialogs and message boxes. |
-| `activeTraces()` | The active tab's file, a clone of its pipeline, and its name. `file` is null on a result tab. |
+| `activeTraces()` | The active tab's file, a clone of its pipeline, its name and its stored alignment. `file` is null on a result tab. |
+| `plannedThreadBudget()` | Threads the next job would get, for a memory estimate. |
 | `returnToFile(file, parent)` | After a dialog: makes that file's tab active again. False if it was closed. |
 | `submitJob(title, work, on_done)` | Runs `work` on a worker thread with progress and cancel, then `on_done` on the GUI thread. |
 | `addResultTab(curve, title, color, label)` | Opens a result tab with the curve; returns its plot. |
@@ -202,7 +203,17 @@ What the `Workspace` offers:
 - `DialogMemory`: remembers a dialog's settings between runs.
 - `GroupPicker`: picks the data byte (and bit) that labels the traces.
 - `confirmMemory`: warns or refuses before a run that would not fit in memory.
+- `addAlignmentRows`: the "Apply last alignment shifts" group, from
+  `TraceSource::alignment`. Read one tile's shifts with `alignment.tile()`.
 - `addSelectAllTracesButton`, `saveNpy`, `recentDir` / `updateRecentDir`.
+
+Two more headers hold larger shared pieces: `inc/freq_entry.h` (sample-rate
+and frequency inputs in real units) and `inc/heatmap_window.h` (the layout
+and control rows of a heatmap window).
+
+The analyses already built this way are the reference: `modules/snr/`
+(simplest), `modules/average/` (uses the alignment, several result tabs) and
+`modules/spectral_leakage/` (its own core files, a heatmap window).
 
 Rules for an analysis:
 
@@ -215,8 +226,8 @@ Rules for an analysis:
 - **Poll `ctx.cancelled()`** and report `ctx.setProgress(done, total)`.
 - **Call `activeTraces()` again after a dialog** (once `returnToFile`
   succeeded): the user may have edited the pipeline meanwhile.
-- `order` places the entry in the menu (SNR is 100, Static SNR 110; the
-  default is 1000, at the end).
+- `order` places the entry in the menu: Leakage vs Frequency is 50, Average
+  Trace 90, SNR 100, Static SNR 110; the default is 1000, at the end.
 
 ## How it is built
 

@@ -24,6 +24,7 @@
 // job_manager.h.
 // ---------------------------------------------------------------------------
 
+#include "alignment_state.h"
 #include "job_manager.h"
 #include "processing.h"
 #include "trs_file.h"
@@ -45,6 +46,7 @@ struct TraceSource {
     std::shared_ptr<TrsFile>                 file;      // null: no trace file is active
     std::vector<std::shared_ptr<ITransform>> pipeline;  // clones, in order
     QString                                  name;      // the tab's title
+    TraceAlignment                           alignment; // the tab's stored alignment, if any
 };
 
 class Workspace {
@@ -57,6 +59,10 @@ public:
     // The active tab's traces. `file` is null when no tab is open or the
     // active one holds a result instead of a trace file.
     virtual TraceSource activeTraces() const = 0;
+
+    // Threads the next submitted job would get: for sizing a memory estimate
+    // before deciding to submit.
+    virtual int plannedThreadBudget() const = 0;
 
     // After a dialog, during which a job's result tab may have become the
     // active one: makes the tab of `file` active again. False, after telling

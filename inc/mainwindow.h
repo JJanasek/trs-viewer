@@ -8,6 +8,7 @@
 #include "pattern_align.h"
 #include "ttest_bivariate.h"
 #include "workspace.h"
+#include "alignment_state.h"
 
 #include <QElapsedTimer>
 #include <QJsonObject>
@@ -111,35 +112,8 @@ struct Dataset {
     static constexpr int kMaxUndo = 50;
 };
 
-// ---------------------------------------------------------------------------
-// Tile-aware alignment resolution — see Dataset::align_tile_size above.
-// ---------------------------------------------------------------------------
-
-// Result of slicing one tile's plain per-trace shifts + sample window out of
-// a (possibly tile-flattened) shifts array — see sliceAlignmentTile()/
-// resolveAlignmentTile() in mainwindow.cpp.
-struct ResolvedAlignment {
-    std::vector<int32_t> shifts;      // plain shifts[local_trace], untiled shape
-    int64_t first_sample = 0;         // this tile's (or the whole array's) own window start
-    int64_t n_samples    = 0;         // ...and length
-};
-
-// Extracts tile_idx's plain per-trace shifts + sample window out of `shifts`.
-// Untiled (tile_size <= 0): `shifts` is returned unchanged, with
-// first_sample/n_samples taken from fallback_first_sample/fallback_n_samples
-// (a dataset's own align_first_sample/align_n_samples, typically). Tiled:
-// `shifts` is the flattened shifts[local_trace*n_tiles+tile_idx] array (size
-// == num_traces*n_tiles, n_tiles == n_samples_total/tile_size); returns
-// tile_idx's own per-trace slice, with first_sample/n_samples set to that
-// tile's own [tile_idx*tile_size, +tile_size) window. Malformed/stale tiled
-// data (n_tiles<=0, or shifts.size() not divisible by n_tiles) degrades to
-// an empty shifts vector — the same "no alignment" fallback every consumer
-// already handles — rather than misindexing.
-ResolvedAlignment sliceAlignmentTile(const std::vector<int32_t>& shifts,
-                                      int32_t tile_size, int64_t n_samples_total,
-                                      int32_t tile_idx,
-                                      int64_t fallback_first_sample,
-                                      int64_t fallback_n_samples);
+// Tile-aware alignment resolution: ResolvedAlignment and sliceAlignmentTile()
+// are in alignment_state.h. See Dataset::align_tile_size above.
 
 // Thin Dataset-level wrapper around sliceAlignmentTile() — the form every
 // consumer (t-test, export, the baked preview) actually calls.
@@ -194,6 +168,7 @@ public:
     // --- Workspace (workspace.h) ---
     QWidget* window() override { return this; }
     TraceSource activeTraces() const override;
+    int plannedThreadBudget() const override;
     bool returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* parent) override;
     int submitJob(const QString& title, std::function<bool(JobContext&)> work,
                   std::function<void(bool)> on_done) override;
@@ -236,9 +211,7 @@ private slots:
     void onExportNpy();
     void onExportNpz();
     void onRunCpa();
-    void onRunSpectralLeakage();
     void onRunFFT();
-    void onRunAverage();
     void onExportDataset();
     void onDragAlignChanged();
     void onUndoAction();

@@ -7,7 +7,9 @@ trs-viewer/
 │   └── install-deps.sh         # Installs build deps for the detected distro
 ├── modules/                    # Self-registering modules, one folder each (modules.md)
 │   ├── clip/                   # Example: a pipeline stage in one file
-│   └── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
+│   ├── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
+│   ├── average/                # Average Trace
+│   └── spectral_leakage/       # Leakage vs Frequency: core + GUI
 ├── inc/
 │   ├── mainwindow.h
 │   ├── trs_file.h              # TRS + in-memory trace source

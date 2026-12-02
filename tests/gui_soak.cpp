@@ -375,7 +375,7 @@ struct GuiTestAccess {
     void scenarioAverage() {
         useFileTab();
         drv.onDialog("Average Trace", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         closeResultTabs();
     }
@@ -667,7 +667,7 @@ struct GuiTestAccess {
             selectItem(d, "Each t-test group separately");
             return pickGroup(d, "lam", 3, "bit 1") && clickOk(d);
         });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         drv.then([this]() {
             if (!w.activeDs().display_name.startsWith("Difference of means"))
@@ -865,7 +865,7 @@ struct GuiTestAccess {
         // Leakage vs Frequency
         useSetTab();
         drv.onDialog("Leakage vs Frequency", [](QDialog* d) { return pickGroup(d, "lam", 3, "bit 1") && clickOk(d); });
-        drv.then([this]() { w.onRunSpectralLeakage(); });
+        drv.then([this]() { w.runAnalysis("spectral_leakage"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         // Average per group
@@ -874,7 +874,7 @@ struct GuiTestAccess {
             selectItem(d, "Each t-test group separately");
             return pickGroup(d, "lam", 3, "bit 1") && clickOk(d);
         });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         drv.then([this]() {
             if (peakOfActiveCurve() != kLabelLeakAt) drv.fail("the difference of means misses the leak");
@@ -1096,7 +1096,7 @@ struct GuiTestAccess {
             if (!jobsIdle()) return false;   // press Run only after the job's tab is there
             return clickOk(d);
         });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
     }
 
@@ -1119,7 +1119,7 @@ struct GuiTestAccess {
     void scenarioCrashNonModalOtherTab() {
         useFileTab();        // a result tab to switch to
         drv.onDialog("Average Trace", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         useFileTab();
         drv.onDialog("FFT Spectrum — configuration", [this](QDialog* d) {

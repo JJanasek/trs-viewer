@@ -1,0 +1,60 @@
+#pragma once
+
+// A tab's stored trace alignment, and reading one tile's shifts out of it.
+// Shared by the main window (the Dataset) and by analyses (workspace.h).
+
+#include <cstdint>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Tile-aware alignment resolution — see Dataset::align_tile_size above.
+// ---------------------------------------------------------------------------
+
+// Result of slicing one tile's plain per-trace shifts + sample window out of
+// a (possibly tile-flattened) shifts array — see sliceAlignmentTile()/
+// TraceAlignment::tile(). Defined in mainwindow.cpp.
+struct ResolvedAlignment {
+    std::vector<int32_t> shifts;      // plain shifts[local_trace], untiled shape
+    int64_t first_sample = 0;         // this tile's (or the whole array's) own window start
+    int64_t n_samples    = 0;         // ...and length
+};
+
+// Extracts tile_idx's plain per-trace shifts + sample window out of `shifts`.
+// Untiled (tile_size <= 0): `shifts` is returned unchanged, with
+// first_sample/n_samples taken from fallback_first_sample/fallback_n_samples
+// (a dataset's own align_first_sample/align_n_samples, typically). Tiled:
+// `shifts` is the flattened shifts[local_trace*n_tiles+tile_idx] array (size
+// == num_traces*n_tiles, n_tiles == n_samples_total/tile_size); returns
+// tile_idx's own per-trace slice, with first_sample/n_samples set to that
+// tile's own [tile_idx*tile_size, +tile_size) window. Malformed/stale tiled
+// data (n_tiles<=0, or shifts.size() not divisible by n_tiles) degrades to
+// an empty shifts vector — the same "no alignment" fallback every consumer
+// already handles — rather than misindexing.
+ResolvedAlignment sliceAlignmentTile(const std::vector<int32_t>& shifts,
+                                      int32_t tile_size, int64_t n_samples_total,
+                                      int32_t tile_idx,
+                                      int64_t fallback_first_sample,
+                                      int64_t fallback_n_samples);
+
+// The alignment stored on a trace tab (Process › Align Traces, drag-align or
+// loaded shifts): per-trace shifts for traces from first_trace on, and the
+// sample window they were found on.
+struct TraceAlignment {
+    std::vector<int32_t> shifts;       // empty: none
+    int32_t first_trace  = 0;          // shifts[i] is for trace first_trace + i
+    int64_t first_sample = 0;
+    int64_t n_samples    = 0;          // 0: no alignment
+    // 0: one shift per trace. >0: each trace is split into tiles of this many
+    // samples, aligned on their own; shifts is [trace * n_tiles + tile].
+    int32_t tile_size    = 0;
+    int32_t baked_tile   = 0;          // the tile the tab's view shows
+
+    bool present() const { return n_samples > 0; }
+    bool tiled() const { return present() && tile_size > 0; }
+
+    // One tile's per-trace shifts and its sample window; tile_idx is ignored
+    // when the alignment is not tiled. num_samples: the file's samples per trace.
+    ResolvedAlignment tile(int32_t tile_idx, int64_t num_samples) const {
+        return sliceAlignmentTile(shifts, tile_size, num_samples, tile_idx, first_sample, n_samples);
+    }
+};

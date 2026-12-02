@@ -7,12 +7,14 @@
 // (docs/modules.md). Header-only.
 // ---------------------------------------------------------------------------
 
+#include "alignment_state.h"
 #include "processing.h"
 #include "trs_file.h"
 #include "ttest.h"
 
 #include <QAbstractButton>
 #include <QByteArray>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFile>
@@ -394,3 +396,16 @@ inline bool saveNpy(const QString& path, const float* data, int64_t n, QString& 
     std::fclose(fp);
     return true;
 }
+
+// Adds the "Alignment" group to an analysis dialog: an "Apply last alignment
+// shifts" checkbox (returned; read isChecked() after the dialog) that seeds
+// sp_first / sp_count with the aligned range, and, when the alignment is
+// tiled, a "Tile:" spin box (*sp_tile_out). chk_crop_out, if given, receives
+// the "crop to the common range" checkbox. `al` is the tab's alignment
+// (TraceSource::alignment); num_samples the file's samples per trace.
+// Not header-only: defined in mainwindow.cpp, next to the export dialogs'
+// own version of it.
+QCheckBox* addAlignmentRows(QFormLayout* fl, const TraceAlignment& al, int64_t num_samples,
+                            QSpinBox* sp_first, QSpinBox* sp_count,
+                            QSpinBox** sp_tile_out = nullptr,
+                            QCheckBox** chk_crop_out = nullptr);

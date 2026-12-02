@@ -128,6 +128,9 @@ set(SOURCES
     src/param_dialog.cpp
     inc/param_dialog.h
     inc/gui_common.h
+    inc/freq_entry.h
+    src/heatmap_window.cpp
+    inc/heatmap_window.h
     inc/workspace.h
     src/analysis_registry.cpp
     inc/analysis_registry.h
