@@ -536,3 +536,30 @@ TEST(ChainPatterns, OlderRunTTestStepDefaultsToFirstOrder) {
     EXPECT_FALSE(out[0].ttest_use_patterns);
     EXPECT_EQ(out[0].ttest_bit_mask, 0xFF);   // "the byte isn't 0", as it was then
 }
+
+// A module's step: its id and parameters go through a chain file as they are,
+// whether or not this build knows the id.
+TEST(Chain, ModuleStepRoundTrip) {
+    ChainStep s;
+    s.kind          = ChainStep::Kind::Module;
+    s.module_kind   = "some_module_step";
+    s.module_params = QJsonObject{{"first", 3}, {"name", "x"}, {"on", true}};
+    const QJsonObject o = chainStepToJson(s);
+    EXPECT_EQ(o.value("kind").toString(), "module");
+    EXPECT_EQ(o.value("module").toString(), "some_module_step");
+
+    ChainStep back;
+    QString err;
+    ASSERT_TRUE(chainStepFromJson(o, back, err)) << err.toStdString();
+    EXPECT_EQ(back.kind, ChainStep::Kind::Module);
+    EXPECT_EQ(back.module_kind, s.module_kind);
+    EXPECT_EQ(back.module_params, s.module_params);
+    EXPECT_TRUE(back.summary().contains("some_module_step"));
+}
+
+TEST(Chain, ModuleStepNeedsItsId) {
+    ChainStep back;
+    QString err;
+    EXPECT_FALSE(chainStepFromJson(QJsonObject{{"kind", "module"}}, back, err));
+    EXPECT_FALSE(err.isEmpty());
+}

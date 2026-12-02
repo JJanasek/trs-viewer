@@ -134,6 +134,8 @@ set(SOURCES
     inc/workspace.h
     src/analysis_registry.cpp
     inc/analysis_registry.h
+    src/chain_step_registry.cpp
+    inc/chain_step_registry.h
     src/combine_dialog.cpp
     inc/combine_dialog.h
     inc/theme.h

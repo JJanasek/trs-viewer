@@ -10,6 +10,9 @@
 // every field is a plain int/double/bool/QString, so JSON (de)serialization
 // in saveChain()/loadChain() is a mechanical field-by-field mapping (only
 // the fields relevant to a step's `kind` are read/written, via a switch).
+// A module's own step (Kind::Module) is the exception: an id and a JSON
+// object of parameters, described by the chain step registry
+// (chain_step_registry.h).
 // Execution (turning a step into an actual pipeline/align/export action)
 // lives in MainWindow, since it needs the live Dataset/plot state; this
 // header only owns the step data model, its JSON persistence, and the
@@ -32,6 +35,7 @@ struct ChainStep {
         AddTransform, ClearPipeline, Align, Reload, Export,
         ExportShifts, LoadShifts, RunTTest,
         AlignPatterns,
+        Module,       // a module's step: chain_step_registry.h
     };
     Kind kind = Kind::AddTransform;
 
@@ -43,6 +47,13 @@ struct ChainStep {
     // entry has, so buildTransformFromStep() returns nullptr for it.
     QString     transform_id;
     QJsonObject transform_params;
+
+    // --- Module ---------------------------------------------------------
+    // Which step, by its id in the chain step registry, and its parameters as
+    // that entry reads them. Kept as they are for an id this build doesn't
+    // know, so such a chain still loads and saves.
+    QString     module_kind;
+    QJsonObject module_params;
 
     // --- Align (mirrors onAlignTraces()'s parameter set; region/search are
     //     in pipeline-processed sample units, exactly like that dialog) ---

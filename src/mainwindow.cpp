@@ -25,6 +25,7 @@
 #include "freq_entry.h"
 #include "heatmap_window.h"
 #include "analysis_registry.h"
+#include "chain_step_registry.h"
 #include "flow_layout.h"
 #include "job_manager.h"
 #include "npz.h"
@@ -9538,6 +9539,20 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
 
     case ChainStep::Kind::AlignPatterns:
         return runAlignPatternsChainStep(step, msg_parent, err);
+
+    case ChainStep::Kind::Module: {
+        const ChainStepInfo* info = ChainStepRegistry::instance().find(step.module_kind);
+        if (!info) {
+            err = QString("This build has no step \"%1\" (a module that is not built in).").arg(step.module_kind);
+            return false;
+        }
+        // A step may leave one of its result tabs active: back to the traces
+        // for the steps after it.
+        const std::shared_ptr<TrsFile> file = activeDs().file;
+        const bool ok = info->run(*this, step.module_params, msg_parent, err);
+        if (ok) activateTraceTab(file);
+        return ok;
+    }
     }
     err = "Unknown step kind.";
     return false;
@@ -9573,7 +9588,7 @@ void MainWindow::onChainEditor() {
     auto refreshList = [=]() {
         if (!list_guard) return;
         list_guard->clear();
-        for (const auto& s : *steps) list_guard->addItem(s.summary());
+        for (const auto& s : *steps) list_guard->addItem(chainStepLabel(s));
     };
 
     // ── Add Transform sub-dialog: reuses combo_transform_'s item list and
@@ -9784,6 +9799,12 @@ void MainWindow::onChainEditor() {
         QAction* act_ttest   = menu.addAction("Run T-test…");
         QAction* act_patterns = menu.addAction("Align Patterns (current patterns)");
         act_patterns->setEnabled(hasActiveDs() && !activeDs().is_result && !activeDs().patterns.empty());
+        // Steps from the chain step registry (modules), by their order.
+        std::vector<std::pair<QAction*, const ChainStepInfo*>> module_acts;
+        const auto module_steps = ChainStepRegistry::instance().sorted();
+        if (!module_steps.empty()) menu.addSeparator();
+        for (const ChainStepInfo* info : module_steps)
+            module_acts.push_back({menu.addAction(info->menu_text), info});
         QAction* chosen = menu.exec(btn_add_step->mapToGlobal(QPoint(0, btn_add_step->height())));
         if (chosen == act_tx) {
             addTransformStep();
@@ -9821,6 +9842,15 @@ void MainWindow::onChainEditor() {
                 "analyse the raw traces?") == QMessageBox::Yes;
             steps->push_back(s);
             refreshList();
+        } else {
+            for (const auto& [act, info] : module_acts) {
+                if (chosen != act) continue;
+                QJsonObject params;
+                if (info->edit && !info->edit(*this, dlg, params)) break;
+                steps->push_back(makeModuleStep(info->id, params));
+                refreshList();
+                break;
+            }
         }
     });
 
@@ -9882,7 +9912,7 @@ void MainWindow::onChainEditor() {
         prog.setMinimumDuration(300);
         for (int i = 0; i < n; i++) {
             if (prog.wasCanceled()) return;
-            prog.setLabelText(QString("Step %1/%2: %3").arg(i + 1).arg(n).arg((*steps)[static_cast<size_t>(i)].summary()));
+            prog.setLabelText(QString("Step %1/%2: %3").arg(i + 1).arg(n).arg(chainStepLabel((*steps)[static_cast<size_t>(i)])));
             prog.setValue(i);
             QApplication::processEvents();
             QString err;
@@ -9890,7 +9920,7 @@ void MainWindow::onChainEditor() {
                 prog.close();
                 QMessageBox::critical(dlg, "Chain failed",
                     QString("Step %1/%2 (%3) failed:\n%4")
-                        .arg(i + 1).arg(n).arg((*steps)[static_cast<size_t>(i)].summary()).arg(err));
+                        .arg(i + 1).arg(n).arg(chainStepLabel((*steps)[static_cast<size_t>(i)])).arg(err));
                 return;
             }
         }

@@ -17,6 +17,7 @@
 // inside that nested loop, and holds the next step until it returns.
 
 #include "mainwindow.h"
+#include "chain_step_registry.h"
 #include "plot_widget.h"
 #include "job_manager.h"
 #include "leakage_model.h"
@@ -1029,6 +1030,30 @@ struct GuiTestAccess {
         drv.step([this]() { return drv.dialogsAnswered(); });
     }
 
+    // A module's chain step (modules/average, chain_step_registry.h): it is
+    // registered, describes itself, runs through the chain's own dispatch,
+    // adds its result tab and leaves the trace tab active for the next step.
+    // An id no module has fails with a message instead.
+    void scenarioModuleChainStep() {
+        useFileTab();
+        drv.then([this]() {
+            const ChainStepInfo* info = ChainStepRegistry::instance().find("average");
+            if (!info) { drv.fail("no Average Trace chain step is registered"); return; }
+            const ChainStep step = makeModuleStep("average", QJsonObject{{"first", 0}, {"count", 20}});
+            if (!chainStepLabel(step).contains("20 traces"))
+                drv.fail("the step's label is not its summary: " + chainStepLabel(step));
+            const int before = tabs();
+            const auto file = w.activeDs().file;
+            QString err;
+            if (!w.runChainStep(step, &w, err)) { drv.fail("the Average Trace step failed: " + err); return; }
+            if (tabs() != before + 1) drv.fail("the Average Trace step added no result tab");
+            if (w.activeDs().is_result || w.activeDs().file != file)
+                drv.fail("the trace tab is not active again after the step");
+            if (w.runChainStep(makeModuleStep("no_such_step", {}), &w, err) || !err.contains("no_such_step"))
+                drv.fail("a step of an unknown module did not fail with its id: " + err);
+        });
+    }
+
     // The analyses that come from the analysis registry (modules/snr): run by
     // id as their menu entries do, each must open a result tab with a curve
     // and its own toolbar.
@@ -1241,6 +1266,7 @@ int main(int argc, char** argv) {
             else if (scenario == "snapshots")    t.scenarioSnapshots();
             else if (scenario == "module_transform") t.scenarioModuleTransform();
             else if (scenario == "snr")          t.scenarioSnr();
+            else if (scenario == "module_chain_step") t.scenarioModuleChainStep();
             else if (scenario == "combined")     t.scenarioCombined();
             else if (scenario == "quit_dialogs") { t.scenarioQuitDialogs(); loops = 1; break; }
             else if (scenario == "sigterm_during_job") { t.scenarioSigtermDuringJob(); loops = 1; break; }

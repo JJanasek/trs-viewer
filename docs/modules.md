@@ -7,9 +7,9 @@ itself to the app through a registry.
 A module can add:
 
 - **pipeline stages** (transforms): `modules/clip/` is the example;
-- **analyses** in the Analyze menu: `modules/snr/` is the example.
-
-Chain steps will follow the same pattern.
+- **analyses** in the Analyze menu: `modules/snr/` is the example;
+- **chain steps** in the Chain Editor: `modules/average/average_step_gui.cpp`
+  is the example.
 
 | File in a module | Built into | May use |
 |---|---|---|
@@ -242,8 +242,72 @@ Rules for an analysis:
 - **Call `activeTraces()` again after a dialog** (once `returnToFile`
   succeeded): the user may have edited the pipeline meanwhile.
 - `order` places the entry in the menu: Leakage vs Frequency is 50, Average
-  Trace 90, SNR 100, Static SNR 110, CPA 150, Cross-Correlation 190, FFT Spectrum 200; the default is 1000,
-  at the end.
+  Trace 90, SNR 100, Static SNR 110, CPA 150, Cross-Correlation 190, FFT
+  Spectrum 200; the default is 1000, at the end.
+
+## A chain step
+
+A chain step is something the Chain Editor can replay on the active traces
+without asking anything. It goes in a `*_gui.cpp` file and registers a
+`ChainStepInfo` (`inc/chain_step_registry.h`):
+
+```cpp
+#include "chain_step_registry.h"
+#include "param_dialog.h"
+#include "transform_registry.h"   // ParamSpec, paramInt
+
+namespace {
+
+const std::vector<ParamSpec> kSpecs = {
+    ParamSpec::integer("count", "Traces:", 0, 0, 2147483647, "0 = all."),
+};
+
+const RegisterChainStep reg([] {
+    ChainStepInfo s;
+    s.id        = "my_step";              // saved in chain files
+    s.menu_text = "My Step…";             // in the editor's Add Step menu
+    s.edit = [](Workspace&, QWidget* parent, QJsonObject& params) {
+        return editParams(parent, "My Step", "What it does.", kSpecs, params);
+    };
+    s.summary = [](const QJsonObject& params) {
+        return QString("My Step — %1 traces").arg(paramInt(params, "count", 0));
+    };
+    s.run = [](Workspace& ws, const QJsonObject& params, QWidget* parent, QString& err) {
+        const TraceSource src = ws.activeTraces();
+        if (!src.file) { err = "No file loaded."; return false; }
+        // ... the work, then for example ws.addResultTab(...)
+        return true;
+    };
+    return s;
+}());
+
+}  // namespace
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Stable identifier. Chain files store it, so never rename it. |
+| `menu_text` | The entry in the Chain Editor's **Add Step** menu. |
+| `order` | Position among the modules' steps in that menu. |
+| `edit` | Asks for the parameters when the step is added; `false` cancels. Leave empty for a step without parameters. |
+| `summary` | The step's line in the editor's list. Defaults to `menu_text`. |
+| `run` | Does the step. `false` with `err` set stops the chain. |
+
+Rules:
+
+- **`run` returns when the work is done.** A chain runs its steps one after
+  another on the GUI thread, so there is no background job here: for long work
+  show a `QProgressDialog` on `parent` and stop when it is cancelled.
+- **No questions in `run`.** Everything it needs is in `params`, which `edit`
+  filled in; a step that asks is not replayable.
+- **Read the parameters with defaults** (`paramInt(params, "count", 0)`): a
+  chain file written by an older version of the module lacks the newer keys.
+- A step may add result tabs. The chain makes the trace tab active again
+  before the next step.
+
+In a chain file the step is `{"kind": "module", "module": "my_step",
+"params": {…}}`. A build without the module still loads and saves such a
+chain; running it stops at that step with a message.
 
 ## How it is built
 

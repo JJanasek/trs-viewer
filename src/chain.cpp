@@ -85,6 +85,10 @@ QString ChainStep::summary() const {
             .arg(pattern_defs.size()).arg(names.join(", "))
             .arg(pattern_strip ? QString(", then clear pipeline") : QString());
     }
+    case Kind::Module:
+        // What the Chain Editor shows comes from the step's registry entry
+        // (chainStepLabel); this is the fallback without one.
+        return QString("Module step \"%1\"").arg(module_kind);
     }
     return QString("?");
 }
@@ -127,6 +131,7 @@ static QString kindToStr(ChainStep::Kind k) {
     case ChainStep::Kind::LoadShifts:    return "load_shifts";
     case ChainStep::Kind::RunTTest:      return "run_ttest";
     case ChainStep::Kind::AlignPatterns: return "align_patterns";
+    case ChainStep::Kind::Module:        return "module";
     }
     return QString();
 }
@@ -141,6 +146,7 @@ static bool kindFromStr(const QString& s, ChainStep::Kind& out) {
     if (s == "load_shifts")    { out = ChainStep::Kind::LoadShifts;    return true; }
     if (s == "run_ttest")      { out = ChainStep::Kind::RunTTest;      return true; }
     if (s == "align_patterns") { out = ChainStep::Kind::AlignPatterns; return true; }
+    if (s == "module")         { out = ChainStep::Kind::Module;        return true; }
     return false;
 }
 
@@ -222,6 +228,10 @@ QJsonObject chainStepToJson(const ChainStep& s) {
         o["patterns"] = pa;
         break;
     }
+    case ChainStep::Kind::Module:
+        o["module"] = s.module_kind;
+        o["params"] = s.module_params;
+        break;
     }
     return o;
 }
@@ -335,6 +345,14 @@ bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err) {
             d.ref_count   = po.value("ref_count").toInt(1);
             d.refine_raw  = po.value("refine_raw").toBool(true);
             s.pattern_defs.push_back(d);
+        }
+        break;
+    case ChainStep::Kind::Module:
+        s.module_kind   = o.value("module").toString();
+        s.module_params = o.value("params").toObject();
+        if (s.module_kind.isEmpty()) {
+            err = "A module step without its \"module\" id";
+            return false;
         }
         break;
     }
