@@ -28,6 +28,9 @@ struct AnalysisInfo {
     QString tooltip;
     // Position in the menu: lower first; the same order sorts by id.
     int order = 1000;
+    // False: not in the Analyze menu. The main window runs it by its id from
+    // a place of its own (Crop & Merge, in the Process menu).
+    bool listed = true;
     // Runs the analysis, on the GUI thread, when its menu entry is chosen.
     std::function<void(Workspace&)> run;
 };

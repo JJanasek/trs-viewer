@@ -11,6 +11,7 @@ trs-viewer/
 │   ├── align/                  # Align Traces dialog
 │   ├── average/                # Average Trace: the analysis and the chain step
 │   ├── cpa/                    # CPA dialog, run and result window
+│   ├── crop/                   # Crop & Merge dialog
 │   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies
 │   ├── ttest/                  # t-test dialog, every kind of run, result views, chain step
 │   ├── xcorr/                  # Cross-Correlation dialog and result window

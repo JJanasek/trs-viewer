@@ -231,6 +231,8 @@ adding a pipeline stage). `modules/xcorr/` is the largest: a dialog that
 stays open while a range is drawn on the plot, and its own result window.
 `modules/cpa/` runs Python on the GUI thread and then a background job.
 `modules/align/` changes the tab (it stores an alignment).
+`modules/crop/` is not in the Analyze menu (`listed = false`): the main
+window runs it by its id from the Process menu.
 `modules/ttest/` is split over several files (the dialog and its runs, the
 result views, a header between them) and also serves a built-in chain step.
 
