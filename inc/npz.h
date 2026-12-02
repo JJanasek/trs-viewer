@@ -71,7 +71,8 @@ bool openNpzTraces(TrsFile& f, const std::string& path, std::string& error);
 // note: what was found. problem: why an archive that exists wasn't used.
 void attachLabelsNextTo(TrsFile& f, const QString& npy_path, QString& note, QString& problem);
 
-// Any kind of trace file: .npy with its labels, .npz, or TRS. For a .npy,
+// Any kind of trace file: .npy with its labels, .npz, a format a module
+// registered (file_format.h), or TRS. For a .npy,
 // labels that couldn't be used are a note on the file. A TrsFile::PartOpener.
 bool openTraceFile(TrsFile& f, const std::string& path, std::string& error);
 

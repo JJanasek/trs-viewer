@@ -9,7 +9,8 @@ A module can add:
 - **pipeline stages** (transforms): `modules/clip/` is the example;
 - **analyses** in the Analyze menu: `modules/snr/` is the example;
 - **chain steps** in the Chain Editor: `modules/average/average_step_gui.cpp`
-  is the example.
+  is the example;
+- **file formats** to open and to export: `modules/csv/` is the example.
 
 | File in a module | Built into | May use |
 |---|---|---|
@@ -322,6 +323,73 @@ Rules:
 In a chain file the step is `{"kind": "module", "module": "my_step",
 "params": {…}}`. A build without the module still loads and saves such a
 chain; running it stops at that step with a message.
+
+## A file format
+
+A format is a reader, a writer, or both, in a file that is not `*_gui.cpp`
+(it needs no widgets, so it also works in `trs-cli` and in unit tests). It
+registers a `FileFormatInfo` (`inc/file_format.h`):
+
+```cpp
+#include "file_format.h"
+
+namespace {
+
+bool openMine(TrsFile& f, const std::string& path, std::string& err) {
+    std::vector<float> samples;          // row-major: samples[trace * n_samples + i]
+    int32_t n_traces = 0, n_samples = 0;
+    // ... read the file ...
+    return f.openFromArray(samples.data(), n_traces, n_samples, path);
+}
+
+class MineWriter : public TraceWriter {
+public:
+    bool write(const float* samples, const uint8_t* data, QString& err) override { /* one trace */ return true; }
+    bool finish(QString& err) override { /* flush, close */ return true; }
+};
+
+const RegisterFileFormat reg([] {
+    FileFormatInfo f;
+    f.id         = "mine";
+    f.name       = "My format";          // in menus and file dialogs
+    f.extensions = {"mine"};             // a file is yours by its extension
+    f.open       = openMine;
+    f.create     = [](const QString& path, const TraceSetShape& shape, QString& err)
+                       -> std::unique_ptr<TraceWriter> { return std::make_unique<MineWriter>(); };
+    return f;
+}());
+
+}  // namespace
+```
+
+What the entry gives the format:
+
+- **`open`**: File › Open, drag and drop, Recent files and *Open Several Files
+  as One* take its extensions. The file becomes a normal trace tab: pipeline,
+  alignment and every analysis work on it.
+- **`create`**: an entry *Traces as My format…* in File › Export, with the same
+  dialog as the other trace exports (range of traces, pipeline on or off,
+  alignment). The app does the reading, shifting and processing and hands the
+  writer one finished trace at a time; `shape` says how many traces and
+  samples are coming and how many data bytes each trace has.
+
+Rules:
+
+- **`openFromArray` copies into memory**, so a reader written this way is for
+  files that fit in RAM. For per-trace data bytes pass them to
+  `openFromArray` and name the fields with `setParamMap()`.
+- **The writer gets float32 samples** after the pipeline. `shape.source` is
+  the header of the file they come from, for its scale and field names.
+- **`finish()` is not called** after a failure or a cancelled export: clean up
+  in the destructor.
+- **Extensions are unique**: `trs`, `trslist`, `npy`, `npz` and any extension
+  another format has are refused.
+- From code, `exportTracesWith(format, path, file, range, pipeline, progress,
+  err)` runs the same export, and `openTraceFile()` (`inc/npz.h`) opens any
+  registered format.
+
+Not covered yet: the Chain Editor's Export step still offers only TRS, NPY
+and NPZ.
 
 ## How it is built
 

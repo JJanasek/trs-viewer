@@ -1,4 +1,5 @@
 #include "combine_dialog.h"
+#include "file_format.h"
 #include "npz.h"
 #include "theme.h"
 #include "trs_file.h"
@@ -291,7 +292,9 @@ bool showCombineDialog(QWidget* parent, const QStringList& paths, const QString&
     QObject::connect(btn_add, &QPushButton::clicked, &dlg, [&]() {
         const QString dir = entries.empty() ? browse_dir : QFileInfo(entries.back().path).absolutePath();
         addPaths(movableOpenFileNames(&dlg, "Add trace files", dir,
-                                               "Trace files (*.trs *.npy *.npz);;All files (*)"));
+                                               QString("Trace files (%1);;All files (*)")
+                                                   .arg((QStringList{"*.trs", "*.npy", "*.npz"}
+                                                         + FileFormatRegistry::instance().openPatterns()).join(' '))));
     });
     QObject::connect(btn_add_dir, &QPushButton::clicked, &dlg, [&]() {
         const QString dir = entries.empty() ? browse_dir : QFileInfo(entries.back().path).absolutePath();

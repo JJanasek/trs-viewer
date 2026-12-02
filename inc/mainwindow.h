@@ -217,6 +217,7 @@ private slots:
     void onOpenNpyTraces();
     void onExportNpy();
     void onExportNpz();
+    void onExportFormat(const QString& format_id);
     void onExportDataset();
     void onDragAlignChanged();
     void onUndoAction();

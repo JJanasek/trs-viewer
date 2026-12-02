@@ -10,6 +10,7 @@ trs-viewer/
 │   ├── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
 │   ├── align/                  # Align Traces dialog
 │   ├── average/                # Average Trace: the analysis and the chain step
+│   ├── csv/                    # CSV file format (open and export), the format example
 │   ├── cpa/                    # CPA dialog, run and result window
 │   ├── crop/                   # Crop & Merge dialog
 │   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies

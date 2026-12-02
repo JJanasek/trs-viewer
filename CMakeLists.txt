@@ -168,6 +168,7 @@ add_library(trs-core STATIC
     src/shifts_io.cpp
     src/processing.cpp
     src/transform_registry.cpp
+    src/file_format.cpp
     src/transforms_builtin.cpp
     src/snr.cpp
     src/ttest.cpp

@@ -1163,6 +1163,54 @@ struct GuiTestAccess {
         drv.step([this]() { return drv.dialogsAnswered(); });
     }
 
+    // A module's file format (modules/csv, file_format.h): File › Export has
+    // its entry, the export goes through the usual dialogs, and the file
+    // opens again in a tab like any trace file, with the same samples.
+    void scenarioModuleFileFormat() {
+        const QString out = QDir::tempPath() + QString("/gui_soak_%1.csv").arg(QCoreApplication::applicationPid());
+        useFileTab();
+        drv.then([this, out]() {
+            QFile::remove(out);
+            bool in_menu = false;
+            for (QAction* a : w.findChildren<QAction*>()) in_menu = in_menu || a->text().startsWith("Traces as CSV");
+            if (!in_menu) drv.fail("File > Export has no CSV entry");
+        });
+        drv.onDialog("Export as CSV (one trace per row) — configuration", [](QDialog* d) {
+            const auto spins = d->findChildren<QSpinBox*>();
+            if (spins.size() < 2) return false;
+            spins[0]->setValue(2);     // first trace
+            spins[1]->setValue(5);     // count
+            return clickOk(d);
+        });
+        drv.onDialog("Export as CSV (one trace per row)", [out](QDialog* d) {
+            auto* fd = qobject_cast<QFileDialog*>(d);
+            if (!fd) return false;
+            if (auto* name = fd->findChild<QLineEdit*>("fileNameEdit")) name->setText(out);
+            QMetaObject::invokeMethod(fd, "accept", Qt::QueuedConnection);
+            return true;
+        });
+        drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
+        drv.then([this]() { w.onExportFormat("csv"); });
+        drv.step([this]() { return drv.dialogsAnswered(); });
+        drv.then([this, out]() {
+            auto src = w.activeDs().file;
+            const int before = tabs();
+            w.openAnyFile(out);
+            QFile::remove(out);
+            if (tabs() != before + 1) return drv.fail("the exported CSV did not open in a tab");
+            auto copy = w.activeDs().file;
+            if (copy->header().num_traces != 5 || copy->header().num_samples != src->header().num_samples)
+                return drv.fail(QString("the CSV has %1 traces of %2 samples")
+                                    .arg(copy->header().num_traces).arg(copy->header().num_samples));
+            const int64_t at = src->header().num_samples / 2;
+            const float a = copy->readSample(0, at), b = src->readSample(2, at);
+            if (std::abs(a - b) > 1e-6f * std::max(1.0f, std::abs(b)))
+                return drv.fail(QString("a sample changed in the CSV: %1 for %2").arg(a).arg(b));
+            w.closeDatasetAt(w.active_idx_);
+        });
+        drv.step([]() { QApplication::processEvents(); return true; });
+    }
+
     // A module's chain step (modules/average, chain_step_registry.h): it is
     // registered, describes itself, runs through the chain's own dispatch,
     // adds its result tab and leaves the trace tab active for the next step.
@@ -1401,6 +1449,7 @@ int main(int argc, char** argv) {
             else if (scenario == "module_transform") t.scenarioModuleTransform();
             else if (scenario == "snr")          t.scenarioSnr();
             else if (scenario == "module_chain_step") t.scenarioModuleChainStep();
+            else if (scenario == "module_file_format") t.scenarioModuleFileFormat();
             else if (scenario == "combined")     t.scenarioCombined();
             else if (scenario == "quit_dialogs") { t.scenarioQuitDialogs(); loops = 1; break; }
             else if (scenario == "sigterm_during_job") { t.scenarioSigtermDuringJob(); loops = 1; break; }

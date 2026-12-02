@@ -26,6 +26,7 @@
 #include "heatmap_window.h"
 #include "analysis_registry.h"
 #include "chain_step_registry.h"
+#include "file_format.h"
 #include "ttest_gui.h"
 #include "align_gui.h"
 #include "flow_layout.h"
@@ -1066,6 +1067,18 @@ void MainWindow::openAnyFile(const QString& path) {
     if (lower.endsWith(".npy") || lower.endsWith(".npz")) {
         updateRecentDir("npy", path);
         openNpyTraces(path);
+    } else if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(path); fmt && fmt->open) {
+        // A format from a module (file_format.h).
+        updateRecentDir("trs", path);
+        crumb("open %s as %s", qPrintable(path), qPrintable(fmt->id));
+        auto f = std::make_shared<TrsFile>();
+        std::string err;
+        if (!fmt->open(*f, path.toStdString(), err)) {
+            QMessageBox::critical(this, QString("Error opening the %1 file").arg(fmt->name),
+                                  QString::fromStdString(err));
+            return;
+        }
+        showTraceSet(std::move(f), QFileInfo(path).fileName(), path);
     } else {
         updateRecentDir("trs", path);
         openFile(path);
@@ -1204,7 +1217,9 @@ QWidget* MainWindow::buildStartPage() {
 
 static bool isOpenableTraceFile(const QString& path) {
     const QString l = path.toLower();
-    return l.endsWith(".trs") || l.endsWith(".trslist") || l.endsWith(".npy") || l.endsWith(".npz");
+    if (l.endsWith(".trs") || l.endsWith(".trslist") || l.endsWith(".npy") || l.endsWith(".npz")) return true;
+    const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(path);
+    return fmt && fmt->open;
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent* e) {
@@ -1289,6 +1304,13 @@ void MainWindow::setupMenuBar() {
     auto* act_exp_npz = new QAction("Traces as NP&Z (traces + data)…", this);
     connect(act_exp_npz, &QAction::triggered, this, &MainWindow::onExportNpz);
     export_menu->addAction(act_exp_npz);
+    // The formats modules added (file_format.h).
+    for (const FileFormatInfo& fmt : FileFormatRegistry::instance().all()) {
+        if (!fmt.create) continue;
+        auto* act = new QAction(QString("Traces as %1…").arg(fmt.name), this);
+        connect(act, &QAction::triggered, this, [this, id = fmt.id]() { onExportFormat(id); });
+        export_menu->addAction(act);
+    }
     auto* act_exp_dataset = new QAction("&Dataset (NPZ)…", this);
     connect(act_exp_dataset, &QAction::triggered, this, &MainWindow::onExportDataset);
     export_menu->addAction(act_exp_dataset);
@@ -1705,7 +1727,9 @@ void MainWindow::updateRecentDir(const QString& key, const QString& file_path) {
 void MainWindow::onOpenFile() {
     QStringList paths = movableOpenFileNames(
         this, "Open trace file(s)", recentDir("trs"),
-        "Trace files (*.trs *.trslist *.npy *.npz);;All files (*)");
+        QString("Trace files (%1);;All files (*)")
+            .arg((QStringList{"*.trs", "*.trslist", "*.npy", "*.npz"}
+                  + FileFormatRegistry::instance().openPatterns()).join(' ')));
     if (paths.isEmpty()) return;
     updateRecentDir("trs", paths.last());
     // Each becomes its own tab; loaded
@@ -4211,6 +4235,79 @@ void MainWindow::onExportNpy() {
     } else {
         QMessageBox::information(this, "Exported",
             QString("Saved %1 × %2 matrix to:\n%3").arg(n_written).arg(output->output_samples).arg(path));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export traces in a format a module registered (file_format.h): the same
+// range and processing choices as the exports above, written by the format.
+// ---------------------------------------------------------------------------
+void MainWindow::onExportFormat(const QString& format_id) {
+    const FileFormatInfo* fmt = FileFormatRegistry::instance().find(format_id);
+    if (!fmt || !fmt->create) return;
+    const QString title = QString("Export as %1").arg(fmt->name);
+    if (!hasActiveDs() || activeDs().is_result) {
+        QMessageBox::information(this, title, "No file loaded."); return;
+    }
+    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
+    const std::shared_ptr<TrsFile> run_file = activeDs().file;
+    const TrsHeader& h = run_file->header();
+
+    QDialog cfg(this);
+    cfg.setWindowTitle(title + " — configuration");
+    auto* fl     = new QFormLayout(&cfg);
+    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
+    auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces); sp_count->setValue(h.num_traces);
+    fl->addRow("First trace:", sp_first);
+    fl->addRow("Count:",       sp_count);
+    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
+
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
+    fl->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
+    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
+
+    QStringList patterns;
+    for (const QString& e : fmt->extensions) patterns << "*." + e;
+    QString path = pickSaveFile(this, title, recentDir("export_" + fmt->id),
+                                QString("%1 (%2)").arg(fmt->name, patterns.join(' ')));
+    if (path.isEmpty()) return;
+    if (QFileInfo(path).suffix().isEmpty()) path += "." + fmt->extensions.front();
+    updateRecentDir("export_" + fmt->id, path);
+
+    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
+    prog.setWindowModality(Qt::WindowModal);
+    prog.setMinimumDuration(400);
+
+    TraceExportRange range;
+    range.first_trace        = output->first;
+    range.count              = output->count;
+    range.shifts             = output->alignment.shifts;
+    range.shifts_first_trace = output->alignment_first;
+    range.first_sample       = output->sample_first;
+    range.num_samples        = output->sample_count;
+    range.read_lo            = 0;
+    range.read_hi            = output->read_end;
+    QString err;
+    int32_t n_written = 0;
+    const bool ok = exportTracesWith(*fmt, path, run_file.get(), range, output->pipeline,
+                                     [&prog](int32_t done, int32_t total) {
+                                         prog.setMaximum(total);
+                                         prog.setValue(done);
+                                         QApplication::processEvents();
+                                         return !prog.wasCanceled();
+                                     },
+                                     err, &n_written);
+    prog.close();
+    if (!ok) {
+        if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
+    } else {
+        QMessageBox::information(this, "Exported",
+            QString("Saved %1 traces of %2 samples to:\n%3").arg(n_written).arg(output->output_samples).arg(path));
     }
 }
 

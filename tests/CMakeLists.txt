@@ -68,6 +68,8 @@ add_trs_test(test_spectral)
 add_trs_test(test_chain)
 add_trs_test(test_transform_registry)
 trs_link_modules(test_transform_registry)   # the modules' stages are checked too
+add_trs_test(test_file_format)
+trs_link_modules(test_file_format)          # modules/csv is the format tested
 
 # Plain vs live t-test timing on a real TRS file — a manual benchmark, not a
 # test, so it is built but not registered with ctest.
@@ -95,7 +97,7 @@ gtest_discover_tests(test_heatmap)
 add_executable(gui_soak gui_soak.cpp)
 target_link_libraries(gui_soak PRIVATE trs-viewer-objs)
 trs_link_gui_modules(gui_soak)
-set(GUI_SOAK_SCENARIOS ttest average fft cpa cpa_top_curves plot_whole_trace export_npz alignment_export npy_labels combined_npy snapshots module_transform module_chain_step snr combined quit_dialogs sigterm_during_job
+set(GUI_SOAK_SCENARIOS ttest average fft cpa cpa_top_curves plot_whole_trace export_npz alignment_export npy_labels combined_npy snapshots module_transform module_chain_step module_file_format snr combined quit_dialogs sigterm_during_job
     crash_quit_xcorr crash_job_during_modal crash_close_tab_drawing crash_nonmodal_other_tab)
 foreach(sc ${GUI_SOAK_SCENARIOS})
     add_test(NAME gui_soak.${sc} COMMAND gui_soak --scenario ${sc} --loops 3)
