@@ -1342,6 +1342,22 @@ bool MainWindow::returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* par
     return false;
 }
 
+QString MainWindow::pickOpenFile(QWidget* parent, const QString& caption, const QString& dir,
+                                 const QString& filter) {
+    const std::shared_ptr<TrsFile> file =
+        hasActiveDs() && !activeDs().is_result ? activeDs().file : nullptr;
+    const QString p = movableOpenFileName(parent, caption, dir, filter);
+    return p.isEmpty() || !returnToFile(file, this) ? QString() : p;
+}
+
+QString MainWindow::pickSaveFile(QWidget* parent, const QString& caption, const QString& dir,
+                                 const QString& filter) {
+    const std::shared_ptr<TrsFile> file =
+        hasActiveDs() && !activeDs().is_result ? activeDs().file : nullptr;
+    const QString p = movableSaveFileName(parent, caption, dir, filter);
+    return p.isEmpty() || !returnToFile(file, this) ? QString() : p;
+}
+
 void MainWindow::activateDatasetForWidget(PlotWidget* pw) {
     int idx = datasetIndexForWidget(pw);
     if (idx < 0 || idx == active_idx_) return;
@@ -2087,7 +2103,7 @@ void MainWindow::updateRecentDir(const QString& key, const QString& file_path) {
 }
 
 void MainWindow::onOpenFile() {
-    QStringList paths = QFileDialog::getOpenFileNames(
+    QStringList paths = movableOpenFileNames(
         this, "Open trace file(s)", recentDir("trs"),
         "Trace files (*.trs *.trslist *.npy *.npz);;All files (*)");
     if (paths.isEmpty()) return;
@@ -3424,7 +3440,7 @@ void MainWindow::onExportTrs() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(range_dlg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    QString path = QFileDialog::getSaveFileName(
+    QString path = pickSaveFile(
         this, "Export processed TRS", recentDir("trs"), "TRS files (*.trs)");
     if (path.isEmpty()) return;
     updateRecentDir("trs", path);
@@ -3461,7 +3477,7 @@ void MainWindow::onExportTrs() {
 // prefetched, so picking a small range out of a huge file never touches more
 // of it than the requested traces actually need.
 void MainWindow::onImportTraceSubset() {
-    QString src_path = QFileDialog::getOpenFileName(
+    QString src_path = movableOpenFileName(
         this, "Import Trace Subset — source TRS file",
         recentDir("trs"), "TRS files and trace lists (*.trs *.trslist);;All files (*)");
     if (src_path.isEmpty()) return;
@@ -3496,12 +3512,12 @@ void MainWindow::onImportTraceSubset() {
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
     const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (range_dlg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    if (execMovable(range_dlg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
     int32_t first = static_cast<int32_t>(sp_first->value());
     int32_t count = static_cast<int32_t>(sp_count->value());
 
-    QString out_path = QFileDialog::getSaveFileName(
+    QString out_path = pickSaveFile(
         this, "Import Trace Subset — save as", recentDir("trs"), "TRS files (*.trs)");
     if (out_path.isEmpty()) return;
     updateRecentDir("trs", out_path);
@@ -3739,7 +3755,7 @@ static bool readNpyScalar(const std::vector<uint8_t>& bytes, double& out) {
 // ---------------------------------------------------------------------------
 
 void MainWindow::onLoadNpyTTest() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = pickOpenFile(
         this, "Load t-test NPY/NPZ", recentDir("npy"),
         "NumPy files (*.npy *.npz);;All files (*)");
     if (path.isEmpty()) return;
@@ -3812,7 +3828,7 @@ void MainWindow::onLoadNpyTTest() {
 
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     connect(btn_exp_npy, &QPushButton::clicked, dlg, [dlg, current_ptr]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export t-test as NumPy",
+        QString p = movableSaveFileName(dlg, "Export t-test as NumPy",
                                                  MainWindow::recentDir("npy"), "NumPy files (*.npy)");
         if (p.isEmpty()) return;
         MainWindow::updateRecentDir("npy", p);
@@ -4698,7 +4714,7 @@ static void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t r
 
     auto* btn_exp_png = new QPushButton("Export PNG…");
     QObject::connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export as PNG", MainWindow::recentDir("export"), "PNG images (*.png)");
+        QString p = movableSaveFileName(dlg, "Export as PNG", MainWindow::recentDir("export"), "PNG images (*.png)");
         if (p.isEmpty()) return;
         MainWindow::updateRecentDir("export", p);
         if (!heatmap->exportPng(p))
@@ -4709,7 +4725,7 @@ static void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t r
 
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export as NumPy", MainWindow::recentDir("npy"), "NumPy files (*.npy)");
+        QString p = movableSaveFileName(dlg, "Export as NumPy", MainWindow::recentDir("npy"), "NumPy files (*.npy)");
         if (p.isEmpty()) return;
         MainWindow::updateRecentDir("npy", p);
         FILE* fp = std::fopen(p.toLocal8Bit().constData(), "wb");
@@ -4754,7 +4770,7 @@ static void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t r
 }
 
 void MainWindow::onLoadNpyHeatmap() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = pickOpenFile(
         this, "Load heatmap NPY", recentDir("npy"), "NumPy files (*.npy);;All files (*)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
@@ -4790,7 +4806,7 @@ void MainWindow::onLoadNpyHeatmap() {
 // present) becomes the shared X axis instead of a curve of its own.
 // ---------------------------------------------------------------------------
 void MainWindow::onLoadSpectrumNpz() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = pickOpenFile(
         this, "Load Spectrum NPZ", recentDir("npy"), "NumPy archives (*.npz);;All files (*)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
@@ -4993,7 +5009,7 @@ void MainWindow::onLoadSpectrumNpz() {
 // Open NPY / NPZ file as a trace set (loads into the main viewer)
 // ---------------------------------------------------------------------------
 void MainWindow::onOpenNpyTraces() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = movableOpenFileName(
         this, "Open NPY/NPZ as traces",
         recentDir("npy"), "NumPy files (*.npy *.npz);;All files (*)");
     if (path.isEmpty()) return;
@@ -5276,7 +5292,7 @@ void MainWindow::onExportNpy() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    QString path = QFileDialog::getSaveFileName(
+    QString path = pickSaveFile(
         this, "Export traces as NPY", recentDir("npy"), "NumPy files (*.npy)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
@@ -5336,7 +5352,7 @@ void MainWindow::onExportNpz() {
     const int64_t bytes = 2 * static_cast<int64_t>(output->written) * output->output_samples * sizeof(float);
     if (!confirmMemory(this, bytes, "The export")) return;
 
-    QString path = QFileDialog::getSaveFileName(
+    QString path = pickSaveFile(
         this, "Export traces as NPZ", recentDir("npy"), "NumPy archives (*.npz)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
@@ -7292,7 +7308,7 @@ void MainWindow::buildTTestResultTab(const std::shared_ptr<TTestAccumulator>& ac
             [pw](double v) { pw->setThresholds(true, v, -v); });
 
     connect(btn_exp_trs, &QPushButton::clicked, pw, [this, current_ptr]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export t-test as TRS",
+        QString path = pickSaveFile(this, "Export t-test as TRS",
                                                     MainWindow::recentDir("trs"), "TRS files (*.trs)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("trs", path);
@@ -7314,7 +7330,7 @@ void MainWindow::buildTTestResultTab(const std::shared_ptr<TTestAccumulator>& ac
     });
 
     connect(btn_exp_npy, &QPushButton::clicked, pw, [this, current_ptr, current_df]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export t-test as NumPy",
+        QString path = pickSaveFile(this, "Export t-test as NumPy",
                                                     MainWindow::recentDir("npy"), "NumPy archive (*.npz)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("npy", path);
@@ -7775,7 +7791,7 @@ void MainWindow::onCropEdit() {
         const std::shared_ptr<TrsFile> src = activeDs().file;
         const TrsHeader& h = src->header();
 
-        QString path = QFileDialog::getSaveFileName(
+        QString path = pickSaveFile(
             dlg, "Export cropped TRS", MainWindow::recentDir("trs"), "TRS files (*.trs)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("trs", path);
@@ -8527,7 +8543,7 @@ void MainWindow::onRunXCorr() {
     auto* btn_autoclip2 = makeAutoClipRow(heatmap, sp_vmin, sp_vmax, &sp_clip_pct2);
 
     connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Export heatmap as PNG",
+        QString path = pickSaveFile(dlg, "Export heatmap as PNG",
                                                     MainWindow::recentDir("export"), "PNG images (*.png)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("export", path);
@@ -8538,7 +8554,7 @@ void MainWindow::onRunXCorr() {
     });
 
     connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Export matrix as NumPy",
+        QString path = pickSaveFile(dlg, "Export matrix as NumPy",
                                                     MainWindow::recentDir("npy"), "NumPy files (*.npy)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("npy", path);
@@ -8634,7 +8650,7 @@ void MainWindow::onRunXCorr() {
         int32_t cols = result_ptr->cols;
         if (rows <= 0 || cols <= 0) return;
 
-        QString path = QFileDialog::getSaveFileName(dlg, "Export correlation traces as TRS",
+        QString path = pickSaveFile(dlg, "Export correlation traces as TRS",
                                                     MainWindow::recentDir("trs"), "TRS files (*.trs);;All files (*)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("trs", path);
@@ -11208,7 +11224,7 @@ void MainWindow::onPatternEditor() {
     connect(btn_save, &QPushButton::clicked, dlg, [=]() {
         const int i = dsIndex();
         if (i < 0) return;
-        const QString path = QFileDialog::getSaveFileName(dlg, "Save pattern shifts",
+        const QString path = pickSaveFile(dlg, "Save pattern shifts",
             recentDir("chain"), "Shift tables (*.csv);;All files (*)");
         if (path.isEmpty()) return;
         updateRecentDir("chain", path);
@@ -11219,7 +11235,7 @@ void MainWindow::onPatternEditor() {
     connect(btn_load, &QPushButton::clicked, dlg, [=]() {
         const int i = dsIndex();
         if (i < 0) return;
-        const QString path = QFileDialog::getOpenFileName(dlg, "Load pattern shifts",
+        const QString path = pickOpenFile(dlg, "Load pattern shifts",
             recentDir("chain"), "Shift tables (*.csv *.txt);;All files (*)");
         if (path.isEmpty()) return;
         updateRecentDir("chain", path);
@@ -11904,7 +11920,7 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
     // are treated as discarded/omitted, same as a live run's threshold
     // filter — so a hand-edited or filtered export can leave traces out.
     connect(btn_load_shifts, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getOpenFileName(dlg, "Load alignment shifts",
+        QString path = pickOpenFile(dlg, "Load alignment shifts",
                                                      MainWindow::recentDir("align_shifts"),
                                                      "Shift tables (*.csv *.txt);;All files (*)");
         if (path.isEmpty()) return;
@@ -11956,7 +11972,7 @@ void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToCh
                 "per-tile Export (TRS/NPY/NPZ) buttons instead.");
             return;
         }
-        QString path = QFileDialog::getSaveFileName(dlg, "Export alignment shifts",
+        QString path = pickSaveFile(dlg, "Export alignment shifts",
                                                      MainWindow::recentDir("align_shifts"),
                                                      "CSV files (*.csv);;All files (*)");
         if (path.isEmpty()) return;
@@ -12348,7 +12364,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             case 1: title = "Export traces as NPY";    filter = "NumPy files (*.npy)";      break;
             default: title = "Export traces as NPZ";   filter = "NumPy archives (*.npz)";   break;
             }
-            path = QFileDialog::getSaveFileName(msg_parent, title, recentDir("chain"), filter);
+            path = pickSaveFile(msg_parent, title, recentDir("chain"), filter);
             if (path.isEmpty()) { err = "Export cancelled."; return false; }
             updateRecentDir("chain", path);
         }
@@ -12422,7 +12438,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
         }
         QString path = step.path;
         if (path.isEmpty()) {
-            path = QFileDialog::getSaveFileName(msg_parent, "Export alignment shifts",
+            path = pickSaveFile(msg_parent, "Export alignment shifts",
                                                  recentDir("chain"), "CSV files (*.csv)");
             if (path.isEmpty()) { err = "Export cancelled."; return false; }
             updateRecentDir("chain", path);
@@ -12433,7 +12449,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
     case ChainStep::Kind::LoadShifts: {
         QString path = step.path;
         if (path.isEmpty()) {
-            path = QFileDialog::getOpenFileName(msg_parent, "Load alignment shifts",
+            path = pickOpenFile(msg_parent, "Load alignment shifts",
                 recentDir("chain"), "Shift tables (*.csv *.txt);;All files (*)");
             if (path.isEmpty()) { err = "Load cancelled."; return false; }
             updateRecentDir("chain", path);
@@ -12615,7 +12631,7 @@ void MainWindow::onChainEditor() {
             QString filter = combo_fmt->currentIndex() == 0 ? "TRS files (*.trs)"
                             : combo_fmt->currentIndex() == 1 ? "NumPy files (*.npy)"
                                                                : "NumPy archives (*.npz)";
-            QString p = QFileDialog::getSaveFileName(&d, "Output path", recentDir("chain"), filter);
+            QString p = pickSaveFile(&d, "Output path", recentDir("chain"), filter);
             if (!p.isEmpty()) le_path->setText(p);
         });
 
@@ -12656,9 +12672,9 @@ void MainWindow::onChainEditor() {
         fl->addRow("File:", path_row);
         connect(btn_browse, &QPushButton::clicked, &d, [&]() {
             QString p = is_export
-                ? QFileDialog::getSaveFileName(&d, "Shift table path", recentDir("chain"),
+                ? pickSaveFile(&d, "Shift table path", recentDir("chain"),
                                                 "CSV files (*.csv)")
-                : QFileDialog::getOpenFileName(&d, "Shift table path", recentDir("chain"),
+                : pickOpenFile(&d, "Shift table path", recentDir("chain"),
                                                 "Shift tables (*.csv *.txt);;All files (*)");
             if (!p.isEmpty()) le_path->setText(p);
         });
@@ -12770,7 +12786,7 @@ void MainWindow::onChainEditor() {
     });
 
     connect(btn_load, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getOpenFileName(dlg, "Load Chain",
+        QString path = pickOpenFile(dlg, "Load Chain",
             recentDir("chain"), "Chain files (*.json);;All files (*)");
         if (path.isEmpty()) return;
         updateRecentDir("chain", path);
@@ -12785,7 +12801,7 @@ void MainWindow::onChainEditor() {
     });
     connect(btn_save, &QPushButton::clicked, dlg, [=]() {
         if (steps->empty()) return;
-        QString path = QFileDialog::getSaveFileName(dlg, "Save Chain",
+        QString path = pickSaveFile(dlg, "Save Chain",
             recentDir("chain"), "Chain files (*.json)");
         if (path.isEmpty()) return;
         updateRecentDir("chain", path);
@@ -13288,7 +13304,7 @@ void MainWindow::showBitScanResult(std::shared_ptr<BitScanResult> r, const QStri
     connect(tbl, &QTableWidget::cellDoubleClicked, dlg, showCurve);
 
     connect(btn_npz, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Save the t-test on every bit", recentDir("npy"), "NumPy archive (*.npz)");
+        QString path = pickSaveFile(dlg, "Save the t-test on every bit", recentDir("npy"), "NumPy archive (*.npz)");
         if (path.isEmpty()) return;
         if (!path.endsWith(".npz", Qt::CaseInsensitive)) path += ".npz";
         updateRecentDir("npy", path);
@@ -13315,7 +13331,7 @@ void MainWindow::showBitScanResult(std::shared_ptr<BitScanResult> r, const QStri
         else statusBar()->showMessage("Saved " + path, 8000);
     });
     connect(btn_csv, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Save the table", recentDir("export"), "CSV (*.csv)");
+        QString path = pickSaveFile(dlg, "Save the table", recentDir("export"), "CSV (*.csv)");
         if (path.isEmpty()) return;
         if (!path.endsWith(".csv", Qt::CaseInsensitive)) path += ".csv";
         updateRecentDir("export", path);
@@ -13531,7 +13547,7 @@ void MainWindow::showCpaResult(std::shared_ptr<CpaResult> result_ptr, int64_t co
 
     // Export .npy
     connect(btn_exp_npy, &QPushButton::clicked, dlg, [this, result_ptr, n_rows, NS]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export CPA result", MainWindow::recentDir("npy"), "NumPy (*.npy)");
+        QString path = pickSaveFile(this, "Export CPA result", MainWindow::recentDir("npy"), "NumPy (*.npy)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("npy", path);
         QFile f(path);
@@ -13821,7 +13837,7 @@ void MainWindow::onRunSNR() {
 
             auto* btn_exp_npy = new QPushButton("Export .npy…");
             connect(btn_exp_npy, &QPushButton::clicked, pw, [this, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(this, "Export SNR as NumPy",
+                QString path = pickSaveFile(this, "Export SNR as NumPy",
                                                             MainWindow::recentDir("npy"), "NumPy files (*.npy)");
                 if (path.isEmpty()) return;
                 MainWindow::updateRecentDir("npy", path);
@@ -14013,7 +14029,7 @@ void MainWindow::onRunStaticSNR() {
 
             auto* btn_exp_npy = new QPushButton("Export .npy…");
             connect(btn_exp_npy, &QPushButton::clicked, pw, [this, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(this, "Export static SNR as NumPy",
+                QString path = pickSaveFile(this, "Export static SNR as NumPy",
                                                             MainWindow::recentDir("npy"), "NumPy files (*.npy)");
                 if (path.isEmpty()) return;
                 MainWindow::updateRecentDir("npy", path);
@@ -14538,7 +14554,7 @@ void MainWindow::showFftResult(std::shared_ptr<FftResultInfo> info) {
     auto spec = info->spectrum;
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     connect(btn_exp_npy, &QPushButton::clicked, pw, [this, spec]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export FFT spectrum as NumPy",
+        QString path = pickSaveFile(this, "Export FFT spectrum as NumPy",
                                                     MainWindow::recentDir("npy"), "NumPy files (*.npy)");
         if (path.isEmpty()) return;
         MainWindow::updateRecentDir("npy", path);
@@ -15211,7 +15227,7 @@ void MainWindow::onExportDataset() {
         return;
 
     // ── Pick output path ──────────────────────────────────────────────────
-    QString out_path = QFileDialog::getSaveFileName(
+    QString out_path = pickSaveFile(
         this, "Export Dataset", recentDir("npy"), "NumPy archive (*.npz)");
     if (out_path.isEmpty()) return;
     updateRecentDir("npy", out_path);

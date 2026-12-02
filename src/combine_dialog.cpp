@@ -10,6 +10,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
+#include "movable_dialog.h"
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -289,7 +290,7 @@ bool showCombineDialog(QWidget* parent, const QStringList& paths, const QString&
     };
     QObject::connect(btn_add, &QPushButton::clicked, &dlg, [&]() {
         const QString dir = entries.empty() ? browse_dir : QFileInfo(entries.back().path).absolutePath();
-        addPaths(QFileDialog::getOpenFileNames(&dlg, "Add trace files", dir,
+        addPaths(movableOpenFileNames(&dlg, "Add trace files", dir,
                                                "Trace files (*.trs *.npy *.npz);;All files (*)"));
     });
     QObject::connect(btn_add_dir, &QPushButton::clicked, &dlg, [&]() {
@@ -301,7 +302,7 @@ bool showCombineDialog(QWidget* parent, const QStringList& paths, const QString&
         for (const char* view : {"listView", "treeView"})
             if (auto* v = fd.findChild<QAbstractItemView*>(view))
                 v->setSelectionMode(QAbstractItemView::ExtendedSelection);
-        if (fd.exec() != QDialog::Accepted) return;
+        if (execMovable(fd) != QDialog::Accepted) return;
         QStringList files;
         QStringList empty;
         for (const QString& folder : fd.selectedFiles()) {
@@ -315,7 +316,7 @@ bool showCombineDialog(QWidget* parent, const QStringList& paths, const QString&
                                      "No trace files in: " + empty.join(", "));
     });
     QObject::connect(btn_browse, &QPushButton::clicked, &dlg, [&]() {
-        const QString p = QFileDialog::getSaveFileName(&dlg, "Save file list as", ed_list->text(),
+        const QString p = movableSaveFileName(&dlg, "Save file list as", ed_list->text(),
                                                        "Trace lists (*.trslist)");
         if (p.isEmpty()) return;
         ed_list->setText(p.endsWith(".trslist", Qt::CaseInsensitive) ? p : p + ".trslist");
@@ -341,7 +342,7 @@ bool showCombineDialog(QWidget* parent, const QStringList& paths, const QString&
     });
 
     refresh();
-    if (dlg.exec() != QDialog::Accepted) return false;
+    if (execMovable(dlg) != QDialog::Accepted) return false;
     st.setValue("combine/save_list", chk_save->isChecked());
 
     out = CombineChoice{};

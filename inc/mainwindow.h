@@ -373,6 +373,10 @@ private:
     // for. False, after telling the user, if that file's tab has been closed.
     // A null file (an action on a result tab) needs nothing and returns true.
     bool returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* parent);
+    // Movable (non-modal) file pickers. Opened with a trace file active, they
+    // return to that file before handing back the path, as returnToFile does.
+    QString pickOpenFile(QWidget* parent, const QString& caption, const QString& dir, const QString& filter);
+    QString pickSaveFile(QWidget* parent, const QString& caption, const QString& dir, const QString& filter);
 
     // Re-applies the *current* pipeline to a tab's stored alignment (shifts +
     // window) and redraws it. Called whenever the pipeline changes on a tab

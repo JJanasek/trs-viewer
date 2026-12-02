@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include "movable_dialog.h"
 #include <QFont>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -313,7 +314,7 @@ void LeakageModelDialog::onDeleteFromLibrary() {
 // ---------------------------------------------------------------------------
 
 void LeakageModelDialog::onLoad() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = movableOpenFileName(
         this, "Load leakage model", modelsDir(),
         "Python files (*.py);;All files (*)");
     if (path.isEmpty()) return;
@@ -340,7 +341,7 @@ void LeakageModelDialog::onLoad() {
 }
 
 void LeakageModelDialog::onSave() {
-    QString path = QFileDialog::getSaveFileName(
+    QString path = movableSaveFileName(
         this, "Save leakage model", modelsDir(),
         "Python files (*.py);;All files (*)");
     if (path.isEmpty()) return;

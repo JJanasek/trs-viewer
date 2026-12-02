@@ -403,7 +403,7 @@ void showFigureExportDialog(PlotWidget* pw, QWidget* parent) {
         QString dir = st.value("recentDir/figure").toString();
         QString base = data->title.isEmpty() ? QString("figure") : data->title;
         base.replace(QRegularExpression("[^A-Za-z0-9_-]+"), "_");
-        const QString path = QFileDialog::getSaveFileName(&dlg, "Export Figure",
+        const QString path = movableSaveFileName(&dlg, "Export Figure",
             QDir(dir).filePath(base.left(60) + "." + ext),
             QString("%1 (*.%2)").arg(cmb_fmt->currentText().section(" —", 0, 0)).arg(ext));
         if (path.isEmpty()) return;
