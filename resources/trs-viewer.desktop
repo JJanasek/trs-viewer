@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=TRS Viewer
+Comment=View and analyse side-channel power traces
+Exec=trs-viewer %F
+Icon=trs-viewer
+Terminal=false
+Categories=Science;Engineering;Qt;

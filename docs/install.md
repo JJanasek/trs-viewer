@@ -62,11 +62,14 @@ sudo dnf install gcc-c++ cmake qt6-qtbase-devel qt6-qtsvg-devel eigen3-devel \
 git clone <repo-url>
 cd trs-viewer
 
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
+make                    # = cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
+sudo make install       # optional: trs-viewer and trs-cli in /usr/local/bin, plus a menu entry
 ```
 
-Binary is at `build/trs-viewer`.
+The binaries are at `build/trs-viewer` and `build/trs-cli`.
+- **Parallel jobs:** `make JOBS=2` limits them, on machines with little memory.
+- **Install location:** `make install PREFIX=~/.local` installs without sudo.
+- **Removing:** `sudo make uninstall` removes what was installed.
 
 Tested from a clean checkout on Ubuntu 22.04 and 24.04, Debian 12, Fedora 44
 and Arch Linux. The build uses `-march=native`, so build on the machine that
@@ -74,9 +77,7 @@ runs it rather than copying the binary to an older CPU.
 
 **Tests (optional)**
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON   # downloads GoogleTest (needs git and internet)
-cmake --build build -j$(nproc)
-cd build && QT_QPA_PLATFORM=offscreen ctest -j4
+make test     # builds into build-tests/ with -DBUILD_TESTS=ON (downloads GoogleTest: needs git and internet)
 ```
 The GUI tests run on Qt's built-in offscreen platform: no display and no Xvfb
 needed, also on a server or over SSH.
@@ -135,11 +136,10 @@ sudo apt install build-essential cmake qt6-base-dev qt6-svg-dev libeigen3-dev \
 git clone <repo-url>
 cd trs-viewer
 
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
+make
 ```
 
-Binary is at `build/trs-viewer`.
+Binary is at `build/trs-viewer` (`sudo make install` puts it on the PATH).
 
 **4 · Run**
 ```bash

@@ -33,15 +33,18 @@ result — each in its own tab, several files at a time.
 
 ```bash
 git clone <repo-url> && cd trs-viewer
-scripts/install-deps.sh                       # build dependencies for your distro (uses sudo)
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
+make deps                                     # build dependencies for your distro (uses sudo)
+make                                          # Release build into build/ (make JOBS=2 with little RAM)
+sudo make install                             # trs-viewer, trs-cli, menu entry → /usr/local
 
-./build/trs-viewer                            # file picker on startup
-./build/trs-viewer path/to/file.trs           # open directly
+trs-viewer                                    # file picker on startup
+trs-viewer path/to/file.trs                   # open directly
 ```
 
-`scripts/install-deps.sh --print` shows the package list without installing it.
+- **Without installing:** run `./build/trs-viewer`.
+- **Other targets:** `make help` lists them (`uninstall`, `test`, `clean`), and `PREFIX=/usr` changes where `make install` puts the files.
+- **Plain CMake:** the Makefile only wraps `cmake -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build` and `cmake --install build`, which work as before.
+- **Package list:** `scripts/install-deps.sh --print` shows it without installing anything.
 
 ## Documentation
 

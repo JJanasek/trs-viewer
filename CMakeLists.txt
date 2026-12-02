@@ -226,6 +226,21 @@ if(BUILD_CLI)
 endif()
 
 # ---------------------------------------------------------------------------
+# Install (make install, or cmake --install build): the programs, a desktop
+# launcher and the icon.
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+install(TARGETS trs-viewer RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(BUILD_CLI)
+    install(TARGETS trs-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(FILES resources/trs-viewer.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+    install(FILES docs/logo.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
+            RENAME trs-viewer.svg)
+endif()
+
+# ---------------------------------------------------------------------------
 # Optional test suite (non-GUI; requires GoogleTest fetched at configure time)
 # Usage:  cmake -DBUILD_TESTS=ON ..  then  ctest --output-on-failure
 # ---------------------------------------------------------------------------
