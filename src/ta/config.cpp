@@ -143,6 +143,7 @@ KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::str
         p.fit.missing = value;
         return KeyResult::Used;
     }
+    if (key == "cov") return parseCov(value, p.fit.cov_pooled, err) ? KeyResult::Used : KeyResult::Error;
     if (key == "model") { p.model = value; return KeyResult::Used; }
     if (key == "null_labels") return intKey(key, value, 0, INT64_MAX, p.null_seed, err);
     return KeyResult::Unknown;
@@ -229,7 +230,7 @@ KeyResult applyScanKey(ScanStep& s, const std::string& key, const std::string& v
     }
     if (key == "out") { s.out = value; return KeyResult::Used; }
     // The template's own settings, parsed as profile parses them.
-    if (key == "shrink" || key == "ridge" || key == "prior" || key == "min_class_count" || key == "missing") {
+    if (key == "shrink" || key == "ridge" || key == "prior" || key == "min_class_count" || key == "missing" || key == "cov") {
         ProfileStep p;
         p.fit = s.fit;
         const KeyResult r = applyProfileKey(p, key, value, err);

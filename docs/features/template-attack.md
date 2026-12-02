@@ -124,6 +124,34 @@ to the points), with a note.
 **Null control:** `--null-labels SEED` shuffles the labels before profiling.
 Its evaluation should show chance accuracy and no information.
 
+### Covariance: pooled or per class
+
+By default every class of a variable shares one covariance (`--cov pooled`).
+Scoring is then linear, and only the class means separate the classes:
+first order. Where masking makes the means equal, such templates see
+nothing.
+
+`--cov per-class` gives each class its own covariance (quadratic
+discriminant). Its diagonal holds class-dependent variances and its
+off-diagonal class-dependent covariances of two points, so the template
+also sees second-order leakage among its points, the same effect as a
+centred-square or centred-product t-test, without searching pairs. Leakage
+in two samples further apart than the points (or the scan's tile) needs a
+pair search, such as the GUI's bivariate t-test with its lag sweep.
+
+A covariance per class needs many traces per class: about 10 per point and
+class at least. `--cov shrunk:ALPHA` blends each class's covariance with the
+pooled one (ALPHA is the pooled one's weight; Friedman's regularised
+discriminant analysis), which degrades gracefully instead. Classes with
+fewer than `--min-class-count` traces use the pooled covariance. Both apply
+`--shrink` to each class's covariance too. Linear models have one noise
+covariance and refuse `--cov`.
+
+The points are still chosen by a first-order score (`--poi`), which can't
+see masked leakage; for that, give the points yourself with a narrow
+`--window` and a small `--k`, or use `ta scan` without `--k`, where every
+sample of the tile is a point.
+
 ### Linear (stochastic) model
 
 `--model-kind linear` models each sample's mean as a linear function of the
@@ -202,11 +230,14 @@ trs-cli ta scan --data capture/ --require ok --target 'lam:hw' \
   (`--null-seed 1`, `off` to skip; with `--k`, the control also picks its
   points on the shuffled labels) and scored on the real ones. With many
   tiles the best one is partly luck; the control's best tile shows how much
-  luck alone reaches, and the summary counts the tiles above it. Confirm a
+  luck alone reaches, and the summary counts the tiles above it and above 0
+  (a negative PI is worse than guessing from the prior). Confirm a
   find with `profile` + `attack` on traces the scan never saw.
-- **Templates:** pooled Gaussian, the same fit as `profile` (`--shrink`
-  defaults to `oas` here; `--ridge`, `--prior`, `--min-class-count`,
-  `--missing` as in profile). Rare classes, such as the extreme HW values of
+- **Templates:** the same fit as `profile` (`--shrink` defaults to `oas`
+  here; `--cov`, `--ridge`, `--prior`, `--min-class-count`, `--missing` as in
+  profile). With `--cov per-class` and no `--k`, every tile's template sees
+  second-order leakage between any two of its samples; this keeps a band of
+  the covariance per class, so its memory grows with the number of classes. Rare classes, such as the extreme HW values of
   a 32-bit word, need `--min-class-count` around 20.
 
 The traces are read in blocks, never per tile. With `--k 0`, one pass over
@@ -251,7 +282,7 @@ with `json.loads(z["meta"].tobytes())`.
 
 | File | Contents |
 |---|---|
-| model | `pois`, `center`, `proj`, `cov`, `log_prior`, `count`, `temperature` per variable; `means` for class templates, `beta` and `basis` for linear ones; `profile_traces`, the trace numbers it was fitted on. `meta` holds the targets, window, pipeline (as Chain steps), the shift file, and every setting. Loading checks the kind and the arrays' shapes. |
+| model | `pois`, `center`, `proj`, `cov`, `log_prior`, `count`, `temperature` per variable; with per-class covariances (model kind `gaussian_class_cov`) also `per_class` and `class_cov` (variables, classes, dims, dims); `means` for class templates, `beta` and `basis` for linear ones; `profile_traces`, the trace numbers it was fitted on. `meta` holds the targets, window, pipeline (as Chain steps), the shift file, and every setting. Loading checks the kind and the arrays' shapes. |
 | posteriors (version 2) | `logp` (n, variables, classes) normalised natural logs; or `prob` (linear, for SCALib `set_evidence`); or `llr` (log p1/p0); or `topk:K` — `idx` (n, variables, K) int32 classes, most likely first, `logp` (n, variables, K) their float32 log-probabilities and `log_rest` (n, variables) the log of the rest. Always `truth` (−1 = unknown, or outside the model's classes), `truth_rank` and `truth_logp`, `valid` (0 = the trace couldn't be read; its rows are the prior), `traces`, `n_classes`, `log_prior` (the prior included in `logp`), `fitted`; crossfit adds `fold`. |
 | poi | `score_<method>` (variables, samples), `pois_<method>` (variables, k) |
 | statistics | per-class sums from pass 1, for `--stats-in` |
@@ -274,7 +305,6 @@ are counted and reported per reason, in every command.
 - **Per-variable windows:** several regions, each with its own shifts (one
   pattern per region). For now one `--shifts` (a CSV or `FILE#pattern`) for
   all variables.
-- **Per-class covariances.**
 - **Accumulating over traces for a fixed key:** rank vs. number of traces.
 - **Masked or conditional templates.**
 - **Whole-word enumeration** of a linear model over 2^32 values, like

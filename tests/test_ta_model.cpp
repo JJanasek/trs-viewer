@@ -403,3 +403,164 @@ TEST(TaRun, ProfileAndAttackACapture) {
     a.data.window = "0:100";
     EXPECT_FALSE(ta::runAttack(a, rs, {}, [](const std::string&) {}, err));
 }
+
+namespace {
+
+// A masked-style leak: two samples a·m and (2b−1)·a·m + noise. The class
+// means are equal; only the covariance of the two samples depends on b.
+struct MaskedPairs {
+    std::vector<float> x;      // n × 3 (the third sample is noise)
+    std::vector<uint16_t> cls;
+    MaskedPairs(int n, uint32_t seed) : x(static_cast<size_t>(n) * 3), cls(static_cast<size_t>(n)) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<double> g(0, 1);
+        for (int t = 0; t < n; t++) {
+            const int b = static_cast<int>(rng() & 1);
+            const double a = 2 * g(rng);
+            cls[static_cast<size_t>(t)] = static_cast<uint16_t>(b);
+            x[static_cast<size_t>(t) * 3] = static_cast<float>(10 + a + 0.5 * g(rng));
+            x[static_cast<size_t>(t) * 3 + 1] = static_cast<float>(-4 + (2 * b - 1) * a + 0.5 * g(rng));
+            x[static_cast<size_t>(t) * 3 + 2] = static_cast<float>(g(rng));
+        }
+    }
+};
+
+ta::Variable bitVariable() {
+    ta::Variable v;
+    v.name = "b";
+    v.n_classes = 2;
+    v.class_value = {0, 1};
+    return v;
+}
+
+double accuracyOf(const ta::Template& t, const MaskedPairs& d, int n) {
+    int ok = 0;
+    double lp[2];
+    for (int i = 0; i < n; i++) {
+        t.score(d.x.data() + static_cast<size_t>(i) * 3, lp);
+        ok += (lp[1] > lp[0]) == (d.cls[static_cast<size_t>(i)] == 1);
+    }
+    return static_cast<double>(ok) / n;
+}
+
+}  // namespace
+
+TEST(TaModel, ParsesCov) {
+    double c = -1;
+    std::string err;
+    EXPECT_TRUE(ta::parseCov("pooled", c, err)); EXPECT_EQ(c, 1);
+    EXPECT_TRUE(ta::parseCov("per-class", c, err)); EXPECT_EQ(c, 0);
+    EXPECT_TRUE(ta::parseCov("shrunk:0.3", c, err)); EXPECT_DOUBLE_EQ(c, 0.3);
+    EXPECT_FALSE(ta::parseCov("shrunk:", c, err));
+    EXPECT_FALSE(ta::parseCov("shrunk:1.5", c, err));
+    EXPECT_FALSE(ta::parseCov("qda", c, err));
+    EXPECT_EQ(ta::covName(0.3), "shrunk:0.3");
+}
+
+// Pooled templates see only the means: chance. Per-class covariances see
+// the class-dependent covariance of the two samples.
+TEST(TaModel, PerClassCovarianceSeesSecondOrderLeakage) {
+    const MaskedPairs fit(3000, 1), test(2000, 2);
+    const std::vector<ta::Variable> vars{bitVariable()};
+    const std::vector<int32_t> pois{0, 1, 2};
+    ta::PoiGram gram(vars, {pois}, true);
+    gram.add(fit.x.data(), 3000, 3, fit.cls.data());
+    std::string err;
+    ta::FitConfig pooled;
+    ta::Template tp, tq;
+    ASSERT_TRUE(ta::fitTemplate(gram.var(0), pois, vars[0], pooled, tp, err)) << err;
+    EXPECT_FALSE(tp.perClass());
+    ta::FitConfig qda;
+    qda.cov_pooled = 0;
+    ASSERT_TRUE(ta::fitTemplate(gram.var(0), pois, vars[0], qda, tq, err)) << err;
+    ASSERT_TRUE(tq.perClass());
+    EXPECT_NEAR(accuracyOf(tp, test, 2000), 0.5, 0.04);
+    EXPECT_GT(accuracyOf(tq, test, 2000), 0.85);
+}
+
+// Per class (no shrinkage): exactly each class's sample covariance, and the
+// score is the Gaussian log-density with it. Blended: the stated mix.
+TEST(TaModel, PerClassCovarianceIsTheClassSampleCovariance) {
+    const MaskedPairs fit(500, 3);
+    const std::vector<ta::Variable> vars{bitVariable()};
+    const std::vector<int32_t> pois{0, 1, 2};
+    ta::PoiGram gram(vars, {pois}, true);
+    gram.add(fit.x.data(), 200, 3, fit.cls.data());   // two blocks
+    gram.add(fit.x.data() + 600, 300, 3, fit.cls.data() + 200);
+    std::string err;
+    ta::FitConfig cfg;
+    cfg.cov_pooled = 0;
+    ta::Template t;
+    ASSERT_TRUE(ta::fitTemplate(gram.var(0), pois, vars[0], cfg, t, err)) << err;
+    Eigen::MatrixXd S[2];
+    Eigen::RowVector3d mu[2];
+    for (int c = 0; c < 2; c++) {
+        std::vector<Eigen::RowVector3d> rows;
+        for (int i = 0; i < 500; i++)
+            if (fit.cls[static_cast<size_t>(i)] == c)
+                rows.emplace_back(fit.x[static_cast<size_t>(i) * 3], fit.x[static_cast<size_t>(i) * 3 + 1], fit.x[static_cast<size_t>(i) * 3 + 2]);
+        mu[c].setZero();
+        for (const auto& r : rows) mu[c] += r;
+        mu[c] /= static_cast<double>(rows.size());
+        S[c] = Eigen::Matrix3d::Zero();
+        for (const auto& r : rows) S[c] += (r - mu[c]).transpose() * (r - mu[c]);
+        S[c] /= static_cast<double>(rows.size() - 1);
+        EXPECT_LT((t.class_cov[static_cast<size_t>(c)] - S[c]).cwiseAbs().maxCoeff(), 1e-9 * S[c].cwiseAbs().maxCoeff());
+    }
+    // the score: log N(x; μ_c, S_c) + log prior, normalised
+    for (int i = 0; i < 20; i++) {
+        const float* xi = fit.x.data() + static_cast<size_t>(i) * 3;
+        const Eigen::RowVector3d xv(xi[0], xi[1], xi[2]);
+        double want[2];
+        for (int c = 0; c < 2; c++) {
+            const Eigen::RowVector3d d = xv - mu[c];
+            want[c] = -0.5 * (d * S[c].inverse() * d.transpose())(0) - 0.5 * std::log(S[c].determinant()) + std::log(0.5);
+        }
+        const double lse = std::max(want[0], want[1]) + std::log(std::exp(want[0] - std::max(want[0], want[1])) + std::exp(want[1] - std::max(want[0], want[1])));
+        double got[2];
+        t.score(xi, got);
+        EXPECT_NEAR(got[0], want[0] - lse, 1e-7);
+        EXPECT_NEAR(got[1], want[1] - lse, 1e-7);
+    }
+    cfg.cov_pooled = 0.25;
+    ta::Template tb;
+    ASSERT_TRUE(ta::fitTemplate(gram.var(0), pois, vars[0], cfg, tb, err)) << err;
+    for (int c = 0; c < 2; c++)
+        EXPECT_LT((tb.class_cov[static_cast<size_t>(c)] - (0.75 * S[c] + 0.25 * tb.cov)).cwiseAbs().maxCoeff(), 1e-9 * S[c].cwiseAbs().maxCoeff());
+}
+
+TEST(TaIo, PerClassModelRoundTrip) {
+    const MaskedPairs fit(800, 4);
+    const std::vector<ta::Variable> vars{bitVariable(), bitVariable()};
+    const std::vector<int32_t> pois{0, 1, 2};
+    ta::PoiGram gram(vars, {pois, pois}, true);
+    std::vector<uint16_t> cls2(1600);
+    for (int i = 0; i < 800; i++) cls2[static_cast<size_t>(i) * 2] = cls2[static_cast<size_t>(i) * 2 + 1] = fit.cls[static_cast<size_t>(i)];
+    gram.add(fit.x.data(), 800, 3, cls2.data());
+    std::string err;
+    ta::ModelFile m;
+    m.vars = vars;
+    m.vars[1].name = "c";
+    m.templates.resize(2);
+    m.fitted = {1, 1};
+    ta::FitConfig q;
+    q.cov_pooled = 0.5;
+    ASSERT_TRUE(ta::fitTemplate(gram.var(0), pois, vars[0], q, m.templates[0], err)) << err;
+    ASSERT_TRUE(ta::fitTemplate(gram.var(1), pois, vars[1], ta::FitConfig{}, m.templates[1], err)) << err;   // pooled
+    QTemporaryDir dir;
+    const std::string path = dir.filePath("m.npz").toStdString();
+    ASSERT_TRUE(ta::saveModel(path, m, err)) << err;
+    ta::ModelFile back;
+    ASSERT_TRUE(ta::loadModel(path, back, err)) << err;
+    EXPECT_EQ(back.meta.value("model_kind").toString(), "gaussian_class_cov");
+    EXPECT_TRUE(back.templates[0].perClass());
+    EXPECT_FALSE(back.templates[1].perClass());
+    for (size_t v = 0; v < 2; v++)
+        for (int i = 0; i < 30; i++) {
+            double a[2], b[2];
+            m.templates[v].score(fit.x.data() + static_cast<size_t>(i) * 3, a);
+            back.templates[v].score(fit.x.data() + static_cast<size_t>(i) * 3, b);
+            EXPECT_NEAR(a[0], b[0], 1e-12);
+            EXPECT_NEAR(a[1], b[1], 1e-12);
+        }
+}

@@ -400,3 +400,120 @@ TEST(TaScan, RunsOnACapture) {
     EXPECT_FALSE(ta::runScan(s, rs, {}, [](const std::string&) {}, err));
     EXPECT_NE(err.find("longer than the window"), std::string::npos);
 }
+
+namespace {
+
+// AR(1) noise; a masked pair at samples 12 and 14: a and (2b−1)·a, equal
+// class means, class-dependent covariance.
+struct MaskedTraces {
+    int n, L;
+    std::vector<float> x;
+    std::vector<uint16_t> cls;
+    MaskedTraces(int n_, int L_, uint32_t seed) : n(n_), L(L_), x(static_cast<size_t>(n_) * L_), cls(static_cast<size_t>(n_)) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<double> g(0, 1);
+        for (int t = 0; t < n; t++) {
+            const int b = static_cast<int>(rng() & 1);
+            const double a = 2 * g(rng);
+            cls[static_cast<size_t>(t)] = static_cast<uint16_t>(b);
+            double e = 0;
+            for (int s = 0; s < L; s++) {
+                e = 0.5 * e + g(rng);
+                double v = 100 + e;
+                if (s == 12) v += a;
+                if (s == 14) v += (2 * b - 1) * a;
+                x[static_cast<size_t>(t) * L + s] = static_cast<float>(v);
+            }
+        }
+    }
+};
+
+}  // namespace
+
+// --cov per-class: the tile's class covariances (from per-class bands, or
+// for --k from the points' per-class scatter) equal a direct fit, and the
+// masked pair is found where pooled templates see nothing.
+TEST(TaScan, PerClassCovariancesFindSecondOrderInsideATile) {
+    const int L = 30, W = 6, S = 3;
+    const MaskedTraces fit(2000, L, 21), test(1000, L, 22);
+    const std::vector<ta::Variable> vars{bitVar()};
+    std::vector<uint16_t> nullc(fit.cls);
+    std::shuffle(nullc.begin(), nullc.end(), std::mt19937(3));
+    std::string err;
+    double best_pooled = -1e9;
+    for (double cov_pooled : {1.0, 0.0}) {
+        ta::FitConfig cfg;
+        cfg.shrink = "oas";
+        cfg.cov_pooled = cov_pooled;
+        ta::TileConfig tc;
+        tc.tile = W;
+        tc.stride = S;
+        ta::TileScanner sc(vars, L, tc, cfg, true);
+        sc.addFit(fit.x.data(), 800, fit.cls.data(), nullc.data());
+        sc.addFit(fit.x.data() + 800 * L, 1200, fit.cls.data() + 800, nullc.data() + 800);
+        sc.beginBatch(0, sc.tiles());
+        ASSERT_TRUE(sc.fit({}, err)) << err;
+        sc.addTest(test.x.data(), test.n, test.cls.data());
+        double best = -1e9, null_max = -1e9;
+        int64_t bt = -1;
+        for (int64_t t = 0; t < sc.tiles(); t++) {
+            if (sc.metrics(0, t, 0).pi > best) { best = sc.metrics(0, t, 0).pi; bt = t; }
+            null_max = std::max(null_max, sc.metrics(1, t, 0).pi);
+        }
+        if (cov_pooled == 1) { best_pooled = best; continue; }
+        const int64_t a = sc.starts()[static_cast<size_t>(bt)];
+        EXPECT_LE(a, 12);
+        EXPECT_GE(a + W, 15);
+        EXPECT_GT(best, 0.2);
+        EXPECT_LT(null_max, 0.03);
+        // the best tile equals a direct per-class fit on its samples, for real and control labels
+        for (int kind = 0; kind < 2; kind++) {
+            std::vector<int32_t> pois(W);
+            std::iota(pois.begin(), pois.end(), static_cast<int32_t>(a));
+            ta::PoiGram gram(vars, {pois}, true);
+            gram.add(fit.x.data(), fit.n, L, (kind ? nullc : fit.cls).data());
+            ta::Template ref, got;
+            ASSERT_TRUE(ta::fitTemplate(gram.var(0), pois, vars[0], cfg, ref, err)) << err;
+            ASSERT_TRUE(sc.tileTemplate(kind, bt, 0, got, err)) << err;
+            ASSERT_TRUE(got.perClass());
+            for (int c = 0; c < 2; c++)
+                EXPECT_LT((ref.class_cov[static_cast<size_t>(c)] - got.class_cov[static_cast<size_t>(c)]).cwiseAbs().maxCoeff(),
+                          1e-7 * ref.class_cov[static_cast<size_t>(c)].cwiseAbs().maxCoeff());
+            std::vector<float> logp(static_cast<size_t>(test.n) * 2);
+            std::vector<int32_t> truth(static_cast<size_t>(test.n));
+            double row[2];
+            for (int i = 0; i < test.n; i++) {
+                ref.score(test.x.data() + static_cast<size_t>(i) * L + a, row);
+                logp[static_cast<size_t>(i) * 2] = static_cast<float>(row[0]);
+                logp[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(row[1]);
+                truth[static_cast<size_t>(i)] = test.cls[static_cast<size_t>(i)];
+            }
+            std::vector<double> lp(ref.log_prior.data(), ref.log_prior.data() + 2);
+            EXPECT_NEAR(sc.metrics(kind, bt, 0).pi, ta::evalVariable(logp.data(), test.n, 2, 2, truth.data(), 1, lp).pi, 1e-5);
+        }
+    }
+    EXPECT_LT(best_pooled, 0.03);   // first order: nothing to see
+
+    // --k: the points' per-class scatter gives the same class covariances as a direct fit.
+    ta::FitConfig cfg;
+    cfg.cov_pooled = 0;
+    ta::TileConfig tc;
+    tc.tile = 10;
+    tc.stride = 10;
+    tc.k = 4;
+    ta::TileScanner sk(vars, L, tc, cfg, false);
+    sk.addFit(fit.x.data(), fit.n, fit.cls.data(), nullptr);
+    ASSERT_TRUE(sk.choosePoints(err)) << err;
+    sk.beginBatch(0, sk.tiles());
+    sk.addPointFit(fit.x.data(), fit.n, fit.cls.data(), nullptr);
+    for (int64_t t = 0; t < sk.tiles(); t++) {
+        const std::vector<int32_t> pts = sk.tilePoints(0, t, 0);
+        ta::PoiGram gram(vars, {pts}, true);
+        gram.add(fit.x.data(), fit.n, L, fit.cls.data());
+        ta::Template ref, got;
+        ASSERT_TRUE(ta::fitTemplate(gram.var(0), pts, vars[0], cfg, ref, err)) << err;
+        ASSERT_TRUE(sk.tileTemplate(0, t, 0, got, err)) << err;
+        for (int c = 0; c < 2; c++)
+            EXPECT_LT((ref.class_cov[static_cast<size_t>(c)] - got.class_cov[static_cast<size_t>(c)]).cwiseAbs().maxCoeff(), 1e-9);
+    }
+}

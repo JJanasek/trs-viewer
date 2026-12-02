@@ -35,24 +35,34 @@ int64_t pointsOf(const TileConfig& tc) { return tc.k > 0 ? std::min<int64_t>(tc.
 
 int64_t TileScanner::points() const { return pointsOf(tc_); }
 
-int64_t TileScanner::statsBytes(const std::vector<Variable>& vars, int64_t L, const TileConfig& tc, bool with_null) {
+namespace {
+int64_t classCount(const std::vector<Variable>& vars) {
+    int64_t n = 0;
+    for (const Variable& v : vars) n += v.n_classes;
+    return n;
+}
+}
+
+int64_t TileScanner::statsBytes(const std::vector<Variable>& vars, int64_t L, const TileConfig& tc, bool with_null,
+                                bool per_class) {
     const int64_t kinds = with_null ? 2 : 1;
     const int64_t T = static_cast<int64_t>(tileStarts(L, tc.tile, tc.stride).size());
     const int64_t V = static_cast<int64_t>(vars.size());
     int64_t b = kinds * ClassStats::bytes(vars, L) + L * 8
               + kinds * T * V * static_cast<int64_t>(sizeof(MetricsAcc) + 1);
     if (tc.k > 0) b += kinds * T * V * (pointsOf(tc) * 4 + 24) + L * 4;   // the points; one score curve
-    else b += L * tc.tile * 8;                                             // the band
+    else b += L * tc.tile * 8 * (1 + (per_class ? kinds * classCount(vars) : 0));   // the band(s)
     return b;
 }
 
-int64_t TileScanner::tileBytes(const std::vector<Variable>& vars, const TileConfig& tc, bool with_null) {
+int64_t TileScanner::tileBytes(const std::vector<Variable>& vars, const TileConfig& tc, bool with_null, bool per_class) {
     const int64_t kinds = with_null ? 2 : 1, P = pointsOf(tc);
     int64_t b = 0;
     for (const Variable& v : vars) {
         const int64_t C = v.n_classes;
         b += (P * C + C + 2 * P) * 8 + P * 4 + 128;                 // the fitted template
-        if (tc.k > 0) b += (P * P + C * P + C + P) * 8 + P * 4;     // its points' statistics
+        if (per_class) b += (2 * C * P * P + 3 * P * P + 2 * C * P) * 8;   // its covariances, factors, projection
+        if (tc.k > 0) b += (P * P * (per_class ? C + 1 : 1) + C * P + C + P) * 8 + P * 4;   // its points' statistics
     }
     return kinds * b;
 }
@@ -63,6 +73,16 @@ TileScanner::TileScanner(const std::vector<Variable>& vars, int64_t L, const Til
       real_(vars, L), shift_(static_cast<size_t>(L), 0.0) {
     if (with_null_) null_ = ClassStats(vars, L);
     if (tc_.k == 0) band_.assign(static_cast<size_t>(L * tc_.tile), 0.0);
+    if (tc_.k == 0 && cfg_.perClass()) {
+        const int kinds = with_null_ ? 2 : 1;
+        int64_t off = 0;
+        for (int k = 0; k < kinds; k++)
+            for (const Variable& v : vars_) {
+                class_band_of_.push_back(off);
+                off += static_cast<int64_t>(v.n_classes) * L * tc_.tile;
+            }
+        class_band_.assign(static_cast<size_t>(off), 0.0);
+    }
     const int kinds = with_null_ ? 2 : 1;
     const size_t n_slots = static_cast<size_t>(kinds) * starts_.size() * vars_.size();
     fitted_.assign(n_slots, 0);
@@ -120,7 +140,39 @@ void TileScanner::addFit(const float* x, int64_t nb, const uint16_t* classes, co
         for (int64_t i = 0; i < rows; i++)
             for (int64_t d = 0; d < W && i + d < cols; d++)
                 band_[static_cast<size_t>((a + i) * W + d)] += M(i, i + d);
+        if (class_band_.empty()) continue;
+        // The same per class: each class's rows of the block together.
+        const int kinds = with_null_ ? 2 : 1;
+        const size_t V = vars_.size();
+        for (int kind = 0; kind < kinds; kind++)
+            for (size_t v = 0; v < V; v++) {
+                const uint16_t* cl = kind ? null_classes : classes;
+                std::vector<std::vector<int64_t>> by(static_cast<size_t>(vars_[v].n_classes));
+                for (int64_t i = 0; i < nb; i++) {
+                    const uint16_t c = cl[i * static_cast<int64_t>(V) + static_cast<int64_t>(v)];
+                    if (c < by.size()) by[c].push_back(i);
+                }
+                for (size_t c = 0; c < by.size(); c++) {
+                    if (by[c].empty()) continue;
+                    Eigen::MatrixXd Xc(static_cast<Eigen::Index>(by[c].size()), cols);
+                    for (size_t r = 0; r < by[c].size(); r++) Xc.row(static_cast<Eigen::Index>(r)) = X.row(by[c][r]);
+                    const Eigen::MatrixXd Mc = Xc.leftCols(rows).transpose() * Xc;
+                    double* cb = classBand(kind, v, static_cast<int32_t>(c));
+                    for (int64_t i = 0; i < rows; i++)
+                        for (int64_t d = 0; d < W && i + d < cols; d++)
+                            cb[(a + i) * W + d] += Mc(i, i + d);
+                }
+            }
     }
+}
+
+double* TileScanner::classBand(int kind, size_t v, int32_t c) {
+    return class_band_.data() + class_band_of_[static_cast<size_t>(kind) * vars_.size() + v]
+         + static_cast<int64_t>(c) * L_ * tc_.tile;
+}
+
+const double* TileScanner::classBand(int kind, size_t v, int32_t c) const {
+    return const_cast<TileScanner*>(this)->classBand(kind, v, c);
 }
 
 bool TileScanner::choosePoints(std::string& err) {
@@ -164,7 +216,7 @@ void TileScanner::beginBatch(int64_t t0, int64_t t1) {
             for (size_t v = 0; v < vars_.size(); v++) p[v] = pois_[slot(kind, t, v)];
             // a variable with no usable point gets one, so the gram is valid; its fit fails below
             for (auto& q : p) if (q.empty()) q.push_back(static_cast<int32_t>(starts_[static_cast<size_t>(t)]));
-            grams_[static_cast<size_t>(t - t0_) * kinds + kind] = std::make_unique<PoiGram>(vars_, std::move(p));
+            grams_[static_cast<size_t>(t - t0_) * kinds + kind] = std::make_unique<PoiGram>(vars_, std::move(p), cfg_.perClass());
         }
 }
 
@@ -176,7 +228,8 @@ void TileScanner::addPointFit(const float* x, int64_t nb, const uint16_t* classe
         grams_[static_cast<size_t>(i)]->add(x, nb, L_, (i % kinds) ? null_classes : classes);
 }
 
-PoiGram::Var TileScanner::bandGram(const ClassStats& st, int64_t t, size_t v) const {
+PoiGram::Var TileScanner::bandGram(int kind, int64_t t, size_t v) const {
+    const ClassStats& st = stats(kind);
     const int64_t s0 = starts_[static_cast<size_t>(t)], W = tc_.tile;
     const int32_t C = vars_[v].n_classes;
     PoiGram::Var g;
@@ -194,6 +247,15 @@ PoiGram::Var TileScanner::bandGram(const ClassStats& st, int64_t t, size_t v) co
     for (int64_t i = 0; i < W; i++)
         for (int64_t j = 0; j <= i; j++)
             g.gram(i, j) = g.gram(j, i) = band_[static_cast<size_t>((s0 + j) * W + (i - j))];
+    if (!class_band_.empty()) {
+        g.class_gram.assign(static_cast<size_t>(C), Eigen::MatrixXd(W, W));
+        for (int32_t c = 0; c < C; c++) {
+            const double* cb = classBand(kind, v, c);
+            Eigen::MatrixXd& G = g.class_gram[static_cast<size_t>(c)];
+            for (int64_t i = 0; i < W; i++)
+                for (int64_t j = 0; j <= i; j++) G(i, j) = G(j, i) = cb[(s0 + j) * W + (i - j)];
+        }
+    }
     g.n = st.total();
     return g;
 }
@@ -201,7 +263,7 @@ PoiGram::Var TileScanner::bandGram(const ClassStats& st, int64_t t, size_t v) co
 bool TileScanner::tileGram(int kind, int64_t t, size_t v, PoiGram::Var& g, std::vector<int32_t>& pois) const {
     pois = tilePoints(kind, t, v);
     if (tc_.k == 0) {
-        g = bandGram(stats(kind), t, v);
+        g = bandGram(kind, t, v);
         return true;
     }
     if (t < t0_ || t >= t1_ || grams_.empty() || pois.empty()) return false;
@@ -259,6 +321,7 @@ bool TileScanner::fit(const std::function<bool(int64_t, int64_t)>& progress, std
                         auto& lp = log_prior_[static_cast<size_t>(k) * V + v];
                         if (lp.empty()) lp.assign(tm.log_prior.data(), tm.log_prior.data() + tm.log_prior.size());
                     }
+                    if (tm.perClass()) f.quad = std::make_shared<const Template>(std::move(tm));
                 }
         if (progress && !progress(b - t0_, t1_ - t0_)) { err = "Cancelled."; return false; }
     }
@@ -280,6 +343,22 @@ void TileScanner::addTest(const float* x, int64_t nb, const uint16_t* classes) {
                 if (!fitted_[slot(k, t, v)]) continue;
                 const Fitted& f = fits_[(static_cast<size_t>(t - t0_) * kinds + k) * V + v];
                 const Eigen::Index P = static_cast<Eigen::Index>(f.pois.size());
+                if (f.quad) {   // per-class covariances: the template scores each trace
+                    const int32_t C = vars_[v].n_classes;
+                    std::vector<float> xp(static_cast<size_t>(P));
+                    std::vector<double> lp(static_cast<size_t>(C));
+                    row.resize(static_cast<size_t>(C));
+                    MetricsAcc& acc = acc_[slot(k, t, v)];
+                    for (int64_t i = 0; i < nb; i++) {
+                        const uint16_t y = classes[i * static_cast<int64_t>(V) + static_cast<int64_t>(v)];
+                        if (y == kUnknownClass || y >= C) continue;
+                        for (Eigen::Index j = 0; j < P; j++) xp[static_cast<size_t>(j)] = x[i * L_ + f.pois[static_cast<size_t>(j)]];
+                        f.quad->score(xp.data(), lp.data());
+                        for (int32_t c = 0; c < C; c++) row[static_cast<size_t>(c)] = static_cast<float>(lp[static_cast<size_t>(c)]);
+                        acc.addRow(row.data(), C, y);
+                    }
+                    continue;
+                }
                 if (!gathered || *gathered != f.pois) {
                     X.resize(nb, P);
                     for (int64_t i = 0; i < nb; i++)
@@ -410,8 +489,8 @@ bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progre
         const int64_t T = static_cast<int64_t>(TileScanner::tileStarts(ds.L, W, S).size());
         // What stays for the scan; the rest of the budget goes to reading
         // blocks of traces (a quarter, at most 256 MB) and to batches of tiles.
-        const int64_t fixed = TileScanner::statsBytes(vs.vars, ds.L, tc, with_null);
-        const int64_t per_tile = TileScanner::tileBytes(vs.vars, tc, with_null);
+        const int64_t fixed = TileScanner::statsBytes(vs.vars, ds.L, tc, with_null, step.fit.perClass());
+        const int64_t per_tile = TileScanner::tileBytes(vs.vars, tc, with_null, step.fit.perClass());
         const int64_t io = std::min<int64_t>(budget / 4, int64_t(256) << 20);
         const int64_t room = budget - fixed - io;
         if (room < per_tile) {
@@ -426,6 +505,7 @@ bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progre
         log("tile " + std::to_string(W) + ": " + std::to_string(T) + " tiles every " + std::to_string(S) + " over "
             + std::to_string(ds.L) + " samples, templates on "
             + (tc.k > 0 ? "the " + std::to_string(P) + " best points (" + poiMethodName(tc.poi) + ")" : "every sample")
+            + ", covariance " + covName(step.fit.cov_pooled)
             + "; " + std::to_string(V) + " variables; fit on " + std::to_string(fit_pos.size()) + " traces, scored on "
             + std::to_string(n_test) + (with_null ? "; control: shuffled labels" : "") + "; memory "
             + formatBytes(fixed + batch * per_tile)
@@ -506,7 +586,7 @@ bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progre
             if (with_null)
                 for (int64_t t = 0; t < T; t++) {
                     const size_t i = v * static_cast<size_t>(T) + static_cast<size_t>(t);
-                    b.above += std::isfinite(pi[i]) && pi[i] > b.null_max;
+                    b.above += std::isfinite(pi[i]) && pi[i] > std::max(0.0, b.null_max);   // and better than the prior
                 }
             if (b.t >= 0 && b.pi > overall[v].pi)
                 overall[v] = {b.pi, b.null_max, sc.starts()[static_cast<size_t>(b.t)], W};
@@ -524,7 +604,7 @@ bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progre
                 + where(sc.starts()[static_cast<size_t>(b.t)], W);
             if (with_null)
                 line += fmt("; control's best %.3f, ", b.null_max) + std::to_string(b.above)
-                      + (b.above == 1 ? " tile above it" : " tiles above it");
+                      + (b.above == 1 ? " tile above it and 0" : " tiles above it and 0");
             log(line);
         }
         if (V > 8) log("  (" + std::to_string(V - 8) + " more variables in the output file)");
@@ -629,6 +709,7 @@ bool runScan(const ScanStep& step, const RunSettings& rs, const Progress& progre
     fit["prior"] = QString::fromStdString(step.fit.prior);
     fit["min_class_count"] = step.fit.min_class_count;
     fit["missing"] = QString::fromStdString(step.fit.missing);
+    fit["cov"] = QString::fromStdString(covName(step.fit.cov_pooled));
     meta["fit"] = fit;
     addMeta(out, meta);
     return writeNpz(step.out, out, err);

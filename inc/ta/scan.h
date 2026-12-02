@@ -10,8 +10,9 @@
 //
 //   pass 1       class means per sample (ClassStats) and, for k = 0, the
 //                covariance of every pair of samples less than a tile apart
-//                (a band of the full covariance, L × W): every tile's
-//                covariance is a block of it;
+//                (a band of the full covariance, L × W, and with per-class
+//                covariances one per class): every tile's covariance is a
+//                block of it;
 //   per batch    tiles are fitted and scored in batches that fit the memory
 //                budget: for k > 0 one pass over the fit traces for the
 //                points' covariances, then one pass over the held-out traces.
@@ -49,8 +50,10 @@ public:
                 bool with_null);
 
     // Memory: what stays for the whole scan, and each tile of a batch.
-    static int64_t statsBytes(const std::vector<Variable>& vars, int64_t L, const TileConfig& tc, bool with_null);
-    static int64_t tileBytes(const std::vector<Variable>& vars, const TileConfig& tc, bool with_null);
+    static int64_t statsBytes(const std::vector<Variable>& vars, int64_t L, const TileConfig& tc, bool with_null,
+                              bool per_class = false);
+    static int64_t tileBytes(const std::vector<Variable>& vars, const TileConfig& tc, bool with_null,
+                             bool per_class = false);
     static std::vector<int64_t> tileStarts(int64_t L, int64_t tile, int64_t stride);
     // Template inputs per tile: the tile's width, or k.
     int64_t points() const;
@@ -88,16 +91,20 @@ public:
 private:
     size_t slot(int kind, int64_t t, size_t v) const;
     const ClassStats& stats(int kind) const { return kind ? null_ : real_; }
-    PoiGram::Var bandGram(const ClassStats& st, int64_t t, size_t v) const;
+    PoiGram::Var bandGram(int kind, int64_t t, size_t v) const;
+    double* classBand(int kind, size_t v, int32_t c);
+    const double* classBand(int kind, size_t v, int32_t c) const;
     bool tileGram(int kind, int64_t t, size_t v, PoiGram::Var& g, std::vector<int32_t>& pois) const;
 
-    // A fitted template of one variable on one tile: logits = (x[pois] −
-    // center)·weights + offset.
+    // A fitted template of one variable on one tile. Pooled: logits =
+    // (x[pois] − center)·weights + offset. Per-class covariances: the
+    // template itself scores.
     struct Fitted {
         std::vector<int32_t> pois;
         Eigen::RowVectorXd center;
         Eigen::MatrixXd weights;   // P × C
         Eigen::RowVectorXd offset; // C
+        std::shared_ptr<const Template> quad;
     };
 
     std::vector<Variable> vars_;
@@ -109,6 +116,9 @@ private:
     ClassStats real_, null_;
     // k = 0: (x − shift) products, band_[s * W + d] = Σ x̃_s x̃_{s+d}.
     std::vector<double> shift_, band_;
+    // k = 0 with per-class covariances: the same band per kind × variable × class.
+    std::vector<double> class_band_;
+    std::vector<int64_t> class_band_of_;               // per kind × variable: its class 0
     bool have_shift_ = false;
     // k > 0: points per kind × tile × variable (window indices).
     std::vector<std::vector<int32_t>> pois_;

@@ -40,6 +40,9 @@ const char* kTaUsage =
     "profile: --poi snr|sosd|sost|t|corr|f  --k 20  --min-dist 1  --reduce samples|pca|lda\n"
     "         --pre-k N  --dims N  --shrink none|oas|ALPHA  --ridge R  --prior auto|uniform|binomial|empirical\n"
     "         --min-class-count 2  --missing shrink|exclude  --model model.npz\n"
+    "         --cov pooled|per-class|shrunk:ALPHA  one covariance for all classes (first order), one per\n"
+    "         class (also class-dependent variances and covariances: second order within the points),\n"
+    "         or each class's blended with the pooled one (ALPHA: the pooled one's weight)\n"
     "attack:  --model model.npz  --out post.npz  --format logpmf|prob|llr|topk:K (the window and pipeline\n"
     "         come from the model; give the attack traces' own --shifts)\n"
     "         --allow-overlap (score the model's own traces)  --allow-unaligned (an aligned model without --shifts)\n"
@@ -51,7 +54,7 @@ const char* kTaUsage =
     "scan:    --tile W[,W2,...] (several sizes compared on the same split)  [--stride S (W/2)]\n"
     "         [--k N (the N best points per tile, for wide tiles; 0 = every sample)  --poi snr|...  --min-dist 1]\n"
     "         [--holdout 0.25]  [--split-seed 1]  [--null-seed 1|off]  [--out scan.npz]\n"
-    "         [--shrink oas|none|ALPHA  --ridge R  --prior ...  --min-class-count 2  --missing ...]\n"
+    "         [--cov ...  --shrink oas|none|ALPHA  --ridge R  --prior ...  --min-class-count 2  --missing ...]\n"
     "evaluate: --posteriors post.npz  --groups auto|words|bytes|all|none  --bins 4000  --report r.json\n"
     "profile --null-labels SEED: shuffle the labels first (a control; nothing should be learnt)\n"
     "general: --threads 4  --mem 4G  --quiet\n";

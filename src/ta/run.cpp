@@ -230,6 +230,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     if (!buildVariables(step.targets, *ds.file, ds.traces, vs, err)) return false;
     const size_t V = vs.vars.size();
     const int64_t n = static_cast<int64_t>(ds.traces.size());
+    if (step.linear && step.fit.perClass()) { err = "a linear model has one noise covariance; leave --cov pooled"; return false; }
     if (step.linear)
         for (const Variable& v : vs.vars)
             if (!v.numeric) {
@@ -301,12 +302,12 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     }
 
     // Pass 2: class sums and scatter at the points → templates.
-    const int64_t need2 = PoiGram::bytes(vs.vars, pois);
+    const int64_t need2 = PoiGram::bytes(vs.vars, pois, step.fit.perClass());
     if (need2 > budget) {
         err = "The templates' statistics need " + formatBytes(need2) + "; lower --pre-k or --k, or raise --mem.";
         return false;
     }
-    PoiGram gram(vs.vars, pois);
+    PoiGram gram(vs.vars, pois, step.fit.perClass());
     DropCounts drops2;
     if (!accumulatePois(ds, vs, gram, budget - need2,
                         [&](int64_t d, int64_t t) { return !progress || progress("pass 2 (templates)", d, t); }, drops2, err))
@@ -371,6 +372,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     fit["prior"] = QString::fromStdString(step.fit.prior);
     fit["min_class_count"] = step.fit.min_class_count;
     fit["missing"] = QString::fromStdString(step.fit.missing);
+    fit["cov"] = QString::fromStdString(covName(step.fit.cov_pooled));
     meta["fit"] = fit;
     QJsonObject prof;
     prof["files"] = strings(step.data.files);
