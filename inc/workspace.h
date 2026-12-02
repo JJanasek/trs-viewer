@@ -55,6 +55,11 @@ struct TraceSource {
     // (transformedCount) and noticing an edit by comparing with an earlier
     // copy. Never apply() these: `pipeline` is the copy to run.
     std::vector<std::shared_ptr<ITransform>> stages;
+    // The pipeline the tab's patterns were last aligned on (its own stage
+    // objects, as `stages`); what pattern alignment uses when `stages` is empty.
+    std::vector<std::shared_ptr<ITransform>> pattern_stages;
+    // The first trace loaded into the tab's plot.
+    int32_t loaded_first_trace = 0;
     QString                                  name;      // the tab's title
     TraceAlignment                           alignment; // the tab's stored alignment, if any
 };
@@ -154,6 +159,28 @@ public:
     // fn runs (while `context` lives) whenever a tab's pipeline list is
     // rebuilt: compare TraceSource::stages to see whether yours changed.
     virtual void onPipelineChanged(QObject* context, std::function<void()> fn) = 0;
+
+    // --- Changing a tab (the Pattern editor, modules/patterns) ---
+    // The patterns of the trace tab that shows `file`: the tab's own list, to
+    // read and to change in place. nullptr if no tab shows the file. The
+    // pointer is good until a tab is opened, closed or undone: ask again at
+    // each use, and call patternsChanged() after a change.
+    virtual std::vector<Pattern>* patternsOf(const std::shared_ptr<TrsFile>& file) = 0;
+    // Redraws that tab's pattern bands from its list.
+    virtual void patternsChanged(const std::shared_ptr<TrsFile>& file) = 0;
+    // That tab's plot (nullptr if no tab shows the file).
+    virtual PlotWidget* plotOf(const std::shared_ptr<TrsFile>& file) = 0;
+    // Records the pipeline that tab's patterns were aligned on (TraceSource::pattern_stages).
+    virtual void setPatternPipeline(const std::shared_ptr<TrsFile>& file,
+                                    const std::vector<std::shared_ptr<ITransform>>& pipeline) = 0;
+    // Makes the active tab's state as it is now a point Undo goes back to.
+    // Call it before changing the tab.
+    virtual void saveUndoPoint() = 0;
+    // Updates the window's indicators of the active tab's state (aligned,
+    // patterns, pipeline) after a change.
+    virtual void refreshStateIndicators() = 0;
+    // Removes every stage from the active tab's pipeline and reloads its traces.
+    virtual void clearPipeline() = 0;
 
     // Makes the tab that owns `plot` the active one. False if no tab does.
     virtual bool activateTabOf(PlotWidget* plot) = 0;

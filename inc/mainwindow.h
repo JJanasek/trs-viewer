@@ -168,6 +168,14 @@ public:
     QString pickSaveFile(QWidget* parent, const QString& caption, const QString& dir,
                          const QString& filter) override;
     void onPipelineChanged(QObject* context, std::function<void()> fn) override;
+    std::vector<Pattern>* patternsOf(const std::shared_ptr<TrsFile>& file) override;
+    void patternsChanged(const std::shared_ptr<TrsFile>& file) override;
+    PlotWidget* plotOf(const std::shared_ptr<TrsFile>& file) override;
+    void setPatternPipeline(const std::shared_ptr<TrsFile>& file,
+                            const std::vector<std::shared_ptr<ITransform>>& pipeline) override;
+    void saveUndoPoint() override { saveSnapshot(); }
+    void refreshStateIndicators() override { updateStateIndicators(); }
+    void clearPipeline() override;
     bool applyAlignment(const std::vector<int32_t>& shifts, int32_t first_trace, int output_mode,
                         int32_t tile_size, int32_t tile_idx, QWidget* parent, QString& err) override {
         return computeAndStoreAlignment(shifts, first_trace, output_mode, tile_size, tile_idx, parent, err);
@@ -261,8 +269,8 @@ private:
     // derived from the active dataset's state. Called from updateUndoButton().
     void updateStateIndicators();
     void onDiscardAlignment();
-    void onPatternEditor();
     void refreshPatternBands(Dataset& ds);
+    Dataset* datasetOf(const std::shared_ptr<TrsFile>& file);
     void openNpyTraces(const QString& path);
     // The t-test on every bit of a label: heatmap, table, saving.
     // Shows an opened trace file in a new tab; recent_path (if not empty)
@@ -436,7 +444,6 @@ private:
     QWidget*      start_page_       = nullptr;   // shown while no tab is open
     QListWidget*  list_recent_      = nullptr;   // on the start page
     QMenu*        recent_menu_      = nullptr;   // File › Open Recent
-    QPointer<QDialog> pattern_dlg_;              // Process › Patterns (one at a time)
     int           theme_idx_        = 2;         // ThemeChoice: 0 dark, 1 light, 2 system; persisted
     QButtonGroup* mode_group_       = nullptr;
 

@@ -7,6 +7,7 @@ trs-viewer/
 │   └── install-deps.sh         # Installs build deps for the detected distro
 ├── modules/                    # Self-registering modules, one folder each (modules.md)
 │   ├── clip/                   # Example: a pipeline stage in one file
+│   ├── patterns/               # Pattern editor
 │   ├── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
 │   ├── align/                  # Align Traces dialog
 │   ├── average/                # Average Trace: the analysis and the chain step

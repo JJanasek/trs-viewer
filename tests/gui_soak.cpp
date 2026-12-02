@@ -1163,6 +1163,56 @@ struct GuiTestAccess {
         drv.step([this]() { return drv.dialogsAnswered(); });
     }
 
+    // The Pattern editor (modules/patterns) changes the tab through the
+    // workspace: Add Current View puts a pattern in the tab's own list, Align
+    // All stores its result there (a background job), Undo takes that back,
+    // Remove takes the pattern out of the list.
+    void scenarioPatterns() {
+        useFileTab();
+        drv.then([this]() {
+            w.activeDs().patterns.clear();
+            w.runAnalysis("patterns");
+        });
+        auto editor = []() -> QDialog* {
+            for (QWidget* t : QApplication::topLevelWidgets())
+                if (auto* d = qobject_cast<QDialog*>(t); d && d->isVisible() && d->windowTitle().startsWith("Patterns"))
+                    return d;
+            return nullptr;
+        };
+        drv.step([editor]() { return editor() != nullptr; });
+        drv.then([this, editor]() {
+            QDialog* d = editor();
+            button(d, "Add Current View")->click();
+            if (w.activeDs().patterns.size() != 1) return drv.fail("Add Current View added no pattern to the tab");
+            if (w.activeDs().patterns[0].res.aligned) return drv.fail("a new pattern is already aligned");
+            button(d, "Align All")->click();
+        });
+        waitJobs();
+        drv.step([]() { QApplication::processEvents(); return true; });
+        drv.then([this, editor]() {
+            if (w.activeDs().is_result) return drv.fail("a result tab is active after aligning patterns");
+            const auto& pats = w.activeDs().patterns;
+            if (pats.size() != 1 || !pats[0].res.aligned)
+                return drv.fail("Align All did not store an aligned pattern in the tab");
+            if (pats[0].res.shifts.empty()) return drv.fail("the aligned pattern has no shifts");
+            w.onUndoAction();
+            if (w.activeDs().patterns.size() != 1 || w.activeDs().patterns[0].res.aligned)
+                return drv.fail("Undo did not take the pattern alignment back");
+            QDialog* d = editor();
+            if (!d) return drv.fail("the Pattern editor is gone");
+            auto* tbl = d->findChild<QTableWidget*>();
+            if (!tbl || tbl->rowCount() != 1) return drv.fail("the editor's table does not show the one pattern");
+            tbl->setCurrentCell(0, 0);
+            button(d, "Remove")->click();
+        });
+        drv.step([]() { QApplication::processEvents(); return true; });
+        drv.then([this, editor]() {
+            if (!w.activeDs().patterns.empty()) drv.fail("Remove left the pattern in the tab");
+            if (QDialog* d = editor()) d->close();
+        });
+        drv.step([editor]() { return editor() == nullptr; });
+    }
+
     // A module's file format (modules/csv, file_format.h): File › Export has
     // its entry, the export goes through the usual dialogs, and the file
     // opens again in a tab like any trace file, with the same samples.
@@ -1360,7 +1410,7 @@ struct GuiTestAccess {
             w.runAnalysis("fft");
             w.runAnalysis("cpa");
             w.onChainEditor();
-            w.onPatternEditor();
+            w.runAnalysis("patterns");
             w.onAlignTraces();
         });
     }
@@ -1450,6 +1500,7 @@ int main(int argc, char** argv) {
             else if (scenario == "snr")          t.scenarioSnr();
             else if (scenario == "module_chain_step") t.scenarioModuleChainStep();
             else if (scenario == "module_file_format") t.scenarioModuleFileFormat();
+            else if (scenario == "patterns")     t.scenarioPatterns();
             else if (scenario == "combined")     t.scenarioCombined();
             else if (scenario == "quit_dialogs") { t.scenarioQuitDialogs(); loops = 1; break; }
             else if (scenario == "sigterm_during_job") { t.scenarioSigtermDuringJob(); loops = 1; break; }

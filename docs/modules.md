@@ -209,6 +209,10 @@ What the `Workspace` offers:
 | `shownTraceCount()` | How many traces the active tab shows. |
 | `pickOpenFile(…)`, `pickSaveFile(…)` | File pickers that can be moved apart from the window; use these, not `QFileDialog::get…`. |
 | `onPipelineChanged(ctx, fn)` | Tells a dialog that stays open that a pipeline list was rebuilt (compare `TraceSource::stages`). |
+| `patternsOf(file)`, `patternsChanged(file)` | A tab's own pattern list, to change in place, and the redraw after a change. |
+| `plotOf(file)` | The plot of the tab showing a file, active or not. |
+| `saveUndoPoint()` | Call before changing the active tab: Undo goes back to this. |
+| `clearPipeline()`, `setPatternPipeline(file, …)`, `refreshStateIndicators()` | The other changes the Pattern editor makes to a tab. |
 | `shownFirstTrace()` | The first trace the active tab shows: a default for a dialog that asks for one trace. |
 | `activateTabOf(plot)`, `activateTraceTab(file)` | Make a tab active again from a window that stays open. |
 | `addStageWithEditor(id, initial)` | Opens a pipeline stage's editor and appends the stage to the active pipeline. |
@@ -234,6 +238,8 @@ adding a pipeline stage). `modules/xcorr/` is the largest: a dialog that
 stays open while a range is drawn on the plot, and its own result window.
 `modules/cpa/` runs Python on the GUI thread and then a background job.
 `modules/align/` changes the tab (it stores an alignment).
+`modules/patterns/` edits a tab's state in place (its pattern list), with
+undo, from a dialog bound to one file while other tabs come and go.
 `modules/crop/` is not in the Analyze menu (`listed = false`): the main
 window runs it by its id from the Process menu.
 `modules/ttest/` is split over several files (the dialog and its runs, the
