@@ -19,6 +19,7 @@ jobs:
   build:
     name: build + tests (${{ matrix.image }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     container: ${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -44,12 +45,19 @@ jobs:
   sanitizers:
     name: ASan + UBSan
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
         run: scripts/install-deps.sh
       - name: Build and test
-        run: TRS_JOBS=4 tools/run_asan.sh
+        run: |
+          TRS_JOBS=4 tools/run_asan.sh && exit 0
+          log=build-asan/Testing/Temporary/LastTestsFailed.log
+          if [ -f "$log" ]; then
+            echo "::error title=ASan + UBSan::failed: $(cut -d: -f2- "$log" | paste -sd, | cut -c1-900)"
+          fi
+          exit 1
 
   # The GUI tests under the real GNOME and KDE compositors, headless
   # (scripts/ci/desktop-session.sh). One build, then one step per session so
@@ -57,6 +65,7 @@ jobs:
   desktop:
     name: GNOME + KDE
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     container: fedora:latest
     steps:
       - name: Base tools
