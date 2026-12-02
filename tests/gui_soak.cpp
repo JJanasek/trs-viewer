@@ -682,7 +682,7 @@ struct GuiTestAccess {
             selectItem(d, "Hamming weight");
             return pickGroup(d, "lam", 3, {}) && clickOk(d);
         });
-        drv.then([this]() { w.onRunSNR(); });
+        drv.then([this]() { w.runAnalysis("snr"); });
         waitJobs();
         drv.then([this]() { if (peakOfActiveCurve() < 0) drv.fail("no SNR curve"); });
 
@@ -885,13 +885,13 @@ struct GuiTestAccess {
             selectItem(d, "Hamming weight");
             return pickGroup(d, "lam", 3, {}) && clickOk(d);
         });
-        drv.then([this]() { w.onRunSNR(); });
+        drv.then([this]() { w.runAnalysis("snr"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         // Static SNR
         useSetTab();
         drv.onDialog("Static SNR", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunStaticSNR(); });
+        drv.then([this]() { w.runAnalysis("static_snr"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         // CPA, with the model made from the label
@@ -994,6 +994,66 @@ struct GuiTestAccess {
             }
             for (int i = 0; i < 20; i++) w.onUndoAction();
         });
+    }
+
+    // A stage that comes from a module (modules/clip): chosen in the pipeline
+    // drop-down by its registry id, configured in the generic parameter
+    // dialog, applied, then removed again.
+    void scenarioModuleTransform() {
+        useFileTab();
+        drv.onDialog("Clip — parameters", [](QDialog* d) {
+            const auto spins = d->findChildren<QDoubleSpinBox*>();
+            if (spins.size() != 2) return false;
+            spins[0]->setValue(-0.25);
+            spins[1]->setValue(0.5);
+            return clickOk(d);
+        });
+        drv.then([this]() {
+            const int idx = w.combo_transform_->findData("clip");
+            if (idx < 0) { drv.fail("no Clip stage in the pipeline drop-down"); return; }
+            w.combo_transform_->setCurrentIndex(idx);
+            if (!w.lbl_tx_help_->text().contains("Limit every sample"))
+                drv.fail("Clip's help text is not shown: " + w.lbl_tx_help_->text());
+            w.onAddTransform();
+            const auto& pl = w.activeDs().pipeline;
+            if (pl.size() != 1 || pl[0]->name().rfind("Clip [-0.25", 0) != 0) {
+                drv.fail(QString("the pipeline is not one Clip stage (%1 stages)").arg(pl.size()));
+                return;
+            }
+            if (!w.list_transforms_->item(0)->toolTip().contains("Limit every sample"))
+                drv.fail("the Clip stage in the list has no help tooltip");
+            w.list_transforms_->setCurrentRow(0);
+            w.onRemoveTransform();
+            if (!w.activeDs().pipeline.empty()) drv.fail("the Clip stage was not removed");
+        });
+        drv.step([this]() { return drv.dialogsAnswered(); });
+    }
+
+    // The analyses that come from the analysis registry (modules/snr): run by
+    // id as their menu entries do, each must open a result tab with a curve
+    // and its own toolbar.
+    void scenarioSnr() {
+        for (const char* id : {"snr", "static_snr"}) {
+            useFileTab();
+            drv.onDialog(QString(id) == "snr" ? "SNR — configuration" : "Static SNR",
+                         [](QDialog* d) { return clickOk(d); });
+            const auto before = std::make_shared<int>(0);
+            drv.then([this, id, before]() {
+                *before = tabs();
+                w.runAnalysis(id);
+            });
+            waitJobs();
+            drv.step([this]() { return drv.dialogsAnswered(); });
+            drv.then([this, id, before]() {
+                if (tabs() != *before + 1 || !w.activeDs().is_result)
+                    drv.fail(QString("%1 opened no result tab").arg(id));
+                else if (peakOfActiveCurve() < 0)
+                    drv.fail(QString("%1: the result tab has no curve").arg(id));
+                else if (!w.activeDs().extra_toolbar)
+                    drv.fail(QString("%1: the result tab has no toolbar").arg(id));
+            });
+        }
+        closeResultTabs();
     }
 
     void scenarioCombined() {
@@ -1179,6 +1239,8 @@ int main(int argc, char** argv) {
             else if (scenario == "npy_labels")   t.scenarioNpyLabels();
             else if (scenario == "combined_npy") t.scenarioCombinedNpy();
             else if (scenario == "snapshots")    t.scenarioSnapshots();
+            else if (scenario == "module_transform") t.scenarioModuleTransform();
+            else if (scenario == "snr")          t.scenarioSnr();
             else if (scenario == "combined")     t.scenarioCombined();
             else if (scenario == "quit_dialogs") { t.scenarioQuitDialogs(); loops = 1; break; }
             else if (scenario == "sigterm_during_job") { t.scenarioSigtermDuringJob(); loops = 1; break; }

@@ -7,8 +7,10 @@
 #include "align.h"
 #include "pattern_align.h"
 #include "ttest_bivariate.h"
+#include "workspace.h"
 
 #include <QElapsedTimer>
+#include <QJsonObject>
 #include <QButtonGroup>
 #include <QMenu>
 #include <QComboBox>
@@ -165,7 +167,7 @@ bool runTiledAlignment(
 struct CpaResult;
 struct BitScanResult;
 
-class MainWindow : public QMainWindow {
+class MainWindow : public QMainWindow, public Workspace {
     Q_OBJECT
     // The GUI soak test (tests/gui_soak.cpp) drives the private slots and
     // inspects the state directly.
@@ -184,6 +186,20 @@ public:
     // free functions.
     static QString recentDir(const QString& key);
     static void    updateRecentDir(const QString& key, const QString& file_path);
+
+    // Runs an analysis from the analysis registry (analysis_registry.h), as
+    // its Analyze menu entry does.
+    void runAnalysis(const QString& id);
+
+    // --- Workspace (workspace.h) ---
+    QWidget* window() override { return this; }
+    TraceSource activeTraces() const override;
+    bool returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* parent) override;
+    int submitJob(const QString& title, std::function<bool(JobContext&)> work,
+                  std::function<void(bool)> on_done) override;
+    PlotWidget* addResultTab(const std::vector<float>& result, const QString& title,
+                             const QColor& color, const QString& trace_label) override;
+    void setResultToolbar(QWidget* toolbar) override;
 
 protected:
     // Drop .trs/.npy/.npz files anywhere on the window to open them.
@@ -220,8 +236,6 @@ private slots:
     void onExportNpy();
     void onExportNpz();
     void onRunCpa();
-    void onRunSNR();
-    void onRunStaticSNR();
     void onRunSpectralLeakage();
     void onRunFFT();
     void onRunAverage();
@@ -237,7 +251,14 @@ private:
     void updateFileInfo();
     void updateTraceDataDisplay();
     void rebuildTransformList();
-    std::shared_ptr<ITransform> createTransform(int combo_index);
+    // A new stage of transform-registry entry `id`, with its parameter dialog;
+    // nullptr when cancelled. params_out (if given) receives the parameters, as
+    // a chain step stores them.
+    std::shared_ptr<ITransform> createTransformById(const QString& id,
+                                                    QJsonObject* params_out = nullptr);
+    // The built-in stages' own editors, by their original number
+    // (TransformInfo::legacy_index).
+    std::shared_ptr<ITransform> createTransform(int legacy_index);
     // Split out of createTransform()'s switch because, unlike the other
     // stages, these two are configured in real frequency units and so need
     // the sample-rate plumbing (and, for excision, a band table) that would
@@ -349,8 +370,6 @@ private:
     // Opens a new tab holding a derived, pre-computed 1-D result (t-test/
     // SNR/... curve) — same mechanism as opening another trace file, just
     // with is_result=true and no backing TrsFile. Generic across analyses.
-    void addResultTab(const std::vector<float>& result, const QString& title,
-                       const QColor& color, const QString& trace_label);
 
     // Creates a new, fully-wired PlotWidget for a tab (dataset or result).
     PlotWidget* createPlotWidgetForTab();
@@ -369,7 +388,6 @@ private:
     // `file` active again so activeDs() is the dataset the dialog was set up
     // for. False, after telling the user, if that file's tab has been closed.
     // A null file (an action on a result tab) needs nothing and returns true.
-    bool returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* parent);
 
     // Re-applies the *current* pipeline to a tab's stored alignment (shifts +
     // window) and redraws it. Called whenever the pipeline changes on a tab

@@ -1,0 +1,248 @@
+# Writing a module
+
+A module is a folder under `modules/` that adds functionality without editing
+the rest of the tree. Its sources are found by the build, and it announces
+itself to the app through a registry.
+
+A module can add:
+
+- **pipeline stages** (transforms): `modules/clip/` is the example;
+- **analyses** in the Analyze menu: `modules/snr/` is the example.
+
+Chain steps will follow the same pattern.
+
+| File in a module | Built into | May use |
+|---|---|---|
+| `*_gui.cpp`, `*_gui.h` | `trs-viewer` only | Qt Widgets, the GUI headers in `inc/` |
+| any other `.cpp`, `.h` | `trs-viewer`, `trs-cli`, tests | the core only (no widgets) |
+
+## A pipeline stage in one file
+
+`modules/clip/clip.cpp` is the complete example. To add your own stage:
+
+1. Create `modules/<your_module>/<anything>.cpp`.
+2. Write a class that implements `ITransform` (`inc/processing.h`).
+3. Register it with a file-level `RegisterTransform`.
+4. Rebuild. No other file changes: CMake picks up every `.cpp` under `modules/`.
+
+```cpp
+#include "transform_registry.h"
+
+namespace {
+
+class GainTransform : public ITransform {
+public:
+    explicit GainTransform(float gain) : gain_(gain) {}
+    std::string name() const override { return "Gain ×" + std::to_string(gain_); }
+    int64_t apply(float* buf, int64_t count, int64_t) override {
+        for (int64_t i = 0; i < count; i++) buf[i] *= gain_;
+        return count;
+    }
+    std::shared_ptr<ITransform> clone() const override {
+        return std::make_shared<GainTransform>(*this);
+    }
+private:
+    float gain_;
+};
+
+const RegisterTransform reg([] {
+    TransformInfo t;
+    t.id      = "gain";                       // saved in chain files
+    t.name    = "Gain";                       // in the pipeline drop-down
+    t.summary = "Multiply every sample by a factor.";
+    t.params  = { ParamSpec::real("gain", "Factor", 1.0, -1e6, 1e6) };
+    t.make    = [](const Params& p) {
+        return std::make_shared<GainTransform>(static_cast<float>(paramReal(p, "gain", 1.0)));
+    };
+    return t;
+}());
+
+}  // namespace
+```
+
+That entry gives the stage:
+
+- a line in the pipeline drop-down, with its help text;
+- a parameter dialog, built from `params`;
+- a place in chain files (`"transform": "gain", "params": {"gain": 2.5}`), so
+  it can be replayed from the Chain Editor and used in `trs-cli` pipelines.
+
+## The registry entry
+
+`TransformInfo` is declared in `inc/transform_registry.h`.
+
+| Field | Meaning |
+|---|---|
+| `id` | Stable identifier, `lower_snake_case`. Chain files store it, so never rename it. |
+| `name` | Label in the pipeline drop-down. |
+| `short_name` | Label in chain step lists. Defaults to `name`. |
+| `summary`, `use_for`, `watch_out` | Help: one line under the drop-down, the rest in tooltips. |
+| `doc_anchor` | Heading in `docs/features/pipeline.md` for the "More…" link. Optional. |
+| `params` | The parameters, as `ParamSpec`s. |
+| `make` | Builds the stage from `Params`. |
+| `detail` | Text in brackets in a chain step list. Defaults to `key=value, …`. |
+| `matches` | Finds the entry from a stage's `name()`. Defaults to "starts with `short_name`". |
+
+`describe`, `legacy_index` and `from_legacy` exist for the built-in stages
+only (their own editors, and chain files from before stages had ids). A module
+leaves them unset.
+
+### Parameters
+
+| Constructor | Dialog input | Read with |
+|---|---|---|
+| `ParamSpec::integer(key, label, def, min, max)` | spin box | `paramInt` |
+| `ParamSpec::real(key, label, def, min, max, decimals)` | decimal spin box | `paramReal` |
+| `ParamSpec::boolean(key, label, def)` | check box | `paramBool` |
+| `ParamSpec::choice(key, label, {"a", "b"}, def)` | drop-down (stores the index) | `paramInt` |
+| `ParamSpec::text(key, label, def)` | text field | `paramText` |
+
+Each takes an optional tooltip as its last argument.
+
+`Params` is a `QJsonObject`. Before `make` is called, values are filled in
+with their defaults and clamped to their ranges. A parameter's `key` is stored
+in chain files, so treat it like the `id`: never rename it.
+
+## Rules for `ITransform`
+
+The full contract is in the comments of `inc/processing.h`. The parts that
+matter most:
+
+- **`clone()` must be a deep copy.** Analyses run on worker threads, each
+  with its own clone of every stage.
+- **`apply()` may be called on a piece of a trace.** If your stage keeps
+  state between samples, return `true` from `requiresSequential()` and clear
+  the state in `reset()`. If it only works on a whole trace at once (a
+  reverse pass, an FFT of the trace), return `true` from
+  `requiresWholeTrace()`.
+- **If the output has a different length**, return it from `apply()` and
+  override `transformedCount()`.
+- **`name()` should start with the registered `short_name`**, so the pipeline
+  list finds the stage's help. If it can't, set `matches`.
+- No Qt widgets and no global state: the same code runs in `trs-cli`.
+
+## An analysis
+
+An analysis is a `*_gui.cpp` file that registers an `AnalysisInfo`
+(`inc/analysis_registry.h`). Its `run` function gets a `Workspace`
+(`inc/workspace.h`), which is all it sees of the app.
+
+```cpp
+// modules/peak/peak_gui.cpp
+#include "analysis_registry.h"
+#include "gui_common.h"
+#include "plot_widget.h"
+#include "theme.h"
+
+#include <QMessageBox>
+
+namespace {
+
+void runPeak(Workspace& ws) {
+    const TraceSource src = ws.activeTraces();     // file + cloned pipeline
+    if (!src.file) {
+        QMessageBox::information(ws.window(), "Peak", "No file loaded.");
+        return;
+    }
+    const int32_t n_traces = src.file->header().num_traces;
+    const int64_t n_raw    = src.file->header().num_samples;
+    const int64_t n_out    = processedCountForRaw(src.pipeline, n_raw);
+    if (!confirmMemory(ws.window(), (n_raw + n_out) * 4, "The peak curve")) return;
+
+    auto peak = std::make_shared<std::vector<float>>(static_cast<size_t>(n_out), 0.0f);
+
+    ws.submitJob(QString("Peak — %1").arg(src.name),
+        // Worker thread: only what was captured. No widgets, no Workspace.
+        [=](JobContext& ctx) {
+            std::vector<float> buf(static_cast<size_t>(std::max(n_raw, n_out)));
+            for (int32_t t = 0; t < n_traces; t++) {
+                if (ctx.cancelled()) return false;
+                ctx.setProgress(t, n_traces);
+                if (src.file->readSamples(t, 0, n_raw, buf.data()) <= 0) continue;
+                int64_t n = n_raw;
+                for (const auto& stage : src.pipeline) stage->reset();
+                for (const auto& stage : src.pipeline) n = stage->apply(buf.data(), n, 0);
+                for (int64_t s = 0; s < n; s++)
+                    (*peak)[s] = std::max((*peak)[s], std::abs(buf[s]));
+            }
+            return true;
+        },
+        // GUI thread, when the job has ended.
+        [=, &ws](bool ok) {
+            if (!ok) return;
+            PlotWidget* pw = ws.addResultTab(*peak, "Peak |x|", themeTraceColor(0), "peak");
+            pw->setAxisLabels("Sample Index", "max |x|");
+        });
+}
+
+const RegisterAnalysis reg([] {
+    AnalysisInfo a;
+    a.id        = "peak";
+    a.menu_text = "&Peak of all traces…";
+    a.run       = runPeak;
+    return a;
+}());
+
+}  // namespace
+```
+
+What the `Workspace` offers:
+
+| Call | What it does |
+|---|---|
+| `window()` | The main window: parent for dialogs and message boxes. |
+| `activeTraces()` | The active tab's file, a clone of its pipeline, and its name. `file` is null on a result tab. |
+| `returnToFile(file, parent)` | After a dialog: makes that file's tab active again. False if it was closed. |
+| `submitJob(title, work, on_done)` | Runs `work` on a worker thread with progress and cancel, then `on_done` on the GUI thread. |
+| `addResultTab(curve, title, color, label)` | Opens a result tab with the curve; returns its plot. |
+| `setResultToolbar(widget)` | Puts the result's own buttons above its plot. |
+
+`inc/gui_common.h` has the pieces the built-in dialogs share:
+
+- `DialogMemory`: remembers a dialog's settings between runs.
+- `GroupPicker`: picks the data byte (and bit) that labels the traces.
+- `confirmMemory`: warns or refuses before a run that would not fit in memory.
+- `addSelectAllTracesButton`, `saveNpy`, `recentDir` / `updateRecentDir`.
+
+Rules for an analysis:
+
+- **Put the computation in a core file** (not `*_gui.cpp`) when it is more
+  than a few lines, as SNR does with `computeSNR` in `inc/snr.h`. Then it can
+  be unit-tested and used from `trs-cli`.
+- **The work function touches no widgets and no `Workspace`.** Capture the
+  `TraceSource` by value: its file is kept alive by the job, and its pipeline
+  is the job's own copy.
+- **Poll `ctx.cancelled()`** and report `ctx.setProgress(done, total)`.
+- **Call `activeTraces()` again after a dialog** (once `returnToFile`
+  succeeded): the user may have edited the pipeline meanwhile.
+- `order` places the entry in the menu (SNR is 100, Static SNR 110; the
+  default is 1000, at the end).
+
+## How it is built
+
+The core files of all modules form the `trs-modules` object library, linked
+into `trs-viewer`, `trs-cli` and the tests that need it. The `*_gui` files
+form `trs-modules-gui`, linked into `trs-viewer` (and the GUI soak test).
+They are object libraries rather than part of `trs-core` on purpose: a module
+registers itself from a file-level static, and a linker drops such an object
+file from a static library because nothing refers to it.
+
+A core file may include anything from `inc/` that `trs-core` provides (trace
+files, processing, the analyses). It must not include GUI headers.
+
+## Testing
+
+For an analysis, test the computation in the core as `SnrRun` in
+`tests/test_snr.cpp` does, and add a scenario to `tests/gui_soak.cpp` that
+runs it by id (`scenarioSnr`).
+
+
+`tests/test_transform_registry.cpp` checks every registered entry (unique id,
+complete, builds from its defaults) and so covers a new module automatically.
+Add tests for the stage's own arithmetic next to it, as `ClipModule` does:
+
+```bash
+cmake -B build-tests -DBUILD_TESTS=ON
+cmake --build build-tests -j$(nproc)
+cd build-tests && ctest -R 'TransformRegistry|ClipModule' --output-on-failure
+```

@@ -19,6 +19,10 @@
 #include "leakage_model.h"
 #include "leakage_model_dialog.h"
 #include "chain.h"
+#include "transform_registry.h"
+#include "param_dialog.h"
+#include "gui_common.h"
+#include "analysis_registry.h"
 #include "flow_layout.h"
 #include "job_manager.h"
 #include "npz.h"
@@ -141,348 +145,30 @@ static double invTCdf(double p, double df) {
 
 // ---------------------------------------------------------------------------
 // Pipeline stage help — shown as dropdown tooltips, in the help text under
-// the dropdown, and on hover over stages already in the pipeline. Index order
-// matches combo_transform_ / createTransform(). Anchors point at headings in
-// docs/features/pipeline.md.
+// the dropdown, and on hover over stages already in the pipeline. The text is
+// each stage's entry in the transform registry (transform_registry.h); anchors
+// point at headings in docs/features/pipeline.md.
 // ---------------------------------------------------------------------------
 namespace {
-struct StageHelp {
-    const char* summary;   // one line: tooltip
-    const char* use;       // "Use for"
-    const char* careful;   // "Watch out"
-    const char* anchor;    // pipeline.md heading anchor
-};
-const StageHelp kStageHelp[] = {
-    { "|x| for every sample.",
-      "Rectifying before smoothing or resampling, so positive and negative swings "
-      "don't cancel. Absolute Value → Moving Average gives an energy-like envelope "
-      "that makes operations easy to spot and to align on.",
-      "The sign is gone, so don't keep it for analyses where the sign of the "
-      "leakage matters.",
-      "absolute-value" },
-    { "−x for every sample.",
-      "Flipping probe polarity so the peaks you align on point upwards.",
-      "Doesn't change t-test or SNR magnitudes; it only flips signs.",
-      "negate" },
-    { "Mean of the last w samples (causal smoothing).",
-      "Removing high-frequency noise; combined with Absolute Value it gives an envelope.",
-      "Delays features by about w/2 samples, and the first w−1 output samples are a "
-      "start-up transient. A large w blurs short leakage peaks.",
-      "moving-average" },
-    { "Average blocks of w samples — shrinks traces, keeps the energy.",
-      "Making long, oversampled captures smaller so every analysis runs faster and "
-      "needs less memory.",
-      "Lowers time resolution; averaging also acts as a low-pass filter.",
-      "window-resample" },
-    { "Keep every N-th sample, drop the rest.",
-      "Quick decimation of data that is already band-limited.",
-      "No averaging, so high-frequency noise aliases (folds down) into the result. "
-      "Prefer Window Resample, or a lowpass Filter first.",
-      "stride-resample" },
-    { "Add a constant to every sample.",
-      "Removing a DC level or lining up baselines for display.",
-      "Has no effect on t-test, SNR or correlation results.",
-      "offset" },
-    { "Multiply every sample by a constant.",
-      "Converting ADC codes to volts, or normalising for display.",
-      "Has no effect on t-test or correlation results (a negative factor only flips the sign).",
-      "scale" },
-    { "Replace each trace by its amplitude spectrum.",
-      "Frequency-domain analysis of misaligned traces: magnitude ignores time "
-      "shifts, so a t-test or CPA then shows which frequencies leak.",
-      "All timing is lost. To see when and at which frequency, use STFT Magnitude.",
-      "fft-magnitude" },
-    { "Spectra of sliding windows, concatenated (short-time FFT).",
-      "Frequency-domain t-test/CPA that keeps coarse timing and tolerates jitter "
-      "smaller than one window.",
-      "Size the window for the jitter, not the frequency resolution. The output is "
-      "windows × bins long, window after window.",
-      "stft-magnitude" },
-    { "Add random noise scaled to each trace's standard deviation.",
-      "Robustness checks: how much extra noise before the leakage disappears.",
-      "Never leave it in for a real assessment — it is random on every run.",
-      "gaussian-noise" },
-    { "2nd-order lowpass / highpass / bandpass / notch filter.",
-      "Lowpass to remove HF noise, highpass to remove drift, bandpass to isolate a "
-      "clock band, notch for one interfering tone.",
-      "A causal filter shifts features in time. Tick Zero-phase to avoid that "
-      "(the filter then needs the whole trace at once).",
-      "filter" },
-    { "Notches at f0, 2·f0, 3·f0, … — removes a known interferer and its harmonics.",
-      "A clock or DC-DC converter at a known frequency.",
-      "Leakage can live at those harmonics too — measure SNR or a t-test before and after.",
-      "harmonic-notch" },
-    { "Flatten listed narrowband lines to the surrounding noise floor.",
-      "The best general way to remove spectral lines found with Analyze › FFT "
-      "Spectrum › Detect spectral lines. No phase distortion.",
-      "Needs the whole trace. Widen the band for a carrier that sits between FFT bins.",
-      "spectral-line-excision" },
-    { "Learn the interferer's repeating waveform and subtract it.",
-      "Periodic but non-sinusoidal interference such as a switching converter; "
-      "removes every harmonic without punching notches.",
-      "If the interferer is locked to the device's clock or trigger, this removes signal.",
-      "periodic-subtract" },
-    { "Shift a band down to baseband and take its envelope (AM demodulation).",
-      "When the leakage rides on a carrier — RF coupling, clock sidebands — instead "
-      "of the carrier being noise.",
-      "Notching that carrier would delete the signal; make the bandwidth wide enough "
-      "for the modulation.",
-      "demodulate" },
-};
-constexpr int kNumStageHelp = static_cast<int>(sizeof(kStageHelp) / sizeof(kStageHelp[0]));
-
 const char* kPipelineDocsUrl =
     "https://github.com/JJanasek/trs-viewer/blob/main/docs/features/pipeline.md";
 
-// Which help entry describes a stage already in the pipeline, from its name().
-int stageHelpIndexForName(const QString& n) {
-    static const char* prefixes[] = {
-        "Absolute Value", "Negate", "Moving Average", "Window Resample",
-        "Stride Resample", "Offset", "Scale", "FFT Magnitude", "STFT Magnitude",
-        "Gaussian Noise", nullptr /* filter: "<Type> Filter (" */, "Harmonic Notch",
-        "Spectral Excise", "Periodic Subtract", "Demodulate" };
-    for (int i = 0; i < kNumStageHelp; i++) {
-        if (prefixes[i] ? n.startsWith(prefixes[i]) : n.contains(" Filter ("))
-            return i;
-    }
-    return -1;
-}
-
 // Kept to one line under the drop-down; the full help is in the tooltip.
-QString stageHelpRichText(int i) {
-    const StageHelp& h = kStageHelp[i];
+QString stageHelpRichText(const TransformInfo& t) {
+    if (t.doc_anchor.isEmpty()) return t.summary.toHtmlEscaped();
     return QString("%1 <a href=\"%2#%3\">More…</a>")
-        .arg(QString(h.summary).toHtmlEscaped(), kPipelineDocsUrl, h.anchor);
+        .arg(t.summary.toHtmlEscaped(), kPipelineDocsUrl, t.doc_anchor);
 }
 
-QString stageHelpTooltip(int i) {
-    const StageHelp& h = kStageHelp[i];
-    return QString("<p style='white-space:pre-wrap'><b>%1</b><br>Use for: %2<br>Watch out: %3</p>")
-        .arg(QString(h.summary).toHtmlEscaped(), QString(h.use).toHtmlEscaped(),
-             QString(h.careful).toHtmlEscaped());
+QString stageHelpTooltip(const TransformInfo& t) {
+    QString html = QString("<p style='white-space:pre-wrap'><b>%1</b>")
+                       .arg((t.summary.isEmpty() ? t.name : t.summary).toHtmlEscaped());
+    if (!t.use_for.isEmpty())   html += "<br>Use for: " + t.use_for.toHtmlEscaped();
+    if (!t.watch_out.isEmpty()) html += "<br>Watch out: " + t.watch_out.toHtmlEscaped();
+    return html + "</p>";
 }
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// DialogMemory — remembers an analysis dialog's *method* settings between
-// runs, in QSettings under "dialogs/<dialog>/<field>". Bind only method
-// parameters (grouping byte, window sizes, output modes, …) — never trace or
-// sample ranges or "apply alignment": those depend on the file that happens
-// to be open, and silently reusing a range from a different file would
-// analyse the wrong part of it.
-//
-// bind() registers fields as they are built; restore() applies the stored
-// values once the dialog's signal connections exist, so dependent labels
-// and enable-states update; save() is called on Run.
-// ---------------------------------------------------------------------------
-namespace {
-class DialogMemory {
-public:
-    explicit DialogMemory(const QString& dialog) : prefix_("dialogs/" + dialog + "/") {}
-
-    template <class W> W* bind(W* w, const QString& key) {
-        if (w) fields_.push_back({QPointer<QWidget>(w), key});
-        return w;
-    }
-
-    void restore() const {
-        QSettings st("trs-viewer", "trs-viewer");
-        for (const auto& f : fields_) {
-            if (!f.w || !st.contains(prefix_ + f.key)) continue;
-            const QVariant v = st.value(prefix_ + f.key);
-            if (auto* sp = qobject_cast<QSpinBox*>(f.w))            sp->setValue(v.toInt());
-            else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(f.w)) dsp->setValue(v.toDouble());
-            else if (auto* cb = qobject_cast<QComboBox*>(f.w)) {
-                const int i = v.toInt();
-                if (i >= 0 && i < cb->count()) cb->setCurrentIndex(i);
-            }
-            else if (auto* rb = qobject_cast<QRadioButton*>(f.w)) {
-                // Only ever *select* one: unchecking an auto-exclusive radio
-                // could leave the group with nothing chosen.
-                if (v.toBool()) rb->setChecked(true);
-            }
-            else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) ab->setChecked(v.toBool());
-        }
-    }
-
-    void save() const {
-        QSettings st("trs-viewer", "trs-viewer");
-        for (const auto& f : fields_) {
-            if (!f.w) continue;
-            QVariant v;
-            if (auto* sp = qobject_cast<QSpinBox*>(f.w))            v = sp->value();
-            else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(f.w)) v = dsp->value();
-            else if (auto* cb = qobject_cast<QComboBox*>(f.w))       v = cb->currentIndex();
-            else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) v = ab->isChecked();
-            if (v.isValid()) st.setValue(prefix_ + f.key, v);
-        }
-    }
-
-private:
-    struct Field { QPointer<QWidget> w; QString key; };
-    QString prefix_;
-    std::vector<Field> fields_;
-};
-
-// Chooses what splits the traces into two groups: a data byte, found through
-// the file's named labels if it has any, and optionally one bit of it. When
-// the data is in memory it also says how many traces each group would get.
-class GroupPicker : public QWidget {
-public:
-    explicit GroupPicker(const std::shared_ptr<TrsFile>& file, bool with_bit = true, bool with_scan = false)
-        : file_(file), with_bit_(with_bit) {
-        const TrsHeader& h = file->header();
-        for (const auto& kv : h.param_map) {
-            const uint8_t type = kv.second.type;
-            if (kv.first != "LEGACY_DATA" && kv.second.length > 0 && type != TrsParamType::FLOAT
-                && type != TrsParamType::DOUBLE && type != TrsParamType::STRING)
-                fields_.push_back(kv);
-        }
-        std::stable_sort(fields_.begin(), fields_.end(),
-                         [](const auto& a, const auto& b) { return a.second.offset < b.second.offset; });
-
-        cmb_field_ = new QComboBox;
-        cmb_field_->setObjectName("group_field");
-        cmb_field_->setToolTip("The label to use, from the file's named per-trace data.");
-        for (const auto& [name, p] : fields_)
-            cmb_field_->addItem(p.length > 1 ? QString("%1 (%2 bytes)").arg(QString::fromStdString(name)).arg(p.length)
-                                             : QString::fromStdString(name));
-        cmb_field_->setVisible(!fields_.empty());
-        lbl_byte_ = new QLabel("byte");
-        sp_byte_ = new QSpinBox;
-        sp_byte_->setObjectName("group_byte");
-        sp_byte_->setRange(0, std::max(0, static_cast<int>(h.data_length) - 1));
-        sp_byte_->setToolTip(fields_.empty() ? "Index of the data byte used." : "Byte of the label, from 0.");
-
-        auto* row = new QHBoxLayout;
-        row->setContentsMargins(0, 0, 0, 0);
-        row->addWidget(cmb_field_, 1);
-        row->addWidget(lbl_byte_);
-        row->addWidget(sp_byte_);
-        if (with_bit_) {
-            cmb_bit_ = new QComboBox;
-            cmb_bit_->setObjectName("group_bit");
-            cmb_bit_->addItem("any bit (byte ≠ 0)");
-            for (int b = 0; b < 8; b++)
-                cmb_bit_->addItem(QString("bit %1%2").arg(b).arg(b == 0 ? " (LSB)" : b == 7 ? " (MSB)" : ""));
-            if (with_scan) cmb_bit_->addItem("every bit (one test each)");
-            cmb_bit_->setToolTip("Group 1: the traces where this bit of the byte is set, group 0: the "
-                                 "others.\n\"any bit\" (zero or not) is for a byte that flags fixed vs "
-                                 "random. For a random value such as a key, split on one bit.\n"
-                                 "\"every bit\": a 1st-order t-test on each bit of the label (or of this "
-                                 "byte, if the file has no named labels), with all results in one window.");
-            row->addWidget(new QLabel("bit"));
-            row->addWidget(cmb_bit_);
-        }
-        auto* vl = new QVBoxLayout(this);
-        vl->setContentsMargins(0, 0, 0, 0);
-        vl->addLayout(row);
-        if (with_bit_ && file->dataInMemory() && h.num_traces <= kMaxTracesToCount) {
-            lbl_counts_ = new QLabel;
-            lbl_counts_->setObjectName("group_counts");
-            lbl_counts_->setWordWrap(true);
-            vl->addWidget(lbl_counts_);
-        }
-
-        connect(cmb_field_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { syncField(); });
-        connect(sp_byte_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this]() { updateCounts(); });
-        if (cmb_bit_)
-            connect(cmb_bit_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { updateCounts(); });
-        syncField();
-    }
-
-    void selectField(const std::string& name) {
-        for (size_t i = 0; i < fields_.size(); i++)
-            if (fields_[i].first == name) cmb_field_->setCurrentIndex(static_cast<int>(i));
-    }
-    int32_t byteIndex() const {
-        const int i = cmb_field_->currentIndex();
-        return (i >= 0 ? fields_[static_cast<size_t>(i)].second.offset : 0) + sp_byte_->value();
-    }
-    GroupBy groupBy() const {
-        const int bit = cmb_bit_ ? cmb_bit_->currentIndex() - 1 : -1;
-        return GroupBy(byteIndex(), bit < 0 || bit > 7 ? uint8_t(0xFF) : static_cast<uint8_t>(1u << bit));
-    }
-    QComboBox* bitCombo() const { return cmb_bit_; }
-    // Back to a single test: "every bit" isn't what a next run should start from.
-    void clearScan() {
-        if (!scanAll()) return;
-        cmb_bit_->setCurrentIndex(0);
-        syncField();
-    }
-    // "every bit" chosen: the bytes it covers, and the label's name if it has one.
-    bool scanAll() const { return cmb_bit_ && cmb_bit_->currentIndex() == 9; }
-    int32_t scanFirstByte() const {
-        const int i = cmb_field_->currentIndex();
-        return i >= 0 ? fields_[static_cast<size_t>(i)].second.offset : sp_byte_->value();
-    }
-    int32_t scanBytes() const {
-        const int i = cmb_field_->currentIndex();
-        return i >= 0 ? fields_[static_cast<size_t>(i)].second.length : 1;
-    }
-    QString scanLabel() const {
-        const int i = cmb_field_->currentIndex();
-        return i >= 0 ? QString::fromStdString(fields_[static_cast<size_t>(i)].first) : QString();
-    }
-    // In this order, so the restored byte fits the restored label's range.
-    void remember(DialogMemory& mem, const QString& byte_key = "group_byte") {
-        mem.bind(cmb_field_, "group_field");
-        mem.bind(sp_byte_, byte_key);
-        mem.bind(cmb_bit_, "group_bit");
-    }
-
-private:
-    static constexpr int32_t kMaxTracesToCount = 1'000'000;
-
-    void countGroups(const GroupBy& g, int64_t& n0, int64_t& n1) const {
-        n0 = n1 = 0;
-        for (int32_t t = 0; t < file_->header().num_traces; t++) {
-            const int group = g.groupOf(file_->readData(t));
-            if (group == 0) n0++;
-            else if (group == 1) n1++;
-        }
-    }
-    void syncField() {
-        const int i = cmb_field_->currentIndex();
-        if (i >= 0) {
-            const int len = fields_[static_cast<size_t>(i)].second.length;
-            sp_byte_->setRange(0, len - 1);
-            lbl_byte_->setVisible(len > 1);
-            sp_byte_->setVisible(len > 1);
-        }
-        // Zero or not only makes sense for a flag: on a random byte nearly
-        // every trace lands in group 1.
-        if (lbl_counts_ && cmb_bit_->currentIndex() == 0) {
-            int64_t n0, n1;
-            countGroups(GroupBy(byteIndex()), n0, n1);
-            if (std::min(n0, n1) * 10 < n0 + n1) cmb_bit_->setCurrentIndex(1);
-        }
-        updateCounts();
-    }
-    void updateCounts() {
-        sp_byte_->setEnabled(!scanAll() || fields_.empty());
-        if (!lbl_counts_) return;
-        if (scanAll()) {
-            lbl_counts_->setText(QString("A 1st-order t-test on each of the %1 bits, all in one window.")
-                                     .arg(scanBytes() * 8));
-            return;
-        }
-        int64_t n0, n1;
-        countGroups(groupBy(), n0, n1);
-        lbl_counts_->setText(QString("Of all traces: group 0 has %1, group 1 has %2.%3").arg(n0).arg(n1)
-            .arg(n0 == 0 || n1 == 0 ? QString(" One group is empty: this never changes, pick another.") : QString()));
-    }
-
-    std::shared_ptr<TrsFile> file_;
-    bool with_bit_;
-    std::vector<std::pair<std::string, TrsTraceParam>> fields_;
-    QComboBox* cmb_field_ = nullptr;
-    QComboBox* cmb_bit_   = nullptr;
-    QLabel*    lbl_byte_  = nullptr;
-    QLabel*    lbl_counts_ = nullptr;
-    QSpinBox*  sp_byte_   = nullptr;
-};
-}  // namespace
 
 // What a split is, for result titles: "lam[3] bit 1", "ok", "byte 2 bit 0".
 // Empty for the usual flag byte of a file without names.
@@ -532,91 +218,7 @@ static std::vector<LabelModel> labelModels(const TrsHeader& h) {
     return out;
 }
 
-// For the dialogs that need per-trace data when a file has none.
-static QString noDataBytesText(const TrsFile& f) {
-    return QString::fromStdString(f.path()).endsWith(".npy", Qt::CaseInsensitive)
-        ? QString("This file has no per-trace data bytes.\n"
-                  "To give a .npy labels, put them next to it in labels.npz and open it again.")
-        : QString("This TRS file has no per-trace data bytes.");
-}
 
-
-// Physical axis metadata from a TRS header, for figure export: seconds per
-// sample and value scale, when the file carries them (SCALE_X / SCALE_Y,
-// usually with LABEL_X "s" / LABEL_Y "V"; absent tags read as 1.0).
-static double fileSampleInterval(const TrsHeader& h) {
-    return (!h.label_x.empty() || h.scale_x != 1.0f) && h.scale_x > 0 ? static_cast<double>(h.scale_x) : 0.0;
-}
-static double fileValueScale(const TrsHeader& h) {
-    return (!h.label_y.empty() || h.scale_y != 1.0f) && h.scale_y > 0 ? static_cast<double>(h.scale_y) : 0.0;
-}
-// Memory free right now: MemAvailable from /proc/meminfo — what can be
-// allocated without pushing other programs into swap. 0 if unknown.
-static int64_t memoryAvailableBytes() {
-    // For tests: pretend this much is free (the soak test's low-memory paths).
-    if (const int mb = qEnvironmentVariableIntValue("TRS_MEMORY_AVAILABLE_MB"); mb > 0)
-        return static_cast<int64_t>(mb) << 20;
-    QFile f("/proc/meminfo");
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
-    while (!f.atEnd()) {
-        const QByteArray line = f.readLine();
-        if (line.startsWith("MemAvailable:"))
-            return line.mid(13).trimmed().split(' ').value(0).toLongLong() * 1024;
-    }
-    return 0;
-}
-
-static QString gigabytes(int64_t bytes) {
-    return QString("%1 GB").arg(static_cast<double>(bytes) / (1024.0 * 1024 * 1024), 0, 'f', 1);
-}
-
-// Before a run that needs about `bytes`, compared with the memory free now:
-// silent below half of it, a question up to 90 %, and a refusal above —
-// running out takes the whole app down, with the work in every other tab.
-// `what` names the run ("The t-test"); `advice` says how to need less.
-static bool confirmMemory(QWidget* parent, int64_t bytes, const QString& what,
-                          const QString& advice = QString(
-                              "A narrower sample range, fewer traces, or a Window Resample "
-                              "step in the pipeline needs less."))
-{
-    const int64_t avail = memoryAvailableBytes();
-    if (avail <= 0) {   // unknown: ask above a fixed size, as before
-        if (bytes <= 2LL * 1024 * 1024 * 1024) return true;
-        return QMessageBox::warning(parent, "Memory",
-                   QString("%1 will need about %2.\n\n%3\n\nContinue?")
-                       .arg(what, gigabytes(bytes), advice),
-                   QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes;
-    }
-    if (bytes <= avail / 2) return true;
-    if (bytes > avail / 10 * 9) {
-        QMessageBox::warning(parent, "Not enough memory",
-            QString("%1 would need about %2, but only %3 is free.\n\n%4")
-                .arg(what, gigabytes(bytes), gigabytes(avail), advice));
-        return false;
-    }
-    return QMessageBox::warning(parent, "Memory",
-               QString("%1 will need about %2 of the %3 free.\n\n%4\n\nContinue?")
-                   .arg(what, gigabytes(bytes), gigabytes(avail), advice),
-               QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes;
-}
-
-// A private copy of a pipeline, for work that runs through processEvents()
-// (a progress dialog) or on a worker: the dataset's own list can change, or
-// go with its tab, while the work is still using it.
-static std::vector<std::shared_ptr<ITransform>> clonePipeline(
-    const std::vector<std::shared_ptr<ITransform>>& pl)
-{
-    std::vector<std::shared_ptr<ITransform>> out;
-    out.reserve(pl.size());
-    for (const auto& t : pl) out.push_back(t->clone());
-    return out;
-}
-
-// True if the pipeline keeps sample positions (so result index i is raw
-// sample first + i and time can be derived).
-static bool keepsSamplePositions(const std::vector<std::shared_ptr<ITransform>>& pl) {
-    return processedCountForRaw(pl, 1'000'000) == 1'000'000;
-}
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
@@ -744,27 +346,14 @@ MainWindow::MainWindow(QWidget* parent)
     QVBoxLayout* txl    = new QVBoxLayout(grp_tx);
 
     combo_transform_ = new QComboBox;
-    combo_transform_->addItems({
-        "Absolute Value",
-        "Negate",
-        "Moving Average",
-        "Window Resample (avg)",
-        "Stride Resample (pick every Nth)",
-        "Offset  (add constant)",
-        "Scale   (multiply by constant)",
-        "FFT Magnitude",
-        "STFT Magnitude",
-        "Gaussian Noise",
-        "Filter (Lowpass/Highpass/Bandpass/Notch)",
-        "Harmonic Notch (comb at f0, 2·f0, …)",
-        "Spectral Line Excision",
-        "Periodic Subtract (remove a periodic interferer)",
-        "Demodulate (band → baseband envelope)",
-    });
-
-    // Help for the chosen stage, so "which one, and why?" is answered before Add.
-    for (int i = 0; i < combo_transform_->count() && i < kNumStageHelp; i++)
-        combo_transform_->setItemData(i, stageHelpTooltip(i), Qt::ToolTipRole);
+    // Every stage in the transform registry: the built-in ones, then the
+    // modules'. The item's data is the stage's id.
+    for (const TransformInfo& t : TransformRegistry::instance().all()) {
+        combo_transform_->addItem(t.name, t.id);
+        // Help for the chosen stage, so "which one, and why?" is answered before Add.
+        combo_transform_->setItemData(combo_transform_->count() - 1, stageHelpTooltip(t),
+                                      Qt::ToolTipRole);
+    }
     lbl_tx_help_ = new QLabel;
     lbl_tx_help_->setWordWrap(true);
     lbl_tx_help_->setTextFormat(Qt::RichText);
@@ -775,9 +364,10 @@ MainWindow::MainWindow(QWidget* parent)
         lbl_tx_help_->setFont(f);
     }
     auto showStageHelp = [this](int i) {
-        const bool ok = i >= 0 && i < kNumStageHelp;
-        lbl_tx_help_->setText(ok ? stageHelpRichText(i) : QString());
-        lbl_tx_help_->setToolTip(ok ? stageHelpTooltip(i) : QString());
+        const TransformInfo* t =
+            TransformRegistry::instance().find(combo_transform_->itemData(i).toString());
+        lbl_tx_help_->setText(t ? stageHelpRichText(*t) : QString());
+        lbl_tx_help_->setToolTip(t ? stageHelpTooltip(*t) : QString());
     };
     connect(combo_transform_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, showStageHelp);
@@ -1359,8 +949,8 @@ void MainWindow::onToggleTile(bool on) {
     updateViewLayout();
 }
 
-void MainWindow::addResultTab(const std::vector<float>& result, const QString& title,
-                               const QColor& color, const QString& trace_label)
+PlotWidget* MainWindow::addResultTab(const std::vector<float>& result, const QString& title,
+                                      const QColor& color, const QString& trace_label)
 {
     Dataset ds;
     ds.is_result    = true;
@@ -1379,6 +969,34 @@ void MainWindow::addResultTab(const std::vector<float>& result, const QString& t
     rebuildTransformList();
     updateFileInfo();
     updateViewLayout();
+    return plotWidget();
+}
+
+// ---------------------------------------------------------------------------
+// Workspace (workspace.h): what analyses that live outside this file see.
+// ---------------------------------------------------------------------------
+TraceSource MainWindow::activeTraces() const {
+    TraceSource src;
+    if (!hasActiveDs() || activeDs().is_result) return src;
+    src.file     = activeDs().file;
+    src.pipeline = clonePipeline(activeDs().pipeline);
+    src.name     = activeDs().display_name;
+    return src;
+}
+
+int MainWindow::submitJob(const QString& title, std::function<bool(JobContext&)> work,
+                          std::function<void(bool)> on_done) {
+    return jobs_->submit(title, std::move(work), std::move(on_done));
+}
+
+void MainWindow::setResultToolbar(QWidget* toolbar) {
+    if (!hasActiveDs()) { delete toolbar; return; }
+    activeDs().extra_toolbar = toolbar;
+    updateViewLayout();
+}
+
+void MainWindow::runAnalysis(const QString& id) {
+    if (const AnalysisInfo* a = AnalysisRegistry::instance().find(id)) a->run(*this);
 }
 
 void MainWindow::onTabMoved(int from, int to) {
@@ -1767,12 +1385,14 @@ void MainWindow::setupMenuBar() {
                         "per t-test group with the difference of the group means.");
     connect(act_avg, &QAction::triggered, this, &MainWindow::onRunAverage);
     sca_menu->addAction(act_avg);
-    auto* act_snr = new QAction("&SNR…", this);
-    connect(act_snr, &QAction::triggered, this, &MainWindow::onRunSNR);
-    sca_menu->addAction(act_snr);
-    auto* act_static_snr = new QAction("Static SN&R |μ/σ|…", this);
-    connect(act_static_snr, &QAction::triggered, this, &MainWindow::onRunStaticSNR);
-    sca_menu->addAction(act_static_snr);
+    // The analyses that come from the analysis registry (analysis_registry.h):
+    // SNR, Static SNR, and whatever modules add.
+    for (const AnalysisInfo* a : AnalysisRegistry::instance().sorted()) {
+        auto* act = new QAction(a->menu_text, this);
+        if (!a->tooltip.isEmpty()) act->setToolTip(a->tooltip);
+        connect(act, &QAction::triggered, this, [this, id = a->id]() { runAnalysis(id); });
+        sca_menu->addAction(act);
+    }
     sca_menu->addSeparator();
     auto* act_dpa = new QAction("C&PA…", this);
     connect(act_dpa, &QAction::triggered, this, &MainWindow::onRunCpa);
@@ -2061,13 +1681,10 @@ void MainWindow::resetInteractionModeToPan() {
 // ---------------------------------------------------------------------------
 // Recent-directory helpers (persisted via QSettings)
 // ---------------------------------------------------------------------------
-QString MainWindow::recentDir(const QString& key) {
-    return QSettings("trs-viewer", "trs-viewer").value("recentDir/" + key).toString();
-}
+QString MainWindow::recentDir(const QString& key) { return ::recentDir(key); }
 
 void MainWindow::updateRecentDir(const QString& key, const QString& file_path) {
-    QSettings("trs-viewer", "trs-viewer")
-        .setValue("recentDir/" + key, QFileInfo(file_path).absolutePath());
+    ::updateRecentDir(key, file_path);
 }
 
 void MainWindow::onOpenFile() {
@@ -2631,7 +2248,7 @@ void MainWindow::addTransformToPipeline(std::shared_ptr<ITransform> tx) {
 }
 
 void MainWindow::onAddTransform() {
-    addTransformToPipeline(createTransform(combo_transform_->currentIndex()));
+    addTransformToPipeline(createTransformById(combo_transform_->currentData().toString()));
 }
 
 void MainWindow::onRemoveTransform() {
@@ -2769,8 +2386,8 @@ void MainWindow::rebuildTransformList() {
     for (int i = 0; i < static_cast<int>(activeDs().pipeline.size()); i++) {
         const QString nm = QString::fromStdString(activeDs().pipeline[i]->name());
         list_transforms_->addItem(QString("%1. %2").arg(i + 1).arg(nm));
-        const int hi = stageHelpIndexForName(nm);
-        list_transforms_->item(i)->setToolTip(hi >= 0 ? stageHelpTooltip(hi) : nm);
+        const TransformInfo* help = TransformRegistry::instance().findForStage(nm);
+        list_transforms_->item(i)->setToolTip(help ? stageHelpTooltip(*help) : nm);
     }
     updateStateIndicators();
 }
@@ -3117,23 +2734,6 @@ static bool exportTracesToTrs(
     return true;
 }
 
-// Adds a small "Select All Traces" button after First trace/Count in `fl`,
-// wired to set sp_first to 0 and sp_count to n_total in one click — so
-// picking "every trace" doesn't mean typing the exact count by hand. Safe
-// to call even if sp_count's range doesn't go up to n_total (e.g. an
-// alignment-derived cap) — setValue() clamps.
-static void addSelectAllTracesButton(QFormLayout* fl, QSpinBox* sp_first,
-                                      QSpinBox* sp_count, int32_t n_total)
-{
-    auto* btn_all = new QPushButton("Select All Traces");
-    btn_all->setToolTip("First trace = 0, Count = every trace in the file.");
-    QObject::connect(btn_all, &QPushButton::clicked, sp_count,
-        [sp_first, sp_count, n_total]() {
-            sp_first->setValue(0);
-            sp_count->setValue(n_total);
-        });
-    fl->addRow(btn_all);
-}
 
 // Common valid range for a set of shifts: the output window every kept trace
 // can fill entirely with real samples, given each is read at its own offset.
@@ -3576,29 +3176,6 @@ static bool parseNpyBytesFloat64(const std::vector<uint8_t>& bytes,
     return true;
 }
 
-static bool saveNpy(const QString& path, const float* data, int64_t n, QString& err) {
-    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-    if (!fp) { err = "Cannot create: " + path; return false; }
-
-    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00};
-    std::fwrite(magic, 1, 8, fp);
-
-    std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                       std::to_string(static_cast<uint64_t>(n)) + ",), }";
-    // Pad header to multiple of 64 bytes total (10-byte prefix + header)
-    size_t content_len = dict.size() + 1;  // +1 for '\n'
-    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-    dict.resize(header_len - 1, ' ');
-    dict += '\n';
-
-    uint16_t hl = static_cast<uint16_t>(header_len);
-    uint8_t hl_bytes[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-    std::fwrite(hl_bytes, 1, 2, fp);
-    std::fwrite(dict.c_str(), 1, dict.size(), fp);
-    std::fwrite(data, sizeof(float), static_cast<size_t>(n), fp);
-    std::fclose(fp);
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // 2-D NPY helpers (n_rows × n_cols float32 or uint8, C-order / row-major)
@@ -10217,6 +9794,36 @@ std::shared_ptr<ITransform> MainWindow::createDemodulateTransform() {
 
 // ---------------------------------------------------------------------------
 
+// A new pipeline stage of registry entry `id`, asking the user for its
+// parameters. The built-in stages have their own editors (createTransform()
+// below); any other entry gets the generic dialog built from its ParamSpecs,
+// or none when it has no parameters.
+std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
+                                                            QJsonObject* params_out) {
+    const TransformInfo* info = TransformRegistry::instance().find(id);
+    if (!info) return nullptr;
+
+    if (info->legacy_index >= 0 && info->describe) {
+        auto tx = createTransform(info->legacy_index);
+        if (tx && params_out) *params_out = info->describe(*tx);
+        return tx;
+    }
+
+    Params params = normalizedParams(info->params, {});
+    if (!info->params.empty()
+        && !editParams(this, info->shortName() + " — parameters", info->summary,
+                       info->params, params))
+        return nullptr;
+    auto tx = info->make(params);
+    if (!tx) {
+        QMessageBox::warning(this, info->shortName(),
+                             "This stage could not be created with these parameters.");
+        return nullptr;
+    }
+    if (params_out) *params_out = params;
+    return tx;
+}
+
 std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
     switch (idx) {
     case 0: return std::make_shared<AbsTransform>();
@@ -12523,9 +12130,9 @@ void MainWindow::onChainEditor() {
     };
 
     // ── Add Transform sub-dialog: reuses combo_transform_'s item list and
-    // createTransform() itself (fully interactive, unchanged) — the result
-    // is then read back into a step via describeTransformStep() so running
-    // it later needs no dialogs. ──────────────────────────────────────────
+    // createTransformById() itself (fully interactive, unchanged) — the
+    // parameters it reports are stored in the step, so running it later needs
+    // no dialogs. ─────────────────────────────────────────────────────────
     auto addTransformStep = [=]() {
         bool ok = false;
         QString choice = QInputDialog::getItem(dlg, "Add Step — Add Transform",
@@ -12538,9 +12145,11 @@ void MainWindow::onChainEditor() {
         if (!ok) return;
         int idx = combo_transform_->findText(choice);
         if (idx < 0) return;
-        auto tx = createTransform(idx);   // interactive per-type parameter dialog
-        if (!tx) return;                  // user cancelled the parameter dialog
-        steps->push_back(describeTransformStep(idx, *tx));
+        const QString id = combo_transform_->itemData(idx).toString();
+        QJsonObject params;
+        auto tx = createTransformById(id, &params);   // interactive per-type parameter dialog
+        if (!tx) return;                              // user cancelled the parameter dialog
+        steps->push_back(makeTransformStep(id, params));
         refreshList();
     };
 
@@ -13598,466 +13207,6 @@ void MainWindow::showCpaResult(std::shared_ptr<CpaResult> result_ptr, int64_t co
     vl_dlg->addWidget(splitter, 1);
 
     dlg->show();
-}
-
-// ---------------------------------------------------------------------------
-// SNR
-// ---------------------------------------------------------------------------
-
-// Pure SNR accumulation: no widgets, no activeDs(), everything it reads is a
-// parameter — so it is safe to run on a worker thread. See job_manager.h.
-static bool computeSNRCore(TrsFile* file,
-                            const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                            int32_t first, int32_t count,
-                            int64_t eff_first_sample, int64_t raw_ns,
-                            int64_t effective_samples,
-                            int32_t byte_idx, bool use_hw, bool use_sbox,
-                            uint8_t key_byte, int32_t n_classes,
-                            const std::function<bool(int64_t, int64_t)>& progress,
-                            std::vector<float>& snr_out, int64_t& total_out,
-                            int32_t& skipped_out, QString& err)
-{
-    const TrsHeader& h = file->header();
-    SNRAccumulator acc(static_cast<int32_t>(effective_samples), n_classes);
-    std::vector<float> trace_buf(static_cast<size_t>(std::max(raw_ns, effective_samples)));
-    int32_t skipped = 0;
-
-    static const int32_t HW_TABLE[256] = {
-        0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4, 1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,
-        1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
-        1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
-        2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
-        1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
-        2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
-        2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
-        3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7, 4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8
-    };
-    static const uint8_t AES_SBOX[256] = {
-        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
-    };
-
-    for (int32_t ti = 0; ti < count; ti++) {
-        if (progress && !progress(ti, count)) { err = "Cancelled."; return false; }
-
-        int32_t src_idx  = first + ti;
-        auto data_bytes  = file->readData(src_idx);
-        if (byte_idx >= static_cast<int32_t>(data_bytes.size())) { skipped++; continue; }
-
-        uint8_t  bval    = data_bytes[byte_idx];
-        if (use_sbox) bval = AES_SBOX[bval ^ key_byte];
-        int32_t  label   = use_hw ? HW_TABLE[bval] : static_cast<int32_t>(bval);
-
-        const int64_t adj_start = eff_first_sample;
-        std::fill(trace_buf.begin(), trace_buf.end(), 0.0f);
-        if (adj_start < h.num_samples && adj_start + raw_ns > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, adj_start + raw_ns);
-            int64_t dst_off   = src_start - adj_start;
-            int64_t got = file->readSamples(src_idx, src_start, src_end - src_start,
-                                             trace_buf.data() + dst_off);
-            if (got <= 0) { skipped++; continue; }
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = raw_ns;
-        for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
-        acc.addTrace(label, trace_buf.data(), static_cast<int32_t>(n_out));
-    }
-
-    std::string cerr;
-    if (!acc.compute(snr_out, cerr)) { err = QString::fromStdString(cerr); return false; }
-    total_out   = acc.totalTraces();
-    skipped_out = skipped;
-    return true;
-}
-
-void MainWindow::onRunSNR() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "SNR", "No file loaded.");
-        return;
-    }
-    const TrsHeader& h = activeDs().file->header();
-    if (h.data_length <= 0) {
-        QMessageBox::critical(this, "SNR",
-            noDataBytesText(*activeDs().file) + "\n"
-            "SNR requires at least 1 data byte per trace for class labels.");
-        return;
-    }
-
-    // --- Configuration dialog ---
-    int n_total = h.num_traces;
-    QDialog cfg(this);
-    cfg.setWindowTitle("SNR — configuration");
-    auto* fl       = new QFormLayout(&cfg);
-
-    auto* sp_first  = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count  = new QSpinBox; sp_count->setRange(2, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",            sp_first);
-    fl->addRow("Count:",                  sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",           sp_s_first);
-    fl->addRow("Sample count (0=all):",   sp_s_count);
-
-    auto* picker = new GroupPicker(activeDs().file, false);
-    picker->setToolTip("Data byte used to derive the class label.");
-    fl->addRow("Data byte:", picker);
-
-    auto* cmb_mode = new QComboBox;
-    cmb_mode->addItem("Raw byte value  (256 classes, 0–255)");
-    cmb_mode->addItem("Hamming weight  (9 classes, 0–8)");
-    cmb_mode->addItem("AES S-box output  (256 classes)");
-    cmb_mode->addItem("AES S-box output — Hamming weight  (9 classes)");
-    fl->addRow("Class mode:", cmb_mode);
-
-    auto* sp_key = new QSpinBox;
-    sp_key->setRange(0, 255);
-    sp_key->setValue(0);
-    sp_key->setEnabled(false);
-    sp_key->setToolTip("Key byte hypothesis used as XOR input to the S-box.");
-    fl->addRow("Key byte hypothesis:", sp_key);
-
-    connect(cmb_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
-        sp_key->setEnabled(idx == 2 || idx == 3);
-    });
-
-    DialogMemory mem("snr");
-    picker->remember(mem, "data_byte");
-    mem.bind(cmb_mode, "class_mode");
-    mem.bind(sp_key, "key_byte");
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run SNR");
-    fl->addRow(cfg_bb);
-    connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    mem.restore();
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
-    mem.save();
-
-    const int32_t first    = sp_first->value();
-    const int32_t count    = sp_count->value();
-    const int32_t byte_idx = picker->byteIndex();
-    const int     mode     = cmb_mode->currentIndex();
-    const uint8_t key_byte = static_cast<uint8_t>(sp_key->value());
-    const bool    use_hw   = (mode == 1 || mode == 3);
-    const bool    use_sbox = (mode == 2 || mode == 3);
-    const int32_t n_classes = use_hw ? 9 : 256;
-
-    const int64_t eff_first_sample = sp_s_first->value();
-    const int64_t eff_n_samples    = sp_s_count->value();
-    const int64_t raw_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
-
-    int64_t effective_samples = raw_ns;
-    for (const auto& t : activeDs().pipeline)
-        effective_samples = t->transformedCount(effective_samples);
-
-    // Memory warning: n_classes * 2 * effective_samples * sizeof(double)
-    int64_t mem_bytes = static_cast<int64_t>(n_classes) * 2LL
-                      * effective_samples * static_cast<int64_t>(sizeof(double));
-    if (!confirmMemory(this, mem_bytes, "The SNR",
-                       "Fewer classes (Hamming weight instead of byte value), a narrower "
-                       "sample range or a Window Resample step in the pipeline need less."))
-        return;
-
-    // Captured now, on the GUI thread: the file by shared_ptr so closing this
-    // tab can't unmap it mid-run, and the pipeline as clones so later edits
-    // don't change what this run sees.
-    std::shared_ptr<TrsFile> job_file = activeDs().file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-
-    struct SNROut {
-        std::vector<float> snr;
-        int64_t total = 0;
-        int32_t skipped = 0;
-        QString err;
-    };
-    auto out = std::make_shared<SNROut>();
-    const QString job_title = QString("SNR — %1 (%2 traces)")
-                                  .arg(activeDs().display_name).arg(count);
-
-    jobs_->submit(job_title,
-        [=](JobContext& ctx) {
-            return computeSNRCore(job_file.get(), job_pipeline, first, count,
-                                   eff_first_sample, raw_ns, effective_samples,
-                                   byte_idx, use_hw, use_sbox, key_byte, n_classes,
-                                   [&ctx](int64_t done, int64_t total) {
-                                       ctx.setProgress(done, total);
-                                       return !ctx.cancelled();
-                                   },
-                                   out->snr, out->total, out->skipped, out->err);
-        },
-        [=](bool ok) {
-            if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "SNR failed", out->err);
-                return;
-            }
-            if (out->skipped > 0)
-                QMessageBox::warning(this, "SNR",
-                    QString("%1 traces skipped (data byte out of range).").arg(out->skipped));
-
-            // --- Result tab ---
-            auto snr_ptr = std::make_shared<std::vector<float>>(std::move(out->snr));
-
-            QString mode_str;
-            if      (mode == 0) mode_str = "raw byte";
-            else if (mode == 1) mode_str = "HW(byte)";
-            else if (mode == 2) mode_str = QString("SBox(byte⊕0x%1)").arg(key_byte, 2, 16, QChar('0'));
-            else                mode_str = QString("HW(SBox(byte⊕0x%1))").arg(key_byte, 2, 16, QChar('0'));
-            QString tab_title = QString("SNR — %1 traces, %2 (%3 classes)")
-                                    .arg(out->total)
-                                    .arg(mode_str)
-                                    .arg(n_classes);
-            addResultTab(*snr_ptr, tab_title, themeTraceColor(1), "SNR");
-            PlotWidget* pw = plotWidget();
-            pw->setTraceFilled(0, true);
-            pw->setAxisLabels("Sample Index", "SNR");
-            pw->setThresholds(false, 0.0, 0.0);
-            pw->resetView();
-
-            auto* btn_exp_npy = new QPushButton("Export .npy…");
-            connect(btn_exp_npy, &QPushButton::clicked, pw, [this, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(this, "Export SNR as NumPy",
-                                                            MainWindow::recentDir("npy"), "NumPy files (*.npy)");
-                if (path.isEmpty()) return;
-                MainWindow::updateRecentDir("npy", path);
-                QString e;
-                if (!saveNpy(path, snr_ptr->data(), static_cast<int64_t>(snr_ptr->size()), e))
-                    QMessageBox::critical(this, "Export failed", e);
-                else
-                    QMessageBox::information(this, "Export complete", "Saved: " + path);
-            });
-
-            auto* btn_exp_pdf = new QPushButton("Export Figure…");
-            connect(btn_exp_pdf, &QPushButton::clicked, pw, [this, pw]() { showFigureExportDialog(pw, this); });
-
-            auto* extra = new QWidget;
-            auto* hl = new QHBoxLayout(extra);
-            hl->setContentsMargins(4, 2, 4, 2);
-            hl->addWidget(btn_exp_npy);
-            hl->addWidget(btn_exp_pdf);
-            hl->addStretch();
-
-            activeDs().extra_toolbar = extra;
-            updateViewLayout();
-        });
-}
-
-// ---------------------------------------------------------------------------
-// Static SNR  |μ[s] / σ[s]|
-// Run the same operation N times; σ is purely electronic/thermal noise.
-// ---------------------------------------------------------------------------
-
-// Pure |mu/sigma| accumulation — same contract as computeSNRCore(): no
-// widgets, no activeDs(), safe on a worker thread.
-static bool computeStaticSNRCore(TrsFile* file,
-                                  const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                                  int32_t first, int32_t count,
-                                  int64_t eff_first_sample, int64_t raw_ns,
-                                  int64_t effective_samples,
-                                  const std::function<bool(int64_t, int64_t)>& progress,
-                                  std::vector<float>& snr_out, int64_t& total_out,
-                                  QString& err)
-{
-    const TrsHeader& h = file->header();
-    std::vector<double> sum(static_cast<size_t>(effective_samples), 0.0);
-    std::vector<double> sum2(static_cast<size_t>(effective_samples), 0.0);
-    int64_t N = 0;
-
-    std::vector<float> trace_buf(static_cast<size_t>(std::max(raw_ns, effective_samples)));
-
-    for (int32_t ti = 0; ti < count; ti++) {
-        if (progress && !progress(ti, count)) { err = "Cancelled."; return false; }
-
-        int32_t src_idx = first + ti;
-        std::fill(trace_buf.begin(), trace_buf.end(), 0.0f);
-        const int64_t adj_start = eff_first_sample;
-        if (adj_start < h.num_samples && adj_start + raw_ns > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, adj_start + raw_ns);
-            int64_t dst_off   = src_start - adj_start;
-            int64_t got = file->readSamples(src_idx, src_start, src_end - src_start,
-                                             trace_buf.data() + dst_off);
-            if (got <= 0) continue;
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = raw_ns;
-        for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
-
-        for (int64_t s = 0; s < n_out; s++) {
-            double v = static_cast<double>(trace_buf[s]);
-            sum[s]  += v;
-            sum2[s] += v * v;
-        }
-        N++;
-    }
-
-    if (N < 2) { err = "Need at least 2 traces."; return false; }
-
-    snr_out.assign(static_cast<size_t>(effective_samples), 0.0f);
-    const double nd = static_cast<double>(N);
-    for (int64_t s = 0; s < effective_samples; s++) {
-        double mean = sum[s] / nd;
-        double var  = (sum2[s] - sum[s] * mean) / (nd - 1.0);
-        if (var < 0.0) var = 0.0;
-        double sigma = std::sqrt(var);
-        snr_out[s] = (sigma > 0.0) ? static_cast<float>(std::abs(mean) / sigma) : 0.0f;
-    }
-    total_out = N;
-    return true;
-}
-
-void MainWindow::onRunStaticSNR() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Static SNR", "No file loaded.");
-        return;
-    }
-    const TrsHeader& h = activeDs().file->header();
-
-    // --- Configuration dialog ---
-    int n_total = h.num_traces;
-    QDialog cfg(this);
-    cfg.setWindowTitle("Static SNR |μ/σ| — configuration");
-    auto* fl = new QFormLayout(&cfg);
-
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(2, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",          sp_first);
-    fl->addRow("Count:",                sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",         sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run Static SNR");
-    fl->addRow(cfg_bb);
-    connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
-
-    const int32_t first = sp_first->value();
-    const int32_t count = sp_count->value();
-    const int64_t eff_first_sample = sp_s_first->value();
-    const int64_t eff_n_samples    = sp_s_count->value();
-    const int64_t raw_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
-
-    int64_t effective_samples = raw_ns;
-    for (const auto& t : activeDs().pipeline)
-        effective_samples = t->transformedCount(effective_samples);
-
-    // Two sums per sample, the trace being read, and the curve shown.
-    if (!confirmMemory(this, effective_samples * (2 * 8 + 3 * 4) + raw_ns * 4, "The static SNR"))
-        return;
-
-    std::shared_ptr<TrsFile> job_file = activeDs().file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-
-    struct StaticSNROut { std::vector<float> snr; int64_t total = 0; QString err; };
-    auto out = std::make_shared<StaticSNROut>();
-    const QString job_title = QString("Static SNR — %1 (%2 traces)")
-                                  .arg(activeDs().display_name).arg(count);
-
-    jobs_->submit(job_title,
-        [=](JobContext& ctx) {
-            return computeStaticSNRCore(job_file.get(), job_pipeline, first, count,
-                                         eff_first_sample, raw_ns, effective_samples,
-                                         [&ctx](int64_t done, int64_t total) {
-                                             ctx.setProgress(done, total);
-                                             return !ctx.cancelled();
-                                         },
-                                         out->snr, out->total, out->err);
-        },
-        [=](bool ok) {
-            if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "Static SNR", out->err);
-                return;
-            }
-
-            // --- Result window ---
-            float snr_min = *std::min_element(out->snr.begin(), out->snr.end());
-            float snr_max = *std::max_element(out->snr.begin(), out->snr.end());
-            double snr_sum = std::accumulate(out->snr.begin(), out->snr.end(), 0.0);
-            float snr_avg = out->snr.empty() ? 0.f : static_cast<float>(snr_sum / out->snr.size());
-
-            auto snr_ptr = std::make_shared<std::vector<float>>(std::move(out->snr));
-
-            QString tab_title = QString("Static SNR |μ/σ| — %1 traces").arg(out->total);
-            addResultTab(*snr_ptr, tab_title, themeTraceColor(0), "|μ/σ|");
-            PlotWidget* pw = plotWidget();
-            pw->setTraceFilled(0, true);
-            pw->setAxisLabels("Sample Index", "|μ/σ|");
-            pw->setThresholds(false, 0.0, 0.0);
-            pw->resetView();
-
-            auto* lbl_stats = new QLabel(
-                QString("Min: <b>%1</b>  Max: <b>%2</b>  Avg: <b>%3</b>")
-                    .arg(static_cast<double>(snr_min), 0, 'f', 4)
-                    .arg(static_cast<double>(snr_max), 0, 'f', 4)
-                    .arg(static_cast<double>(snr_avg), 0, 'f', 4));
-            lbl_stats->setTextFormat(Qt::RichText);
-
-            auto* btn_exp_npy = new QPushButton("Export .npy…");
-            connect(btn_exp_npy, &QPushButton::clicked, pw, [this, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(this, "Export static SNR as NumPy",
-                                                            MainWindow::recentDir("npy"), "NumPy files (*.npy)");
-                if (path.isEmpty()) return;
-                MainWindow::updateRecentDir("npy", path);
-                QString e;
-                if (!saveNpy(path, snr_ptr->data(), static_cast<int64_t>(snr_ptr->size()), e))
-                    QMessageBox::critical(this, "Export failed", e);
-                else
-                    QMessageBox::information(this, "Export complete", "Saved: " + path);
-            });
-
-            auto* btn_exp_pdf = new QPushButton("Export Figure…");
-            connect(btn_exp_pdf, &QPushButton::clicked, pw, [this, pw]() { showFigureExportDialog(pw, this); });
-
-            auto* extra = new QWidget;
-            auto* hl = new QHBoxLayout(extra);
-            hl->setContentsMargins(4, 2, 4, 2);
-            hl->addWidget(lbl_stats);
-            hl->addStretch();
-            hl->addWidget(btn_exp_npy);
-            hl->addWidget(btn_exp_pdf);
-
-            activeDs().extra_toolbar = extra;
-            updateViewLayout();
-        });
 }
 
 // ---------------------------------------------------------------------------

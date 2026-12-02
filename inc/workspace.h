@@ -1,0 +1,81 @@
+#pragma once
+
+// ---------------------------------------------------------------------------
+// Workspace: what an analysis sees of the app.
+//
+// An analysis that lives outside the main window (a GUI module,
+// docs/modules.md) gets a Workspace& and nothing else. Through it, it reads
+// the active trace file, runs its work as a background job, and shows the
+// result in a new tab. The main window implements it.
+//
+// The usual shape of an analysis:
+//
+//     TraceSource src = ws.activeTraces();           // what to analyse
+//     if (!src.file) { ...tell the user...; return; }
+//     ...configuration dialog...
+//     if (!ws.returnToFile(src.file, ws.window())) return;
+//     src = ws.activeTraces();                       // the pipeline as it is now
+//     ws.submitJob(title,
+//         [=](JobContext& ctx) { ...compute, no widgets... },
+//         [=, &ws](bool ok)    { ...ws.addResultTab(...)... });
+//
+// Everything here is for the GUI thread. The work function of submitJob()
+// runs on a worker thread and must only use what it captured: see
+// job_manager.h.
+// ---------------------------------------------------------------------------
+
+#include "job_manager.h"
+#include "processing.h"
+#include "trs_file.h"
+
+#include <QColor>
+#include <QString>
+
+#include <functional>
+#include <memory>
+#include <vector>
+
+class PlotWidget;
+class QWidget;
+
+// The traces of the active tab, as a job can keep them: the file by
+// shared_ptr, so closing its tab unmaps nothing under a running job, and the
+// pipeline as clones, so later edits don't change what the job computes.
+struct TraceSource {
+    std::shared_ptr<TrsFile>                 file;      // null: no trace file is active
+    std::vector<std::shared_ptr<ITransform>> pipeline;  // clones, in order
+    QString                                  name;      // the tab's title
+};
+
+class Workspace {
+public:
+    virtual ~Workspace() = default;
+
+    // The main window: the parent for dialogs and message boxes.
+    virtual QWidget* window() = 0;
+
+    // The active tab's traces. `file` is null when no tab is open or the
+    // active one holds a result instead of a trace file.
+    virtual TraceSource activeTraces() const = 0;
+
+    // After a dialog, during which a job's result tab may have become the
+    // active one: makes the tab of `file` active again. False, after telling
+    // the user, if that tab has been closed meanwhile.
+    virtual bool returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* parent) = 0;
+
+    // Runs work() on a worker thread, then on_done(ok) on the GUI thread, ok
+    // being work()'s return value. The job shows in the Jobs dock with its
+    // progress (ctx.setProgress) and can be cancelled there (ctx.cancelled).
+    // Returns the job's id.
+    virtual int submitJob(const QString& title, std::function<bool(JobContext&)> work,
+                          std::function<void(bool)> on_done) = 0;
+
+    // Opens a new tab showing a curve and makes it the active tab. Returns
+    // its plot, for axis labels, thresholds and so on.
+    virtual PlotWidget* addResultTab(const std::vector<float>& curve, const QString& title,
+                                     const QColor& color, const QString& trace_label) = 0;
+
+    // Puts a row of controls above the plot of the active tab: the result's
+    // own buttons (export, options). Takes ownership of the widget.
+    virtual void setResultToolbar(QWidget* toolbar) = 0;
+};

@@ -1,0 +1,396 @@
+#pragma once
+
+// ---------------------------------------------------------------------------
+// What the app's dialogs and analyses share: remembering a dialog's settings,
+// picking the label that splits traces into groups, the memory check before a
+// large run, and a few small helpers. For the main window and for GUI modules
+// (docs/modules.md). Header-only.
+// ---------------------------------------------------------------------------
+
+#include "processing.h"
+#include "trs_file.h"
+#include "ttest.h"
+
+#include <QAbstractButton>
+#include <QByteArray>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QFile>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QSettings>
+#include <QSpinBox>
+#include <QString>
+#include <QVBoxLayout>
+#include <QVariant>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+// Last directory used for a kind of file ("npy", "export", …), so file
+// dialogs reopen where the user was.
+inline QString recentDir(const QString& key) {
+    return QSettings("trs-viewer", "trs-viewer").value("recentDir/" + key).toString();
+}
+inline void updateRecentDir(const QString& key, const QString& file_path) {
+    QSettings("trs-viewer", "trs-viewer")
+        .setValue("recentDir/" + key, QFileInfo(file_path).absolutePath());
+}
+
+// ---------------------------------------------------------------------------
+// DialogMemory — remembers an analysis dialog's *method* settings between
+// runs, in QSettings under "dialogs/<dialog>/<field>". Bind only method
+// parameters (grouping byte, window sizes, output modes, …) — never trace or
+// sample ranges or "apply alignment": those depend on the file that happens
+// to be open, and silently reusing a range from a different file would
+// analyse the wrong part of it.
+//
+// bind() registers fields as they are built; restore() applies the stored
+// values once the dialog's signal connections exist, so dependent labels
+// and enable-states update; save() is called on Run.
+// ---------------------------------------------------------------------------
+class DialogMemory {
+public:
+    explicit DialogMemory(const QString& dialog) : prefix_("dialogs/" + dialog + "/") {}
+
+    template <class W> W* bind(W* w, const QString& key) {
+        if (w) fields_.push_back({QPointer<QWidget>(w), key});
+        return w;
+    }
+
+    void restore() const {
+        QSettings st("trs-viewer", "trs-viewer");
+        for (const auto& f : fields_) {
+            if (!f.w || !st.contains(prefix_ + f.key)) continue;
+            const QVariant v = st.value(prefix_ + f.key);
+            if (auto* sp = qobject_cast<QSpinBox*>(f.w))            sp->setValue(v.toInt());
+            else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(f.w)) dsp->setValue(v.toDouble());
+            else if (auto* cb = qobject_cast<QComboBox*>(f.w)) {
+                const int i = v.toInt();
+                if (i >= 0 && i < cb->count()) cb->setCurrentIndex(i);
+            }
+            else if (auto* rb = qobject_cast<QRadioButton*>(f.w)) {
+                // Only ever *select* one: unchecking an auto-exclusive radio
+                // could leave the group with nothing chosen.
+                if (v.toBool()) rb->setChecked(true);
+            }
+            else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) ab->setChecked(v.toBool());
+        }
+    }
+
+    void save() const {
+        QSettings st("trs-viewer", "trs-viewer");
+        for (const auto& f : fields_) {
+            if (!f.w) continue;
+            QVariant v;
+            if (auto* sp = qobject_cast<QSpinBox*>(f.w))            v = sp->value();
+            else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(f.w)) v = dsp->value();
+            else if (auto* cb = qobject_cast<QComboBox*>(f.w))       v = cb->currentIndex();
+            else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) v = ab->isChecked();
+            if (v.isValid()) st.setValue(prefix_ + f.key, v);
+        }
+    }
+
+private:
+    struct Field { QPointer<QWidget> w; QString key; };
+    QString prefix_;
+    std::vector<Field> fields_;
+};
+
+// Chooses what splits the traces into two groups: a data byte, found through
+// the file's named labels if it has any, and optionally one bit of it. When
+// the data is in memory it also says how many traces each group would get.
+class GroupPicker : public QWidget {
+public:
+    explicit GroupPicker(const std::shared_ptr<TrsFile>& file, bool with_bit = true, bool with_scan = false)
+        : file_(file), with_bit_(with_bit) {
+        const TrsHeader& h = file->header();
+        for (const auto& kv : h.param_map) {
+            const uint8_t type = kv.second.type;
+            if (kv.first != "LEGACY_DATA" && kv.second.length > 0 && type != TrsParamType::FLOAT
+                && type != TrsParamType::DOUBLE && type != TrsParamType::STRING)
+                fields_.push_back(kv);
+        }
+        std::stable_sort(fields_.begin(), fields_.end(),
+                         [](const auto& a, const auto& b) { return a.second.offset < b.second.offset; });
+
+        cmb_field_ = new QComboBox;
+        cmb_field_->setObjectName("group_field");
+        cmb_field_->setToolTip("The label to use, from the file's named per-trace data.");
+        for (const auto& [name, p] : fields_)
+            cmb_field_->addItem(p.length > 1 ? QString("%1 (%2 bytes)").arg(QString::fromStdString(name)).arg(p.length)
+                                             : QString::fromStdString(name));
+        cmb_field_->setVisible(!fields_.empty());
+        lbl_byte_ = new QLabel("byte");
+        sp_byte_ = new QSpinBox;
+        sp_byte_->setObjectName("group_byte");
+        sp_byte_->setRange(0, std::max(0, static_cast<int>(h.data_length) - 1));
+        sp_byte_->setToolTip(fields_.empty() ? "Index of the data byte used." : "Byte of the label, from 0.");
+
+        auto* row = new QHBoxLayout;
+        row->setContentsMargins(0, 0, 0, 0);
+        row->addWidget(cmb_field_, 1);
+        row->addWidget(lbl_byte_);
+        row->addWidget(sp_byte_);
+        if (with_bit_) {
+            cmb_bit_ = new QComboBox;
+            cmb_bit_->setObjectName("group_bit");
+            cmb_bit_->addItem("any bit (byte ≠ 0)");
+            for (int b = 0; b < 8; b++)
+                cmb_bit_->addItem(QString("bit %1%2").arg(b).arg(b == 0 ? " (LSB)" : b == 7 ? " (MSB)" : ""));
+            if (with_scan) cmb_bit_->addItem("every bit (one test each)");
+            cmb_bit_->setToolTip("Group 1: the traces where this bit of the byte is set, group 0: the "
+                                 "others.\n\"any bit\" (zero or not) is for a byte that flags fixed vs "
+                                 "random. For a random value such as a key, split on one bit.\n"
+                                 "\"every bit\": a 1st-order t-test on each bit of the label (or of this "
+                                 "byte, if the file has no named labels), with all results in one window.");
+            row->addWidget(new QLabel("bit"));
+            row->addWidget(cmb_bit_);
+        }
+        auto* vl = new QVBoxLayout(this);
+        vl->setContentsMargins(0, 0, 0, 0);
+        vl->addLayout(row);
+        if (with_bit_ && file->dataInMemory() && h.num_traces <= kMaxTracesToCount) {
+            lbl_counts_ = new QLabel;
+            lbl_counts_->setObjectName("group_counts");
+            lbl_counts_->setWordWrap(true);
+            vl->addWidget(lbl_counts_);
+        }
+
+        connect(cmb_field_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { syncField(); });
+        connect(sp_byte_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this]() { updateCounts(); });
+        if (cmb_bit_)
+            connect(cmb_bit_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { updateCounts(); });
+        syncField();
+    }
+
+    void selectField(const std::string& name) {
+        for (size_t i = 0; i < fields_.size(); i++)
+            if (fields_[i].first == name) cmb_field_->setCurrentIndex(static_cast<int>(i));
+    }
+    int32_t byteIndex() const {
+        const int i = cmb_field_->currentIndex();
+        return (i >= 0 ? fields_[static_cast<size_t>(i)].second.offset : 0) + sp_byte_->value();
+    }
+    GroupBy groupBy() const {
+        const int bit = cmb_bit_ ? cmb_bit_->currentIndex() - 1 : -1;
+        return GroupBy(byteIndex(), bit < 0 || bit > 7 ? uint8_t(0xFF) : static_cast<uint8_t>(1u << bit));
+    }
+    QComboBox* bitCombo() const { return cmb_bit_; }
+    // Back to a single test: "every bit" isn't what a next run should start from.
+    void clearScan() {
+        if (!scanAll()) return;
+        cmb_bit_->setCurrentIndex(0);
+        syncField();
+    }
+    // "every bit" chosen: the bytes it covers, and the label's name if it has one.
+    bool scanAll() const { return cmb_bit_ && cmb_bit_->currentIndex() == 9; }
+    int32_t scanFirstByte() const {
+        const int i = cmb_field_->currentIndex();
+        return i >= 0 ? fields_[static_cast<size_t>(i)].second.offset : sp_byte_->value();
+    }
+    int32_t scanBytes() const {
+        const int i = cmb_field_->currentIndex();
+        return i >= 0 ? fields_[static_cast<size_t>(i)].second.length : 1;
+    }
+    QString scanLabel() const {
+        const int i = cmb_field_->currentIndex();
+        return i >= 0 ? QString::fromStdString(fields_[static_cast<size_t>(i)].first) : QString();
+    }
+    // In this order, so the restored byte fits the restored label's range.
+    void remember(DialogMemory& mem, const QString& byte_key = "group_byte") {
+        mem.bind(cmb_field_, "group_field");
+        mem.bind(sp_byte_, byte_key);
+        mem.bind(cmb_bit_, "group_bit");
+    }
+
+private:
+    static constexpr int32_t kMaxTracesToCount = 1'000'000;
+
+    void countGroups(const GroupBy& g, int64_t& n0, int64_t& n1) const {
+        n0 = n1 = 0;
+        for (int32_t t = 0; t < file_->header().num_traces; t++) {
+            const int group = g.groupOf(file_->readData(t));
+            if (group == 0) n0++;
+            else if (group == 1) n1++;
+        }
+    }
+    void syncField() {
+        const int i = cmb_field_->currentIndex();
+        if (i >= 0) {
+            const int len = fields_[static_cast<size_t>(i)].second.length;
+            sp_byte_->setRange(0, len - 1);
+            lbl_byte_->setVisible(len > 1);
+            sp_byte_->setVisible(len > 1);
+        }
+        // Zero or not only makes sense for a flag: on a random byte nearly
+        // every trace lands in group 1.
+        if (lbl_counts_ && cmb_bit_->currentIndex() == 0) {
+            int64_t n0, n1;
+            countGroups(GroupBy(byteIndex()), n0, n1);
+            if (std::min(n0, n1) * 10 < n0 + n1) cmb_bit_->setCurrentIndex(1);
+        }
+        updateCounts();
+    }
+    void updateCounts() {
+        sp_byte_->setEnabled(!scanAll() || fields_.empty());
+        if (!lbl_counts_) return;
+        if (scanAll()) {
+            lbl_counts_->setText(QString("A 1st-order t-test on each of the %1 bits, all in one window.")
+                                     .arg(scanBytes() * 8));
+            return;
+        }
+        int64_t n0, n1;
+        countGroups(groupBy(), n0, n1);
+        lbl_counts_->setText(QString("Of all traces: group 0 has %1, group 1 has %2.%3").arg(n0).arg(n1)
+            .arg(n0 == 0 || n1 == 0 ? QString(" One group is empty: this never changes, pick another.") : QString()));
+    }
+
+    std::shared_ptr<TrsFile> file_;
+    bool with_bit_;
+    std::vector<std::pair<std::string, TrsTraceParam>> fields_;
+    QComboBox* cmb_field_ = nullptr;
+    QComboBox* cmb_bit_   = nullptr;
+    QLabel*    lbl_byte_  = nullptr;
+    QLabel*    lbl_counts_ = nullptr;
+    QSpinBox*  sp_byte_   = nullptr;
+};
+
+// For the dialogs that need per-trace data when a file has none.
+inline QString noDataBytesText(const TrsFile& f) {
+    return QString::fromStdString(f.path()).endsWith(".npy", Qt::CaseInsensitive)
+        ? QString("This file has no per-trace data bytes.\n"
+                  "To give a .npy labels, put them next to it in labels.npz and open it again.")
+        : QString("This TRS file has no per-trace data bytes.");
+}
+
+// Physical axis metadata from a TRS header, for figure export: seconds per
+// sample and value scale, when the file carries them (SCALE_X / SCALE_Y,
+// usually with LABEL_X "s" / LABEL_Y "V"; absent tags read as 1.0).
+inline double fileSampleInterval(const TrsHeader& h) {
+    return (!h.label_x.empty() || h.scale_x != 1.0f) && h.scale_x > 0 ? static_cast<double>(h.scale_x) : 0.0;
+}
+inline double fileValueScale(const TrsHeader& h) {
+    return (!h.label_y.empty() || h.scale_y != 1.0f) && h.scale_y > 0 ? static_cast<double>(h.scale_y) : 0.0;
+}
+// Memory free right now: MemAvailable from /proc/meminfo — what can be
+// allocated without pushing other programs into swap. 0 if unknown.
+inline int64_t memoryAvailableBytes() {
+    // For tests: pretend this much is free (the soak test's low-memory paths).
+    if (const int mb = qEnvironmentVariableIntValue("TRS_MEMORY_AVAILABLE_MB"); mb > 0)
+        return static_cast<int64_t>(mb) << 20;
+    QFile f("/proc/meminfo");
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
+    while (!f.atEnd()) {
+        const QByteArray line = f.readLine();
+        if (line.startsWith("MemAvailable:"))
+            return line.mid(13).trimmed().split(' ').value(0).toLongLong() * 1024;
+    }
+    return 0;
+}
+
+inline QString gigabytes(int64_t bytes) {
+    return QString("%1 GB").arg(static_cast<double>(bytes) / (1024.0 * 1024 * 1024), 0, 'f', 1);
+}
+
+// Before a run that needs about `bytes`, compared with the memory free now:
+// silent below half of it, a question up to 90 %, and a refusal above —
+// running out takes the whole app down, with the work in every other tab.
+// `what` names the run ("The t-test"); `advice` says how to need less.
+inline bool confirmMemory(QWidget* parent, int64_t bytes, const QString& what,
+                          const QString& advice = QString(
+                              "A narrower sample range, fewer traces, or a Window Resample "
+                              "step in the pipeline needs less."))
+{
+    const int64_t avail = memoryAvailableBytes();
+    if (avail <= 0) {   // unknown: ask above a fixed size, as before
+        if (bytes <= 2LL * 1024 * 1024 * 1024) return true;
+        return QMessageBox::warning(parent, "Memory",
+                   QString("%1 will need about %2.\n\n%3\n\nContinue?")
+                       .arg(what, gigabytes(bytes), advice),
+                   QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes;
+    }
+    if (bytes <= avail / 2) return true;
+    if (bytes > avail / 10 * 9) {
+        QMessageBox::warning(parent, "Not enough memory",
+            QString("%1 would need about %2, but only %3 is free.\n\n%4")
+                .arg(what, gigabytes(bytes), gigabytes(avail), advice));
+        return false;
+    }
+    return QMessageBox::warning(parent, "Memory",
+               QString("%1 will need about %2 of the %3 free.\n\n%4\n\nContinue?")
+                   .arg(what, gigabytes(bytes), gigabytes(avail), advice),
+               QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes;
+}
+
+// A private copy of a pipeline, for work that runs through processEvents()
+// (a progress dialog) or on a worker: the dataset's own list can change, or
+// go with its tab, while the work is still using it.
+inline std::vector<std::shared_ptr<ITransform>> clonePipeline(
+    const std::vector<std::shared_ptr<ITransform>>& pl)
+{
+    std::vector<std::shared_ptr<ITransform>> out;
+    out.reserve(pl.size());
+    for (const auto& t : pl) out.push_back(t->clone());
+    return out;
+}
+
+// True if the pipeline keeps sample positions (so result index i is raw
+// sample first + i and time can be derived).
+inline bool keepsSamplePositions(const std::vector<std::shared_ptr<ITransform>>& pl) {
+    return processedCountForRaw(pl, 1'000'000) == 1'000'000;
+}
+
+// Adds a small "Select All Traces" button after First trace/Count in `fl`,
+// wired to set sp_first to 0 and sp_count to n_total in one click — so
+// picking "every trace" doesn't mean typing the exact count by hand. Safe
+// to call even if sp_count's range doesn't go up to n_total (e.g. an
+// alignment-derived cap) — setValue() clamps.
+inline void addSelectAllTracesButton(QFormLayout* fl, QSpinBox* sp_first,
+                                      QSpinBox* sp_count, int32_t n_total)
+{
+    auto* btn_all = new QPushButton("Select All Traces");
+    btn_all->setToolTip("First trace = 0, Count = every trace in the file.");
+    QObject::connect(btn_all, &QPushButton::clicked, sp_count,
+        [sp_first, sp_count, n_total]() {
+            sp_first->setValue(0);
+            sp_count->setValue(n_total);
+        });
+    fl->addRow(btn_all);
+}
+
+// A 1-D float32 curve as a .npy file.
+inline bool saveNpy(const QString& path, const float* data, int64_t n, QString& err) {
+    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
+    if (!fp) { err = "Cannot create: " + path; return false; }
+
+    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00};
+    std::fwrite(magic, 1, 8, fp);
+
+    std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
+                       std::to_string(static_cast<uint64_t>(n)) + ",), }";
+    // Pad header to multiple of 64 bytes total (10-byte prefix + header)
+    size_t content_len = dict.size() + 1;  // +1 for '\n'
+    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
+    dict.resize(header_len - 1, ' ');
+    dict += '\n';
+
+    uint16_t hl = static_cast<uint16_t>(header_len);
+    uint8_t hl_bytes[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
+    std::fwrite(hl_bytes, 1, 2, fp);
+    std::fwrite(dict.c_str(), 1, dict.size(), fp);
+    std::fwrite(data, sizeof(float), static_cast<size_t>(n), fp);
+    std::fclose(fp);
+    return true;
+}

@@ -125,6 +125,12 @@ set(SOURCES
     inc/figure.h
     src/figure_dialog.cpp
     inc/figure_dialog.h
+    src/param_dialog.cpp
+    inc/param_dialog.h
+    inc/gui_common.h
+    inc/workspace.h
+    src/analysis_registry.cpp
+    inc/analysis_registry.h
     src/combine_dialog.cpp
     inc/combine_dialog.h
     inc/theme.h
@@ -156,6 +162,8 @@ add_library(trs-core STATIC
     src/npz.cpp
     src/shifts_io.cpp
     src/processing.cpp
+    src/transform_registry.cpp
+    src/transforms_builtin.cpp
     src/snr.cpp
     src/ttest.cpp
     src/ttest_run.cpp
@@ -186,6 +194,29 @@ target_link_libraries(trs-core PUBLIC ${QT_LIBS_CORE} OpenMP::OpenMP_CXX Eigen3:
 target_compile_options(trs-core PUBLIC ${TRS_OPT_FLAGS})
 target_compile_options(trs-core PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
 
+# Modules: every folder under modules/ (docs/modules.md). Their sources are
+# found here, so adding a module needs no edit to this file. They are an
+# OBJECT library, not part of trs-core, on purpose: a module registers itself
+# from a file-level static, and the linker drops such an object from a static
+# library because nothing refers to it. Programs that should have the modules
+# call trs_link_modules().
+#
+# A file named *_gui.cpp (or *_gui.h) is the GUI part of a module: it may use
+# Qt Widgets and the app's GUI headers, and goes into the viewer only
+# (trs_link_gui_modules(), below, once the viewer's own objects exist).
+# Everything else is core: no widgets, linked into trs-cli too.
+file(GLOB_RECURSE TRS_MODULE_SOURCES CONFIGURE_DEPENDS
+     ${CMAKE_SOURCE_DIR}/modules/*.cpp ${CMAKE_SOURCE_DIR}/modules/*.h)
+set(TRS_MODULE_GUI_SOURCES ${TRS_MODULE_SOURCES})
+list(FILTER TRS_MODULE_GUI_SOURCES INCLUDE REGEX "_gui\\.(cpp|h)$")
+list(FILTER TRS_MODULE_SOURCES EXCLUDE REGEX "_gui\\.(cpp|h)$")
+add_library(trs-modules OBJECT ${TRS_MODULE_SOURCES})
+target_link_libraries(trs-modules PUBLIC trs-core)
+target_compile_options(trs-modules PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
+function(trs_link_modules target)
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:trs-modules>)
+endfunction()
+
 # The embedded Python interpreter (CPA leakage models, trs-cli class functions).
 add_library(trs-python STATIC src/leakage_model.cpp inc/leakage_model.h)
 target_include_directories(trs-python PUBLIC ${Python3_NumPy_INCLUDE_DIRS})
@@ -207,8 +238,19 @@ target_compile_options(trs-viewer-objs PUBLIC
     -Wno-unused-parameter
 )
 
+# The GUI parts of the modules (see trs-modules above).
+add_library(trs-modules-gui OBJECT ${TRS_MODULE_GUI_SOURCES})
+target_link_libraries(trs-modules-gui PUBLIC ${QT_LIBS} trs-core trs-python)
+target_include_directories(trs-modules-gui PUBLIC src inc)
+target_compile_options(trs-modules-gui PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
+function(trs_link_gui_modules target)
+    trs_link_modules(${target})
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:trs-modules-gui>)
+endfunction()
+
 add_executable(trs-viewer src/main.cpp)
 target_link_libraries(trs-viewer PRIVATE trs-viewer-objs)
+trs_link_gui_modules(trs-viewer)
 
 # Function names in the crash log's backtrace (src/crash_handler.cpp).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -221,6 +263,7 @@ if(BUILD_CLI)
     add_executable(trs-cli src/cli/main.cpp src/cli/cli_common.cpp src/cli/cli_common.h
                            src/cli/ta_cmd.cpp src/cli/ta_cmd.h)
     target_link_libraries(trs-cli PRIVATE trs-core trs-python)
+    trs_link_modules(trs-cli)
     target_compile_options(trs-cli PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
     target_compile_definitions(trs-cli PRIVATE TRS_VERSION="${PROJECT_VERSION}")
 endif()
