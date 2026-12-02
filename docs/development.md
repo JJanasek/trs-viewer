@@ -9,6 +9,7 @@ trs-viewer/
 │   ├── clip/                   # Example: a pipeline stage in one file
 │   ├── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
 │   ├── average/                # Average Trace
+│   ├── cpa/                    # CPA dialog, run and result window
 │   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies
 │   ├── xcorr/                  # Cross-Correlation dialog and result window
 │   └── spectral_leakage/       # Leakage vs Frequency: core + GUI

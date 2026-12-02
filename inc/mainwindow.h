@@ -177,6 +177,7 @@ public:
     void setResultToolbar(QWidget* toolbar) override;
     PlotWidget* activePlot() override { return plotWidget(); }
     int shownFirstTrace() const override { return spin_first_->value(); }
+    void showStatus(const QString& text, int ms) override;
     bool activateTabOf(PlotWidget* plot) override;
     bool activateTraceTab(const std::shared_ptr<TrsFile>& file) override;
     bool addStageWithEditor(const QString& id, const QJsonObject& initial) override;
@@ -214,7 +215,6 @@ private slots:
     void onOpenNpyTraces();
     void onExportNpy();
     void onExportNpz();
-    void onRunCpa();
     void onExportDataset();
     void onDragAlignChanged();
     void onUndoAction();
@@ -261,22 +261,9 @@ private:
     void onPatternEditor();
     void refreshPatternBands(Dataset& ds);
     void openNpyTraces(const QString& path);
-    // A CPA run as configured in onRunCpa()'s dialog.
-    struct CpaRun {
-        std::shared_ptr<TrsFile> file;
-        std::vector<std::shared_ptr<ITransform>> pipeline;
-        int32_t first = 0, count = 0;      // traces
-        int64_t s_first = 0, s_count = 0;  // raw samples (0 = to the end)
-        int32_t M = 256;
-        std::vector<int32_t> shifts;       // per trace of the run; empty = none
-        QString model_code;                // what the model editor starts from; empty = its template
-        int32_t outside_alignment = 0;     // traces left out: not covered by the alignment
-    };
-    void runCpa(const CpaRun& run);
     // The t-test on every bit of a label: heatmap, table, saving.
     void showBitScanResult(std::shared_ptr<BitScanResult> result, const QString& label,
                            int64_t col0, const QString& fname);
-    void showCpaResult(std::shared_ptr<CpaResult> result, int64_t col0);
     // Shows an opened trace file in a new tab; recent_path (if not empty)
     // goes to Recent files.
     void showTraceSet(std::shared_ptr<TrsFile> f, const QString& display_name,

@@ -94,6 +94,9 @@ public:
     // trace"): a starting point for a dialog that asks for one trace.
     virtual int shownFirstTrace() const = 0;
 
+    // A message in the window's status bar for `ms` milliseconds.
+    virtual void showStatus(const QString& text, int ms) = 0;
+
     // Makes the tab that owns `plot` the active one. False if no tab does.
     virtual bool activateTabOf(PlotWidget* plot) = 0;
 

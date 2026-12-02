@@ -433,7 +433,7 @@ struct GuiTestAccess {
             QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
             return true;
         });
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         // Until the result window has come and gone.
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
@@ -469,7 +469,7 @@ struct GuiTestAccess {
             return true;
         });
         useFileTab();
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
             for (QWidget* t : QApplication::topLevelWidgets())
@@ -718,7 +718,7 @@ struct GuiTestAccess {
             QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
             return true;
         });
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
             for (QWidget* t : QApplication::topLevelWidgets())
@@ -917,7 +917,7 @@ struct GuiTestAccess {
             QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
             return true;
         });
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
             for (QWidget* t : QApplication::topLevelWidgets())
@@ -1152,7 +1152,7 @@ struct GuiTestAccess {
     void scenarioQuitDialogs() {
         drv.then([this]() {
             w.runAnalysis("fft");
-            w.onRunCpa();
+            w.runAnalysis("cpa");
             w.onChainEditor();
             w.onPatternEditor();
             w.showAlignDialog();
