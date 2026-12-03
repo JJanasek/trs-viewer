@@ -107,7 +107,7 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
 
     // Room for the raw read and for what the pipeline makes of it: a stage
     // can produce more samples than it was given.
-    std::vector<float> buf(static_cast<size_t>(std::max(window, out_samples)));
+    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window)));
     for (int32_t k = 0; k < shape.num_traces; k++) {
         if (progress && !progress(k, shape.num_traces)) { err = "Export cancelled."; return false; }
         const auto [trace, shift] = keep[static_cast<size_t>(k)];
@@ -129,7 +129,7 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
             return false;
         }
     }
-    if (progress) progress(shape.num_traces, shape.num_traces);
+    if (progress && !progress(shape.num_traces, shape.num_traces)) { err = "Export cancelled."; return false; }
     if (!writer->finish(err)) {
         if (err.isEmpty()) err = "Writing " + path + " failed.";
         return false;

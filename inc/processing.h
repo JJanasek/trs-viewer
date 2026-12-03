@@ -95,6 +95,17 @@ inline int64_t processedCountForRaw(
     return n;
 }
 
+// The buffer a trace needs while the pipeline runs on it in place: the raw
+// count or any stage's output, whichever is largest. A stage can expand
+// (STFT) and a later one shrink again, so the final count isn't enough.
+inline int64_t peakCountForRaw(
+    const std::vector<std::shared_ptr<ITransform>>& pipeline, int64_t raw_count)
+{
+    int64_t n = raw_count, peak = raw_count;
+    for (const auto& t : pipeline) peak = std::max(peak, n = t->transformedCount(n));
+    return peak;
+}
+
 // Inverse: the smallest raw sample count (capped at max_raw_count) whose
 // processed output is >= desired_processed_count. Exact for the common
 // decimating/expanding stages (window/stride resample, FFT/STFT) since their

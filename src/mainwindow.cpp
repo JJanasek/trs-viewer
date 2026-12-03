@@ -1457,7 +1457,8 @@ void MainWindow::setupMenuBar() {
     // its order: the t-test (10), Leakage vs Frequency (50), a separator, Average Trace,
     // SNR, Static SNR (90 to 110), a separator, and those from 150 on (CPA,
     // Cross-Correlation, FFT Spectrum, and whatever modules add).
-    auto addRegistered = [this, sca_menu](int from, int below) {
+    // Ranges in int64_t so the first and last groups cover every int order.
+    auto addRegistered = [this, sca_menu](int64_t from, int64_t below) {
         for (const AnalysisInfo* a : AnalysisRegistry::instance().sorted()) {
             if (!a->listed || a->order < from || a->order >= below) continue;
             auto* act = new QAction(a->menu_text, this);
@@ -1466,11 +1467,11 @@ void MainWindow::setupMenuBar() {
             sca_menu->addAction(act);
         }
     };
-    addRegistered(0, 90);
+    addRegistered(std::numeric_limits<int64_t>::min(), 90);
     sca_menu->addSeparator();
     addRegistered(90, 150);
     sca_menu->addSeparator();
-    addRegistered(150, std::numeric_limits<int>::max());
+    addRegistered(150, std::numeric_limits<int64_t>::max());
 
     // ---- Help ----
     QMenu* help_menu = addMenu("&Help");
@@ -2239,8 +2240,8 @@ void MainWindow::rebakeAlignedView() {
     int64_t read_lo = (ds.align_tile_size > 0) ? out_start : 0;
     int64_t read_hi = (ds.align_tile_size > 0) ? out_start + out_len : h.num_samples;
 
-    int64_t effective_len = out_len;
-    for (const auto& t : ds.pipeline) effective_len = t->transformedCount(effective_len);
+    // in-place pipeline: room for its largest stage, not only the last one
+    const int64_t buf_len = peakCountForRaw(ds.pipeline, out_len);
 
     // Preserve the current pan/zoom across the rebuild — clearTraces()
     // zeroes the view and the first addTrace() below would otherwise reset
@@ -2258,7 +2259,7 @@ void MainWindow::rebakeAlignedView() {
         showBusy("Applying the pipeline…", shown, NUM_COLORS);
 
         auto data = std::make_shared<std::vector<float>>(
-            static_cast<size_t>(std::max(out_len, effective_len)), 0.0f);
+            static_cast<size_t>(buf_len), 0.0f);
 
         int64_t raw_start = out_start + shift;
         int64_t raw_end   = raw_start + out_len;
@@ -3041,10 +3042,10 @@ static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
         refresh();
     };
     QObject::connect(align, &QCheckBox::toggled, summary, updateAlignment);
-    if (tile) QObject::connect(tile, &QSpinBox::valueChanged, summary, updateAlignment);
+    if (tile) QObject::connect(tile, QOverload<int>::of(&QSpinBox::valueChanged), summary, updateAlignment);
     if (crop) QObject::connect(crop, &QCheckBox::toggled, summary, refresh);
-    QObject::connect(first, &QSpinBox::valueChanged, summary, refresh);
-    QObject::connect(count, &QSpinBox::valueChanged, summary, refresh);
+    QObject::connect(first, QOverload<int>::of(&QSpinBox::valueChanged), summary, refresh);
+    QObject::connect(count, QOverload<int>::of(&QSpinBox::valueChanged), summary, refresh);
     updateAlignment();
     return output;
 }
@@ -3154,15 +3155,13 @@ void MainWindow::onImportTraceSubset() {
     fl->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &range_dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &range_dlg, &QDialog::reject);
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (execMovable(range_dlg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    // The import owns its source (src): no open tab is involved.
+    if (execMovable(range_dlg) != QDialog::Accepted) return;
 
     int32_t first = static_cast<int32_t>(sp_first->value());
     int32_t count = static_cast<int32_t>(sp_count->value());
 
-    QString out_path = pickSaveFile(
+    QString out_path = movableSaveFileName(
         this, "Import Trace Subset — save as", recentDir("trs"), "TRS files (*.trs)");
     if (out_path.isEmpty()) return;
     updateRecentDir("trs", out_path);
@@ -4091,7 +4090,7 @@ static bool exportTracesToNpy(
     std::vector<float> matrix(total);
     // buf must hold both the raw read (window_len) AND the post-pipeline output
     // (out_samples); expanding transforms like STFT can produce more samples than input.
-    std::vector<float> buf(static_cast<size_t>(std::max(window_len, out_samples)));
+    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window_len)));
 
     for (int32_t ki = 0; ki < n_out; ki++) {
         if (progress) {
@@ -4178,7 +4177,7 @@ static bool exportTracesToNpz(
     std::vector<float> traces(static_cast<size_t>(n_out) * static_cast<size_t>(out_samples));
     // buf must hold both the raw read (window_len) AND the post-pipeline output
     // (out_samples); expanding transforms like STFT can produce more samples than input.
-    std::vector<float> buf(static_cast<size_t>(std::max(window_len, out_samples)));
+    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window_len)));
 
     for (int32_t ki = 0; ki < n_out; ki++) {
         if (progress) {
@@ -4564,7 +4563,7 @@ std::shared_ptr<ITransform> MainWindow::createSpectralExciseTransform(
             tbl->setItem(i, 2, new QTableWidgetItem(hz));
         }
     };
-    connect(re.spin, &QDoubleSpinBox::valueChanged, &d, [&]() { refresh(); });
+    connect(re.spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &d, [&]() { refresh(); });
     connect(re.unit, QOverload<int>::of(&QComboBox::currentIndexChanged),
             &d, [&]() { refresh(); });
 
@@ -5187,7 +5186,7 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment
 
     // Effective sample count after the processing pipeline — an expanding
     // stage (e.g. STFT) needs a larger buffer than out_len.
-    const int64_t effective_len = processedCountForRaw(pipeline, out_len);
+    const int64_t buf_len = peakCountForRaw(pipeline, out_len);
 
     // Memory estimate: an expanding pipeline stage (e.g. STFT) combined with
     // "Full trace" mode (out_len = the entire raw trace) can need far more
@@ -5197,7 +5196,7 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment
     // crashing partway through.
     const int to_build = static_cast<int>(std::min<int64_t>(max_display,
         std::count_if(shifts.begin(), shifts.end(), [](int32_t shift) { return shift != kAlignDiscardShift; })));
-    const int64_t bytes_per_trace = std::max(out_len, effective_len) * static_cast<int64_t>(sizeof(float));
+    const int64_t bytes_per_trace = buf_len * static_cast<int64_t>(sizeof(float));
     if (!confirmMemory(msg_parent, bytes_per_trace * to_build,
                        QString("Building %1 aligned trace(s)").arg(to_build)))
         return false;
@@ -5217,7 +5216,7 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment
         if (!plot_guard) return false;
 
         auto data = std::make_shared<std::vector<float>>(
-            static_cast<size_t>(std::max(out_len, effective_len)), 0.0f);
+            static_cast<size_t>(buf_len), 0.0f);
 
         int64_t raw_start = out_start + shift;
         int64_t raw_end   = raw_start + out_len;
@@ -5280,6 +5279,10 @@ bool MainWindow::computeAndStoreAlignment(const std::vector<int32_t>& shifts, in
                                            int output_mode, int32_t tile_size, int32_t tile_idx,
                                            QWidget* msg_parent, QString& err)
 {
+    if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+        err = "No trace tab is active to store the alignment on.";
+        return false;
+    }
     const auto file = activeDs().file;
     const auto& h = file->header();
     auto resolved = sliceAlignmentTile(shifts, tile_size, h.num_samples, tile_idx, 0, h.num_samples);
@@ -5550,6 +5553,12 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             err = !aerr.empty() ? QString::fromStdString(aerr) : "Alignment cancelled.";
             return false;
         }
+        // The progress loop ran the event loop: a finished job may have made
+        // another tab active. Commit to the file the shifts were computed on.
+        if (!returnToFile(file_now, msg_parent)) {
+            err = "The file was closed during alignment.";
+            return false;
+        }
         return computeAndStoreAlignment(result.shifts, first_tr, step.output_mode,
                                          step.align_tile_size, step.align_preview_tile, msg_parent, err);
     }
@@ -5592,7 +5601,13 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             // tile_idx < 0 means "unset" (JSON backward compat, or an
             // untiled step) — default to tile 0, which resolveAlignmentTile
             // ignores entirely when the dataset's alignment isn't tiled.
-            ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), std::max<int32_t>(0, step.tile_idx));
+            // Untiled, the stored window is the Align step's (possibly cropped)
+            // preview: export the whole trace, as the Export dialog does; crop
+            // below narrows it when asked.
+            const int64_t n_total = activeDs().file->header().num_samples;
+            ResolvedAlignment resolved = activeDs().align_tile_size > 0
+                ? resolveAlignmentTile(activeDs(), std::max<int32_t>(0, step.tile_idx))
+                : sliceAlignmentTile(activeDs().align_shifts, 0, n_total, 0, 0, n_total);
             shifts      = resolved.shifts;
             base_sample = resolved.first_sample;
             window_len  = resolved.n_samples;
@@ -5751,15 +5766,21 @@ void MainWindow::onChainEditor() {
     // no dialogs. ─────────────────────────────────────────────────────────
     auto addTransformStep = [=]() {
         bool ok = false;
+        // Two transforms may share a name: those get their ID appended, so
+        // every entry maps back to exactly one row.
+        QStringList items;
+        for (int i = 0; i < combo_transform_->count(); i++) {
+            const QString text = combo_transform_->itemText(i);
+            const bool shared = combo_transform_->findText(text) != i
+                || [&]() { for (int j = i + 1; j < combo_transform_->count(); j++)
+                               if (combo_transform_->itemText(j) == text) return true;
+                           return false; }();
+            items << (shared ? text + " (" + combo_transform_->itemData(i).toString() + ")" : text);
+        }
         QString choice = QInputDialog::getItem(dlg, "Add Step — Add Transform",
-            "Transform type:", [this]() {
-                QStringList items;
-                for (int i = 0; i < combo_transform_->count(); i++)
-                    items << combo_transform_->itemText(i);
-                return items;
-            }(), 0, false, &ok);
+            "Transform type:", items, 0, false, &ok);
         if (!ok) return;
-        int idx = combo_transform_->findText(choice);
+        const int idx = static_cast<int>(items.indexOf(choice));
         if (idx < 0) return;
         const QString id = combo_transform_->itemData(idx).toString();
         QJsonObject params;
@@ -5784,6 +5805,12 @@ void MainWindow::onChainEditor() {
 
     // ── Export sub-dialog ──────────────────────────────────────────────────
     auto addExportStep = [=]() {
+        // The Chain Editor stays open while the user switches tabs.
+        if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+            QMessageBox::information(dlg, "Add Step — Export",
+                "Select a trace tab first: the export options come from its file.");
+            return;
+        }
         const TrsHeader& h = activeDs().file->header();
 
         QDialog d(dlg);
@@ -6073,6 +6100,7 @@ void MainWindow::onChainEditor() {
             prog.setLabelText(QString("Step %1/%2: %3").arg(i + 1).arg(n).arg(chainStepLabel((*steps)[static_cast<size_t>(i)])));
             prog.setValue(i);
             QApplication::processEvents();
+            if (prog.wasCanceled()) return;   // Cancel may arrive during processEvents
             QString err;
             if (!runChainStep((*steps)[static_cast<size_t>(i)], dlg, err)) {
                 prog.close();
@@ -6424,7 +6452,7 @@ void MainWindow::onExportDataset() {
             .arg(pipeline_text).arg(count).arg(processedCountForRaw(ds_pipeline, rawSampleCount())));
     };
     for (auto* input : {sp_first, sp_count, sp_s_first, sp_s_count})
-        connect(input, &QSpinBox::valueChanged, &cfg, refreshSummary);
+        connect(input, QOverload<int>::of(&QSpinBox::valueChanged), &cfg, refreshSummary);
     refreshSummary();
 
     auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);

@@ -273,3 +273,31 @@ TEST(SnrRun, StaticSnrIsMeanOverDeviation) {
 
     EXPECT_FALSE(computeStaticSNR(&f.file, {}, 0, 1, 0, f.kNS, f.kNS, nullptr, snr, total, err));
 }
+
+// A pipeline that expands (STFT) and then shrinks (stride): the scratch
+// buffer must hold the largest stage, not only the final count (ASan would
+// see the overflow); a pipeline that leaves nothing is an error.
+TEST(SnrRun, PipelinesThatExpandThenShrinkOrLeaveNothing) {
+    SnrRunFixture f;
+    std::vector<std::shared_ptr<ITransform>> pipeline = {
+        std::make_shared<STFTMagnitudeTransform>(16, 4), std::make_shared<StrideResampleTransform>(4)};
+    const int64_t raw_ns = f.kNS, out_ns = processedCountForRaw(pipeline, raw_ns);
+    EXPECT_GT(peakCountForRaw(pipeline, raw_ns), std::max<int64_t>(raw_ns, out_ns));
+    std::vector<float> snr;
+    int64_t total = 0;
+    int32_t skipped = 0;
+    std::string err;
+    ASSERT_TRUE(computeSNR(&f.file, pipeline, 0, f.kN, 0, raw_ns, out_ns, 1, true, false, 0, 9,
+                           nullptr, snr, total, skipped, err)) << err;
+    EXPECT_EQ(snr.size(), static_cast<size_t>(out_ns));
+    ASSERT_TRUE(computeStaticSNR(&f.file, pipeline, 0, f.kN, 0, raw_ns, out_ns, nullptr, snr, total, err)) << err;
+    EXPECT_EQ(snr.size(), static_cast<size_t>(out_ns));
+
+    // One sample through a two-sample window: nothing comes out.
+    const std::vector<std::shared_ptr<ITransform>> shrink = {std::make_shared<WindowResampleTransform>(2, 0.0f)};
+    EXPECT_EQ(processedCountForRaw(shrink, 1), 0);
+    EXPECT_FALSE(computeStaticSNR(&f.file, shrink, 0, f.kN, 0, 1, 0, nullptr, snr, total, err));
+    EXPECT_NE(err.find("No samples"), std::string::npos) << err;
+    EXPECT_FALSE(computeSNR(&f.file, shrink, 0, f.kN, 0, 1, 0, 1, true, false, 0, 9, nullptr,
+                            snr, total, skipped, err));
+}

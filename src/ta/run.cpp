@@ -205,7 +205,12 @@ bool modelPipeline(const QJsonObject& mm, std::vector<std::shared_ptr<ITransform
         QString qerr;
         if (!chainStepFromJson(j.toObject(), s, qerr)) { err = "model pipeline: " + qerr.toStdString(); return false; }
         if (s.kind == ChainStep::Kind::ClearPipeline) { out.clear(); continue; }
-        if (s.kind != ChainStep::Kind::AddTransform) continue;
+        if (s.kind != ChainStep::Kind::AddTransform) {
+            // as pipelineFromChain: never run a model without its whole pipeline
+            err = "model pipeline: only Add Transform and Clear Pipeline steps can be used ("
+                + s.summary().toStdString() + ")";
+            return false;
+        }
         auto t = buildTransformFromStep(s);
         if (!t) { err = "model pipeline: a transform this build doesn't know"; return false; }
         out.push_back(std::move(t));

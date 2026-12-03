@@ -457,11 +457,11 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     };
     for (auto* input : {sp_tr_first, sp_tr_count, sp_ref, sp_ref_count, sp_ref_first,
                         sp_ref_len, sp_search, sp_tile_size})
-        QObject::connect(input, &QSpinBox::valueChanged, dlg, invalidateDraft);
+        QObject::connect(input, QOverload<int>::of(&QSpinBox::valueChanged), dlg, invalidateDraft);
     for (auto* input : {combo_method, combo_peak})
-        QObject::connect(input, &QComboBox::currentIndexChanged, dlg, invalidateDraft);
+        QObject::connect(input, QOverload<int>::of(&QComboBox::currentIndexChanged), dlg, invalidateDraft);
     QObject::connect(chk_discard, &QCheckBox::toggled, dlg, invalidateDraft);
-    QObject::connect(sp_min_corr, &QDoubleSpinBox::valueChanged, dlg, invalidateDraft);
+    QObject::connect(sp_min_corr, QOverload<double>::of(&QDoubleSpinBox::valueChanged), dlg, invalidateDraft);
 
     wsp->onPipelineChanged(dlg, [=]() {
         const TraceSource cur = wsp->tracesOf(dlg_file);

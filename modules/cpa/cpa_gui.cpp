@@ -14,6 +14,7 @@
 #include "leakage_model.h"
 #include "leakage_model_dialog.h"
 #include "movable_dialog.h"
+#include "npz.h"
 #include "plot_widget.h"
 #include "theme.h"
 #include "ttest_bivariate.h"   // processedLength
@@ -28,6 +29,7 @@
 #include <QPointer>
 #include <QListWidgetItem>
 #include <QDir>
+#include <QSaveFile>
 #include <QMimeData>
 #include <QDropEvent>
 #include <QDragEnterEvent>
@@ -109,7 +111,12 @@ std::vector<LabelModel> labelModels(const TrsHeader& h) {
                      [](const auto& a, const auto& b) { return a.second.offset < b.second.offset; });
     for (const auto& [std_name, p] : params) {
         if (p.type != TrsParamType::BYTE || p.length < 2) continue;
-        const QString name = QString::fromStdString(std_name);
+        // The name comes from the file and goes into Python source: keep only
+        // identifier characters, so it can't add statements.
+        QString name;
+        for (const QChar ch : QString::fromStdString(std_name))
+            name += (ch.isLetterOrNumber() && ch.unicode() < 128) || ch == '_' ? ch : QChar('_');
+        if (name.isEmpty() || name[0].isDigit()) name.prepend("p_");
         out.push_back({QString("%1: each bit").arg(name), p.length * 8,
             QString("import numpy as np\n\n"
                     "# One hypothesis per bit of %1: key_guess = 8 * byte + bit, so M = %2.\n"
@@ -193,6 +200,12 @@ void runCpa(Workspace& ws, const CpaRun& run) {
     {
         return model_ptr->evaluate(data, data_len, n_tr, hypothesis, out, err);
     };
+    // The leakage matrix (M × traces floats) and the traces' data bytes are
+    // allocated before the correlation's own memory check below.
+    if (!confirmMemory(win, static_cast<int64_t>(traces.size())
+                                * (static_cast<int64_t>(n_hypotheses) * 4 + run.file->header().data_length),
+                       "The leakage model's output"))
+        return;
     auto leakages = std::make_shared<std::vector<float>>();
     {
         QProgressDialog prog("Evaluating the leakage model…", "Cancel", 0, n_hypotheses, win);
@@ -454,19 +467,16 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
         QString path = wsp->pickSaveFile(win, "Export CPA result", recentDir("npy"), "NumPy (*.npy)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
-        QFile f(path);
-        if (!f.open(QIODevice::WriteOnly)) return;
-        // Write NPY v1.0 header for float32 array shape (rows, NS)
-        QString desc = QString("{'descr': '<f4', 'fortran_order': False, 'shape': (%1, %2), }").arg(n_rows).arg(NS);
-        while ((10 + desc.size()) % 64 != 0) desc += ' ';
-        QByteArray hdr;
-        hdr.append("\x93NUMPY"); hdr.append('\x01'); hdr.append('\x00');
-        uint16_t hlen = static_cast<uint16_t>(desc.size());
-        hdr.append(static_cast<char>(hlen & 0xFF)); hdr.append(static_cast<char>(hlen >> 8));
-        hdr.append(desc.toLatin1());
-        f.write(hdr);
-        f.write(reinterpret_cast<const char*>(result_ptr->corr.data()),
-                static_cast<qint64>(result_ptr->corr.size() * sizeof(float)));
+        // float32 (rows, NS); QSaveFile keeps an existing file if writing fails
+        const std::vector<uint8_t> bytes = buildNpyBytes("<f4", n_rows, NS, result_ptr->corr.data(),
+                                                         result_ptr->corr.size() * sizeof(float));
+        QSaveFile f(path);
+        if (!f.open(QIODevice::WriteOnly)
+            || f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()))
+                   != static_cast<qint64>(bytes.size())
+            || !f.commit()) {
+            QMessageBox::critical(win, "Export CPA result", "Writing " + path + " failed: " + f.errorString());
+        }
     });
 
     QObject::connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
@@ -552,29 +562,34 @@ void runCpaDialog(Workspace& ws) {
     btn_draw->setToolTip("Switch the main plot to crop-select mode and drag the region to "
                          "run CPA over — releasing the mouse sets First sample and Count.");
     fl_samples->addRow(btn_draw);
+    // The plot of the file this dialog was opened for, not whichever is active later.
+    const QPointer<PlotWidget> draw_plot = wsp->activePlot();
     QObject::connect(btn_draw, &QPushButton::clicked, cfg, [=]() {
-        wsp->activePlot()->clearCropRanges();
-        wsp->activePlot()->setCropAutoConfirm(true);
-        wsp->activePlot()->setMode(InteractionMode::CropSelect);
+        if (!draw_plot || !wsp->returnToFile(cfg_file, cfg)) return;   // draw on this dialog's file
+        draw_plot->clearCropRanges();
+        draw_plot->setCropAutoConfirm(true);
+        draw_plot->setMode(InteractionMode::CropSelect);
         btn_draw->setText("Drawing… (drag on plot)");
         btn_draw->setEnabled(false);
     });
     auto* crop_guard = new QObject(cfg);
-    QObject::connect(wsp->activePlot(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = wsp->activePlot()->cropRanges();
+    QObject::connect(draw_plot, &PlotWidget::cropRangesChanged, crop_guard, [=]() {
+        if (!draw_plot) return;
+        const auto& ranges = draw_plot->cropRanges();
         if (ranges.empty()) return;
         auto [a, b] = ranges.back();
         sp_s_first->setValue(static_cast<int>(a));
         sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
-        wsp->activePlot()->setCropAutoConfirm(false);
-        wsp->activePlot()->setMode(InteractionMode::Pan);
+        draw_plot->setCropAutoConfirm(false);
+        draw_plot->setMode(InteractionMode::Pan);
         btn_draw->setText("Draw on plot →");
         btn_draw->setEnabled(true);
     });
     QObject::connect(cfg, &QDialog::finished, cfg, [=](int) {
-        wsp->activePlot()->setCropAutoConfirm(false);
-        if (wsp->activePlot()->mode() == InteractionMode::CropSelect)
-            wsp->activePlot()->setMode(InteractionMode::Pan);
+        if (!draw_plot || btn_draw->isEnabled()) return;   // only a drawing this dialog started
+        draw_plot->setCropAutoConfirm(false);
+        if (draw_plot->mode() == InteractionMode::CropSelect)
+            draw_plot->setMode(InteractionMode::Pan);
     });
 
     auto* grp_hyp = new QGroupBox("Hypotheses");
@@ -585,7 +600,7 @@ void runCpaDialog(Workspace& ws) {
     sp_m->setToolTip("Number of model evaluations (0 to M-1). 256 for a full AES key byte.");
     fl_hyp->addRow("M:", sp_m);
     const std::vector<LabelModel> label_models = labelModels(h);
-    auto* cmb_model = new QComboBox;
+    auto* cmb_model = new QComboBox(grp_hyp);   // owned even when it gets no row below
     cmb_model->setObjectName("cpa_model");
     cmb_model->addItem("AES S-box, key byte (a template to edit)");
     for (const LabelModel& lm : label_models) cmb_model->addItem(lm.name);
@@ -668,6 +683,15 @@ void runCpaDialog(Workspace& ws) {
         if (now.file != cfg_file) {
             QMessageBox::information(cfg, "CPA", "Switch back to the file this dialog was opened for "
                                                  "to run it.");
+            return;
+        }
+        // The ranges and shifts below come from the alignment as it was when
+        // the dialog opened: don't mix them with a newer one.
+        if (chk_shifts->isChecked()
+            && (now.alignment.first_trace != align_first || now.alignment.shifts != align_shifts)) {
+            QMessageBox::information(cfg, "CPA", "The alignment of this file has changed since this "
+                                                 "dialog was opened. Close it and open CPA again to use "
+                                                 "the new alignment.");
             return;
         }
         mem->save();

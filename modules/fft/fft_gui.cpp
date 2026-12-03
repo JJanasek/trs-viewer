@@ -68,6 +68,25 @@ struct FftResultInfo {
 };
 
 void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info);
+
+// Bands are fractions of Nyquist of the spectrum's processed traces: before
+// adding them to its file's pipeline, that file's tab must be the active one
+// and its pipeline the one the spectrum was taken with.
+bool returnToSpectrumSource(Workspace& ws, QWidget* parent, const FftResultInfo& info) {
+    if (!info.file || !ws.activateTraceTab(info.file)) {
+        QMessageBox::information(parent, "Remove frequencies",
+                                 "The trace file this spectrum came from is no longer open.");
+        return false;
+    }
+    if (describePipeline(ws.activeTraces().pipeline) != describePipeline(info.pipeline)) {
+        QMessageBox::information(parent, "Remove frequencies",
+            "The pipeline of the file has changed since this spectrum was taken, so its "
+            "frequencies no longer match. Take the FFT again.");
+        return false;
+    }
+    return true;
+}
+
 void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<const FftResultInfo> info);
 
 // ---------------------------------------------------------------------------
@@ -83,7 +102,7 @@ void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<
 void showSpectralLineDialog(Workspace& ws, QWidget* parent, PlotWidget* pw,
                                          std::shared_ptr<std::vector<float>> spec,
                                          bool spec_is_db, int64_t fft_in_n,
-                                         double fs_hz)
+                                         double fs_hz, std::shared_ptr<const FftResultInfo> source)
 {
     Workspace* const wsp = &ws;
     if (!spec || spec->size() < 8) {
@@ -261,11 +280,6 @@ void showSpectralLineDialog(Workspace& ws, QWidget* parent, PlotWidget* pw,
     QObject::connect(btn_close, &QPushButton::clicked, d, &QDialog::close);
 
     QObject::connect(btn_excise, &QPushButton::clicked, d, [=]() {
-        if (!wsp->activeTraces().file) {
-            QMessageBox::information(d, "Excise",
-                "Excision adds a pipeline stage, which needs a trace file tab.");
-            return;
-        }
         std::vector<SpectralBand> bands;
         for (int i = 0; i < tbl->rowCount() &&
                         i < static_cast<int>(lines->size()); ++i) {
@@ -288,6 +302,7 @@ void showSpectralLineDialog(Workspace& ws, QWidget* parent, PlotWidget* pw,
             QMessageBox::information(d, "Excise", "Nothing is checked.");
             return;
         }
+        if (!returnToSpectrumSource(*wsp, d, *source)) return;
         // Hand them to the normal excision dialog rather than applying blind:
         // the user still gets to see, widen, trim or extend the band list, and
         // to pick the phase mode.
@@ -374,14 +389,17 @@ static void spectrumOf(const float* x, int64_t n, const std::vector<float>& wind
 void runFft(Workspace& ws) {
     Workspace* const wsp = &ws;      // by value into the dialog's lambdas
     QWidget* const win = ws.window();
-    if (!wsp->activeTraces().file) {
+    // One snapshot of the file for the dialog's controls (each activeTraces()
+    // copies the pipeline and the alignment).
+    const TraceSource src0 = wsp->activeTraces();
+    if (!src0.file) {
         QMessageBox::information(win, "FFT", "No file loaded.");
         return;
     }
     // A non-modal dialog: by the time a button here is pressed another tab
     // may be active. Its actions go back to this file first (returnToFile).
-    const std::shared_ptr<TrsFile> dlg_file = wsp->activeTraces().file;
-    const TrsHeader& h = wsp->activeTraces().file->header();
+    const std::shared_ptr<TrsFile> dlg_file = src0.file;
+    const TrsHeader& h = dlg_file->header();
 
     // --- Configuration dialog ---
     // Non-modal (unlike most of this app's simple config dialogs) — same
@@ -422,29 +440,34 @@ void runFft(Workspace& ws) {
                          "releasing the mouse confirms it immediately, no "
                          "Enter needed.");
     fl->addRow(btn_draw);
+    // The plot of the file this dialog was opened for, not whichever is active later.
+    const QPointer<PlotWidget> draw_plot = wsp->activePlot();
     QObject::connect(btn_draw, &QPushButton::clicked, cfg, [=]() {
-        wsp->activePlot()->clearCropRanges();
-        wsp->activePlot()->setCropAutoConfirm(true);
-        wsp->activePlot()->setMode(InteractionMode::CropSelect);
+        if (!draw_plot || !wsp->returnToFile(dlg_file, cfg)) return;   // draw on this dialog's file
+        draw_plot->clearCropRanges();
+        draw_plot->setCropAutoConfirm(true);
+        draw_plot->setMode(InteractionMode::CropSelect);
         btn_draw->setText("Drawing… (drag on plot)");
         btn_draw->setEnabled(false);
     });
     auto* crop_guard = new QObject(cfg);
-    QObject::connect(wsp->activePlot(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = wsp->activePlot()->cropRanges();
+    QObject::connect(draw_plot, &PlotWidget::cropRangesChanged, crop_guard, [=]() {
+        if (!draw_plot) return;
+        const auto& ranges = draw_plot->cropRanges();
         if (ranges.empty()) return;
         auto [s, e] = ranges.back();
         sp_s_first->setValue(static_cast<int>(s));
         sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, e - s)));
-        wsp->activePlot()->setCropAutoConfirm(false);
-        wsp->activePlot()->setMode(InteractionMode::Pan);
+        draw_plot->setCropAutoConfirm(false);
+        draw_plot->setMode(InteractionMode::Pan);
         btn_draw->setText("Draw on plot →");
         btn_draw->setEnabled(true);
     });
     QObject::connect(cfg, &QDialog::finished, cfg, [=](int) {
-        wsp->activePlot()->setCropAutoConfirm(false);
-        if (wsp->activePlot()->mode() == InteractionMode::CropSelect)
-            wsp->activePlot()->setMode(InteractionMode::Pan);
+        if (!draw_plot || btn_draw->isEnabled()) return;   // only a drawing this dialog started
+        draw_plot->setCropAutoConfirm(false);
+        if (draw_plot->mode() == InteractionMode::CropSelect)
+            draw_plot->setMode(InteractionMode::Pan);
     });
 
     // What the spectrum is of. The average trace keeps only what repeats in
@@ -467,9 +490,9 @@ void runFft(Workspace& ws) {
     // Alignment: the stored shifts (one tile's, when tiled), as in Average
     // Trace. Only the average trace needs them: a magnitude spectrum doesn't
     // depend on where in the window a feature sits.
-    const bool has_alignment = wsp->activeTraces().alignment.present();
-    const bool ds_tiled = has_alignment && wsp->activeTraces().alignment.tile_size > 0;
-    const int32_t n_tiles = ds_tiled ? static_cast<int32_t>(h.num_samples / wsp->activeTraces().alignment.tile_size) : 1;
+    const bool has_alignment = src0.alignment.present();
+    const bool ds_tiled = has_alignment && src0.alignment.tile_size > 0;
+    const int32_t n_tiles = ds_tiled ? static_cast<int32_t>(h.num_samples / src0.alignment.tile_size) : 1;
     auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
     chk_shifts->setChecked(has_alignment);
     fl->addRow("", chk_shifts);
@@ -477,7 +500,7 @@ void runFft(Workspace& ws) {
     if (ds_tiled) {
         sp_tile = new QSpinBox;
         sp_tile->setRange(0, std::max(0, n_tiles - 1));
-        sp_tile->setValue(std::clamp(wsp->activeTraces().alignment.baked_tile, 0, std::max(0, n_tiles - 1)));
+        sp_tile->setValue(std::clamp(src0.alignment.baked_tile, 0, std::max(0, n_tiles - 1)));
         fl->addRow("Tile:", sp_tile);
     }
 
@@ -587,8 +610,9 @@ void runFft(Workspace& ws) {
         if (!wsp->returnToFile(dlg_file, cfg)) return;
         mem->save();
         auto info = std::make_shared<FftResultInfo>();
-        info->file        = wsp->activeTraces().file;
-        info->pipeline = wsp->activeTraces().pipeline;
+        const TraceSource now = wsp->activeTraces();   // one snapshot for the run
+        info->file        = now.file;
+        info->pipeline = now.pipeline;
         info->first       = sp_first->value();
         info->count       = std::min(sp_count->value(), n_total - info->first);
         info->s_first     = sp_s_first->value();
@@ -666,17 +690,17 @@ void runFft(Workspace& ws) {
         if (info->of_mean) {
             // Average in the background like Average Trace, then one FFT —
             // still on the worker, since a whole long trace is a big FFT.
-            const ResolvedAlignment resolved = wsp->activeTraces().alignment.tile(sp_tile ? sp_tile->value() : 0, h.num_samples);
+            const ResolvedAlignment resolved = now.alignment.tile(sp_tile ? sp_tile->value() : 0, h.num_samples);
             const bool use_shifts = has_alignment && chk_shifts->isChecked();
             if (use_shifts) {
                 info->shifts       = resolved.shifts;
-                info->shifts_first = wsp->activeTraces().alignment.first_trace;
+                info->shifts_first = now.alignment.first_trace;
             }
             info->read_lo = ds_tiled && use_shifts ? resolved.first_sample : 0;
             info->read_hi = ds_tiled && use_shifts ? resolved.first_sample + resolved.n_samples : h.num_samples;
             struct Out { QString warn, err; };
             auto out = std::make_shared<Out>();
-            wsp->submitJob(QString("FFT of the average — %1 traces of %2").arg(info->count).arg(wsp->activeTraces().name),
+            wsp->submitJob(QString("FFT of the average — %1 traces of %2").arg(info->count).arg(now.name),
                 [=](JobContext& ctx) {
                     MeanTraceResult r;
                     if (!computeMeanTraces(info->file.get(), info->pipeline, info->first, info->count,
@@ -720,7 +744,7 @@ void runFft(Workspace& ws) {
         // trace is a big FFT, and there may be thousands.
         struct PerTraceOut { QString err; };
         auto out = std::make_shared<PerTraceOut>();
-        wsp->submitJob(QString("FFT of each trace — %1 traces of %2").arg(info->count).arg(wsp->activeTraces().name),
+        wsp->submitJob(QString("FFT of each trace — %1 traces of %2").arg(info->count).arg(now.name),
             [info, show_env, fft_out_n, out](JobContext& ctx) {
                 const std::vector<float> window = fftWindow(info->window_mode, info->win_n);
                 std::vector<double> acc_sum(static_cast<size_t>(fft_out_n), 0.0);
@@ -848,7 +872,7 @@ void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info) {
     // closes with the tab.
     QObject::connect(btn_lines, &QPushButton::clicked, pw, [=]() {
         showSpectralLineDialog(*wsp, pw, pw, spec, /*spec_is_db=*/info->out_mode == 1,
-                                info->fft_in_n, info->fs_hz);
+                                info->fft_in_n, info->fs_hz, info);
     });
 
     auto* btn_remove = new QPushButton("Remove frequencies…");
@@ -1103,11 +1127,7 @@ void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<
             status->setText("No bands yet — draw or type one first.");
             return;
         }
-        if (!wsp->activateTraceTab(info->file)) {
-            QMessageBox::information(d, "Remove frequencies",
-                                     "The trace file this spectrum came from is no longer open.");
-            return;
-        }
+        if (!returnToSpectrumSource(*wsp, d, *info)) return;
         btn_draw->setChecked(false);
         // The excision dialog shows the bands to check or adjust first. They
         // are fractions of Nyquist of the processed traces, so the step goes

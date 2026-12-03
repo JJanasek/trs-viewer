@@ -85,9 +85,12 @@ void runCropMerge(Workspace& ws) {
     // A non-modal dialog: by the time a button here is pressed another tab
     // may be active. Its actions go back to this file first (returnToFile).
     const std::shared_ptr<TrsFile> dlg_file = wsp->activeTraces().file;
+    // The ranges live on this file's plot: every button works on that plot,
+    // whichever tab is active by then.
+    const QPointer<PlotWidget> crop_plot = wsp->activePlot();
 
     // Restore Pan mode when dialog is closed
-    InteractionMode prev_mode = wsp->activePlot()->mode();
+    InteractionMode prev_mode = crop_plot->mode();
 
     auto* dlg = new QDialog(win);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
@@ -163,8 +166,9 @@ void runCropMerge(Workspace& ws) {
 
     // ---- helpers ----
     auto rebuildList = [=]() {
+        if (!crop_plot) return;
         list->clear();
-        const auto& ranges = wsp->activePlot()->cropRanges();
+        const auto& ranges = crop_plot->cropRanges();
         int64_t total = 0;
         for (int i = 0; i < static_cast<int>(ranges.size()); i++) {
             int64_t len = ranges[i].second - ranges[i].first;
@@ -184,23 +188,27 @@ void runCropMerge(Workspace& ws) {
     rebuildList();
 
     // ---- connections ----
-    QObject::connect(wsp->activePlot(), &PlotWidget::cropRangesChanged, dlg, rebuildList);
+    QObject::connect(crop_plot, &PlotWidget::cropRangesChanged, dlg, rebuildList);
 
-    QObject::connect(btn_drag, &QPushButton::toggled, dlg, [wsp, win](bool on) {
-        wsp->activePlot()->setMode(on ? InteractionMode::CropSelect : InteractionMode::Pan);
+    QObject::connect(btn_drag, &QPushButton::toggled, dlg, [wsp, win, crop_plot](bool on) {
+        if (!crop_plot) return;
+        crop_plot->setMode(on ? InteractionMode::CropSelect : InteractionMode::Pan);
     });
 
-    QObject::connect(btn_add_view, &QPushButton::clicked, dlg, [wsp, win]() {
-        wsp->activePlot()->addCropRange(wsp->activePlot()->viewStart(), wsp->activePlot()->viewEnd());
+    QObject::connect(btn_add_view, &QPushButton::clicked, dlg, [wsp, win, crop_plot]() {
+        if (!crop_plot) return;
+        crop_plot->addCropRange(crop_plot->viewStart(), crop_plot->viewEnd());
     });
 
     QObject::connect(btn_remove, &QPushButton::clicked, dlg, [=]() {
+        if (!crop_plot) return;
         int row = list->currentRow();
-        if (row >= 0) wsp->activePlot()->removeCropRangeAt(row);
+        if (row >= 0) crop_plot->removeCropRangeAt(row);
     });
 
-    QObject::connect(btn_apply_repeat, &QPushButton::clicked, dlg, [wsp, win, dlg, list, sp_rep_count, sp_rep_period]() {
-        const auto& ranges = wsp->activePlot()->cropRanges();
+    QObject::connect(btn_apply_repeat, &QPushButton::clicked, dlg, [wsp, win, crop_plot, dlg, list, sp_rep_count, sp_rep_period]() {
+        if (!crop_plot) return;
+        const auto& ranges = crop_plot->cropRanges();
         if (ranges.empty()) {
             QMessageBox::information(dlg, "Repeat range", "Add a base range first (drag on the plot or click \"Add current view\").");
             return;
@@ -213,13 +221,13 @@ void runCropMerge(Workspace& ws) {
         if (width <= 0) return;
         int64_t period = sp_rep_period->value();
         int     count  = sp_rep_count->value();
-        int64_t total  = wsp->activePlot()->totalSamples();
+        int64_t total  = crop_plot->totalSamples();
         int     added = 0;
         for (int i = 1; i < count; i++) {
             int64_t s = base_start + static_cast<int64_t>(i) * period;
             int64_t e = s + width;
             if (e > total) break; // stop once a copy would run past the end of the trace
-            wsp->activePlot()->addCropRange(s, e, /*is_repeat=*/true);
+            crop_plot->addCropRange(s, e, /*is_repeat=*/true);
             added++;
         }
         if (added < count - 1) {
@@ -229,21 +237,24 @@ void runCropMerge(Workspace& ws) {
         }
     });
 
-    QObject::connect(btn_clear, &QPushButton::clicked, dlg, [wsp, win]() {
-        wsp->activePlot()->clearCropRanges();
+    QObject::connect(btn_clear, &QPushButton::clicked, dlg, [wsp, win, crop_plot]() {
+        if (!crop_plot) return;
+        crop_plot->clearCropRanges();
     });
 
     QObject::connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
 
-    QObject::connect(dlg, &QDialog::finished, win, [wsp, win, prev_mode]() {
+    QObject::connect(dlg, &QDialog::finished, win, [wsp, win, crop_plot, prev_mode]() {
+        if (!crop_plot) return;
         // Restore previous interaction mode and clear any pending rubber-band
-        wsp->activePlot()->setMode(prev_mode);
+        crop_plot->setMode(prev_mode);
     });
 
     // ---- export ----
-    QObject::connect(btn_export, &QPushButton::clicked, dlg, [wsp, win, dlg, chk_separate, dlg_file]() {
+    QObject::connect(btn_export, &QPushButton::clicked, dlg, [wsp, win, crop_plot, dlg, chk_separate, dlg_file]() {
+        if (!crop_plot) return;
         if (!wsp->returnToFile(dlg_file, dlg)) return;
-        const auto& ranges = wsp->activePlot()->cropRanges();
+        const auto& ranges = crop_plot->cropRanges();
         if (ranges.empty()) return;
 
         bool separate = chk_separate->isChecked();

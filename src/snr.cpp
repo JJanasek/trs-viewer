@@ -100,9 +100,13 @@ bool computeSNR(TrsFile* file,
                             std::vector<float>& snr_out, int64_t& total_out,
                             int32_t& skipped_out, std::string& err)
 {
+    if (effective_samples <= 0) {
+        err = "No samples are left after the pipeline: widen the sample range or change the pipeline.";
+        return false;
+    }
     const TrsHeader& h = file->header();
     SNRAccumulator acc(static_cast<int32_t>(effective_samples), n_classes);
-    std::vector<float> trace_buf(static_cast<size_t>(std::max(raw_ns, effective_samples)));
+    std::vector<float> trace_buf(static_cast<size_t>(peakCountForRaw(pipeline, raw_ns)));
     int32_t skipped = 0;
 
     static const int32_t HW_TABLE[256] = {
@@ -158,6 +162,11 @@ bool computeSNR(TrsFile* file,
         for (const auto& t : pipeline) t->reset();
         int64_t n_out = raw_ns;
         for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
+        if (n_out != effective_samples) {
+            err = "The pipeline gave " + std::to_string(n_out) + " samples instead of "
+                + std::to_string(effective_samples) + ": widen the sample range or change the pipeline.";
+            return false;
+        }
         acc.addTrace(label, trace_buf.data(), static_cast<int32_t>(n_out));
     }
 
@@ -177,12 +186,16 @@ bool computeStaticSNR(TrsFile* file,
                                   std::vector<float>& snr_out, int64_t& total_out,
                                   std::string& err)
 {
+    if (effective_samples <= 0) {
+        err = "No samples are left after the pipeline: widen the sample range or change the pipeline.";
+        return false;
+    }
     const TrsHeader& h = file->header();
     std::vector<double> sum(static_cast<size_t>(effective_samples), 0.0);
     std::vector<double> sum2(static_cast<size_t>(effective_samples), 0.0);
     int64_t N = 0;
 
-    std::vector<float> trace_buf(static_cast<size_t>(std::max(raw_ns, effective_samples)));
+    std::vector<float> trace_buf(static_cast<size_t>(peakCountForRaw(pipeline, raw_ns)));
 
     for (int32_t ti = 0; ti < count; ti++) {
         if (progress && !progress(ti, count)) { err = "Cancelled."; return false; }
@@ -201,6 +214,11 @@ bool computeStaticSNR(TrsFile* file,
         for (const auto& t : pipeline) t->reset();
         int64_t n_out = raw_ns;
         for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
+        if (n_out != effective_samples) {
+            err = "The pipeline gave " + std::to_string(n_out) + " samples instead of "
+                + std::to_string(effective_samples) + ": widen the sample range or change the pipeline.";
+            return false;
+        }
 
         for (int64_t s = 0; s < n_out; s++) {
             double v = static_cast<double>(trace_buf[s]);

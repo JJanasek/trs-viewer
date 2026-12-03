@@ -114,7 +114,7 @@ struct FreqEntry {
 // transform stores and what a saved chain replays, so the user needs to see it
 // even while typing MHz.
 inline void wireFreqEcho(FreqEntry& fe, const RateEntry& re) {
-    auto update = [&fe, &re]() {
+    auto update = [fe, re]() {   // by value: the handles may be locals of the caller
         const double fs = re.effectiveHz();
         const double nrm = fe.normalized(fs);
         if (nrm < 0.0) {
@@ -136,10 +136,10 @@ inline void wireFreqEcho(FreqEntry& fe, const RateEntry& re) {
         fe.echo->setText(txt);
         fe.echo->setStyleSheet(nrm >= 1.0 ? themeErrorStyle() : themeHintStyle());
     };
-    QObject::connect(fe.spin, &QDoubleSpinBox::valueChanged, fe.echo, update);
+    QObject::connect(fe.spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), fe.echo, update);
     QObject::connect(fe.unit, QOverload<int>::of(&QComboBox::currentIndexChanged),
                      fe.echo, update);
-    QObject::connect(re.spin, &QDoubleSpinBox::valueChanged, fe.echo, update);
+    QObject::connect(re.spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), fe.echo, update);
     QObject::connect(re.unit, QOverload<int>::of(&QComboBox::currentIndexChanged),
                      fe.echo, update);
     update();

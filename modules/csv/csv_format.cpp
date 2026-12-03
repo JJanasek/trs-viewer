@@ -11,6 +11,7 @@
 #include "file_format.h"
 
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 
 #include <vector>
@@ -31,25 +32,35 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
         const QByteArray line = in.readLine().trimmed();
         line_no++;
         if (line.isEmpty() || line.startsWith('#')) continue;
-        int64_t n = 0;
-        int pos = 0;
-        while (pos < line.size()) {
-            int end = pos;
-            while (end < line.size() && !QByteArray(",;\t ").contains(line[end])) end++;
-            if (end > pos) {
-                bool ok = false;
-                const float v = line.mid(pos, end - pos).toFloat(&ok);
-                if (!ok) {
-                    // A first row of words is a header: skip it.
-                    if (n_traces == 0 && n == 0) { n = -1; break; }
-                    err = path + ": line " + std::to_string(line_no) + ": not a number: "
-                        + line.mid(pos, end - pos).toStdString();
+        // Commas and semicolons separate fields, so an empty field between
+        // them is an error (it would shift every sample after it); runs of
+        // spaces or tabs are one separator. A trailing comma is allowed.
+        const QList<QByteArray> fields = QByteArray(line).replace(';', ',').split(',');
+        QList<QByteArray> parts;
+        for (int fi = 0; fi < fields.size(); fi++) {
+            const QList<QByteArray> words = fields[fi].simplified().split(' ');
+            if (fields[fi].simplified().isEmpty()) {
+                if (fields.size() > 1 && fi < fields.size() - 1) {
+                    err = path + ": line " + std::to_string(line_no) + ": field "
+                        + std::to_string(fi + 1) + " is empty";
                     return false;
                 }
-                samples.push_back(v);
-                n++;
+                continue;
             }
-            pos = end + 1;
+            parts += words;
+        }
+        int64_t n = 0;
+        for (const QByteArray& w : parts) {
+            bool ok = false;
+            const float v = w.toFloat(&ok);
+            if (!ok) {
+                // A first row of words is a header: skip it.
+                if (n_traces == 0 && n == 0) { n = -1; break; }
+                err = path + ": line " + std::to_string(line_no) + ": not a number: " + w.toStdString();
+                return false;
+            }
+            samples.push_back(v);
+            n++;
         }
         if (n < 0) continue;
         if (n == 0) continue;
@@ -89,13 +100,13 @@ public:
         return false;
     }
     bool finish(QString& err) override {
-        if (file_.flush()) { file_.close(); return true; }
+        if (file_.commit()) return true;   // only now replaces the destination
         err = "Writing " + file_.fileName() + " failed: " + file_.errorString();
         return false;
     }
 
 private:
-    QFile   file_;
+    QSaveFile file_;   // a cancelled or failed export leaves the destination as it was
     int64_t n_samples_;
 };
 

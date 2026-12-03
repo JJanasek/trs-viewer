@@ -378,10 +378,13 @@ void runXCorr(Workspace& ws) {
 
     // cfg is non-modal (show(), not exec()), so the main plot stays interactive
     // the whole time — no need to hide/show this dialog to "step out of the way".
+    // The plot of the file this dialog was opened for, not whichever is active later.
+    const QPointer<PlotWidget> draw_plot = wsp->activePlot();
     auto startDraw = [=](DrawTarget target) {
+        if (!draw_plot || !wsp->returnToFile(dlg_file, cfg)) return;   // draw on this dialog's file
         *draw_target = target;
-        wsp->activePlot()->clearCropRanges();
-        wsp->activePlot()->setMode(InteractionMode::CropSelect);
+        draw_plot->clearCropRanges();
+        draw_plot->setMode(InteractionMode::CropSelect);
         btn_draw_tmpl->setText("Drag, then Enter…");
         btn_draw_search->setText("Drag, then Enter…");
         btn_draw_tmpl->setEnabled(false);
@@ -391,8 +394,9 @@ void runXCorr(Workspace& ws) {
     QObject::connect(btn_draw_search, &QPushButton::clicked, cfg, [=]() { startDraw(DrawTarget::Search); });
 
     auto* crop_guard = new QObject(cfg);
-    QObject::connect(wsp->activePlot(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = wsp->activePlot()->cropRanges();
+    QObject::connect(draw_plot, &PlotWidget::cropRangesChanged, crop_guard, [=]() {
+        if (!draw_plot) return;
+        const auto& ranges = draw_plot->cropRanges();
         if (ranges.empty() || *draw_target == DrawTarget::None) return;
         auto [s, e] = ranges.back();
         if (*draw_target == DrawTarget::Template) {
@@ -406,7 +410,7 @@ void runXCorr(Workspace& ws) {
             sp_s_count->setValue(static_cast<int>(std::max<int64_t>(2, e - s)));
         }
         *draw_target = DrawTarget::None;
-        wsp->activePlot()->setMode(InteractionMode::Pan);
+        draw_plot->setMode(InteractionMode::Pan);
         btn_draw_tmpl->setText("Draw on plot →");
         btn_draw_search->setText("Draw on plot →");
         btn_draw_tmpl->setEnabled(true);
@@ -417,8 +421,9 @@ void runXCorr(Workspace& ws) {
 
     // Restore Pan mode (and bring the dialog back) if it's closed/hidden mid-draw
     QObject::connect(cfg, &QDialog::finished, cfg, [=](int) {
-        if (wsp->activePlot()->mode() == InteractionMode::CropSelect)
-            wsp->activePlot()->setMode(InteractionMode::Pan);
+        if (!draw_plot || *draw_target == DrawTarget::None) return;   // only a drawing this dialog started
+        if (draw_plot->mode() == InteractionMode::CropSelect)
+            draw_plot->setMode(InteractionMode::Pan);
     });
     // QDialog::accept()/reject() call done(), which hide()s rather than close()s
     // the dialog — WA_DeleteOnClose alone would never fire, so clean up

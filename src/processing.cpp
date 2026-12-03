@@ -441,7 +441,7 @@ std::string encodeSpectralBands(const std::vector<SpectralBand>& bands) {
     std::string s;
     char tmp[80];
     for (size_t i = 0; i < bands.size(); ++i) {
-        std::snprintf(tmp, sizeof(tmp), "%.9g:%.9g", bands[i].center, bands[i].halfwidth);
+        std::snprintf(tmp, sizeof(tmp), "%.17g:%.17g", bands[i].center, bands[i].halfwidth);   // lossless for a double
         if (i) s += ',';
         s += tmp;
     }

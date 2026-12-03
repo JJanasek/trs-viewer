@@ -136,6 +136,23 @@ TEST(FileFormat, ExportStopsWhenCancelledOrEmpty) {
                                   [](int32_t done, int32_t) { return done < 1; }, err));
     EXPECT_EQ(err, "Export cancelled.");
 
+    // A cancelled export (also at the last progress call) leaves an existing
+    // file as it was.
+    {
+        QFile f(dir.filePath("keep.csv"));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("old\n");
+    }
+    for (const int32_t stop_at : {1, 4}) {
+        err.clear();
+        EXPECT_FALSE(exportTracesWith(csv, dir.filePath("keep.csv"), &src, range, {},
+                                      [stop_at](int32_t done, int32_t) { return done < stop_at; }, err));
+        EXPECT_EQ(err, "Export cancelled.");
+        QFile f(dir.filePath("keep.csv"));
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        EXPECT_EQ(f.readAll(), QByteArray("old\n")) << stop_at;
+    }
+
     range.shifts = {kAlignDiscardShift, kAlignDiscardShift, kAlignDiscardShift, kAlignDiscardShift};
     err.clear();
     EXPECT_FALSE(exportTracesWith(csv, dir.filePath("b.csv"), &src, range, {}, nullptr, err));
@@ -160,6 +177,16 @@ TEST(FileFormat, CsvReadsOtherSeparatorsAndAHeaderAndRejectsRaggedRows) {
     TrsFile ragged;
     EXPECT_FALSE(openTraceFile(ragged, write("ragged.csv", "1,2,3\n4,5\n"), err));
     EXPECT_NE(err.find("line 2"), std::string::npos) << err;
+
+    // An empty field between separators would shift every sample after it.
+    TrsFile gap;
+    EXPECT_FALSE(openTraceFile(gap, write("gap.csv", "1,2,3\n4,,5\n"), err));
+    EXPECT_NE(err.find("line 2"), std::string::npos) << err;
+    EXPECT_FALSE(openTraceFile(gap, write("gap2.csv", "1; ;3\n"), err));
+    TrsFile trailing;   // one trailing comma, as some exporters write
+    ASSERT_TRUE(openTraceFile(trailing, write("trailing.csv", "1,2,3,\n4,5,6,\n"), err)) << err;
+    EXPECT_EQ(trailing.header().num_samples, 3);
+    EXPECT_EQ(row(trailing, 1), (std::vector<float>{4, 5, 6}));
 
     TrsFile words;
     EXPECT_FALSE(openTraceFile(words, write("words.csv", "1,2\n3,x\n"), err));

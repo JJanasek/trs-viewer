@@ -62,6 +62,19 @@ bool runAverageStep(Workspace& ws, const QJsonObject& params, QWidget* parent, Q
     const int64_t read_lo = tiled ? resolved.first_sample : 0;
     const int64_t read_hi = tiled ? resolved.first_sample + resolved.n_samples : h.num_samples;
 
+    {
+        // The same memory check as the dialog, before anything is allocated.
+        // Run here, synchronously, it may use up to kTTestMaxThreads threads.
+        const int64_t raw_ns = h.num_samples;
+        const int64_t eff = processedCountForRaw(src.pipeline, raw_ns);
+        const int64_t per_group = eff * (2 * 8 + 6 * 4);
+        if (!confirmMemory(parent, estimateTTestBytes(raw_ns, eff, 1, kTTestMaxThreads) + per_group,
+                           "The average")) {
+            err = "Not enough memory for the average.";
+            return false;
+        }
+    }
+
     QProgressDialog prog("Averaging traces…", "Cancel", 0, 100, parent);
     prog.setWindowModality(Qt::WindowModal);
     prog.setMinimumDuration(300);
