@@ -479,3 +479,83 @@ TEST(AlignByXCorr, ExpandingStftPipelineDoesNotCrash) {
                            res, noProgress(), err);
     if (ok) EXPECT_EQ(static_cast<int>(res.shifts.size()), NT);
 }
+
+// ---------------------------------------------------------------------------
+// The stored alignment's core (alignment_state.h)
+// ---------------------------------------------------------------------------
+
+#include "alignment_state.h"
+#include "chain.h"
+
+TEST(AlignmentState, SliceATileOutOfFlattenedShifts) {
+    // 3 traces × 2 tiles of 10 samples: [trace * 2 + tile]
+    const std::vector<int32_t> flat = {1, 2, 3, 4, 5, 6};
+    const auto t1 = sliceAlignmentTile(flat, 10, 20, 1, 0, 20);
+    EXPECT_EQ(t1.shifts, (std::vector<int32_t>{2, 4, 6}));
+    EXPECT_EQ(t1.first_sample, 10);
+    EXPECT_EQ(t1.n_samples, 10);
+    EXPECT_EQ(sliceAlignmentTile(flat, 10, 20, 9, 0, 20).shifts, t1.shifts);   // clamped to the last tile
+    const auto whole = sliceAlignmentTile(flat, 0, 20, 1, 3, 7);               // untiled: as it is
+    EXPECT_EQ(whole.shifts, flat);
+    EXPECT_EQ(whole.first_sample, 3);
+    EXPECT_EQ(whole.n_samples, 7);
+    EXPECT_TRUE(sliceAlignmentTile({1, 2, 3}, 10, 20, 0, 0, 20).shifts.empty());   // doesn't fit 2 tiles
+}
+
+TEST(AlignmentState, CropRangeIsWhatEveryKeptTraceFills) {
+    const std::vector<int32_t> sh = {2, -3, kAlignDiscardShift};   // traces 10, 11, 12
+    int64_t start = 0, len = 0;
+    std::string err;
+    ASSERT_TRUE(cropRangeForShifts(sh, 10, 10, 3, 50, start, len, err)) << err;
+    EXPECT_EQ(start, 3);          // trace 11 reads from start - 3
+    EXPECT_EQ(start + len, 48);   // trace 10 reads up to end + 2
+    ASSERT_TRUE(cropRangeForShifts(sh, 10, 0, 11, 50, start, len, err));   // only trace 10 in range
+    EXPECT_EQ(start, 0);
+    EXPECT_EQ(len, 48);
+    EXPECT_FALSE(cropRangeForShifts(sh, 10, 12, 5, 50, start, len, err));  // nothing kept
+    EXPECT_FALSE(cropRangeForShifts({30, -30}, 0, 0, 2, 50, start, len, err));   // too far apart
+}
+
+// The Align dialog and the Chain step both run this: the same shifts as
+// calling the aligner directly, tiled when asked.
+TEST(AlignmentState, RunAlignStepUntiledAndTiled) {
+    const int NT = 4, NS = 40;
+    const std::vector<int> a = {0, 3, -2, 4}, b = {0, -4, 1, 2};   // the shift in each half
+    std::vector<float> mem(static_cast<size_t>(NT) * NS, 0.f);
+    for (int t = 0; t < NT; t++) {
+        mem[static_cast<size_t>(t) * NS + 10 + a[static_cast<size_t>(t)]] = 1.f;
+        mem[static_cast<size_t>(t) * NS + 30 + b[static_cast<size_t>(t)]] = 1.f;
+    }
+    TrsFile f;
+    ASSERT_TRUE(f.openFromArray(mem.data(), NT, NS));
+
+    ChainStep s;
+    s.kind = ChainStep::Kind::Align;
+    s.align_method = 0;
+    s.first_trace = 0;
+    s.trace_count = NT;
+    s.ref_first = 0;
+    s.ref_len = 20;
+    s.search_half = 6;
+    AlignResult res;
+    std::string err;
+    ASSERT_TRUE(runAlignStep(&f, {}, s, res, noProgress(), err)) << err;
+    for (int t = 0; t < NT; t++) EXPECT_EQ(res.shifts[static_cast<size_t>(t)], a[static_cast<size_t>(t)]) << t;
+
+    s.align_tile_size = 20;
+    ASSERT_TRUE(runAlignStep(&f, {}, s, res, noProgress(), err)) << err;
+    ASSERT_EQ(res.shifts.size(), static_cast<size_t>(NT * 2));
+    for (int t = 0; t < NT; t++) {
+        EXPECT_EQ(res.shifts[static_cast<size_t>(t * 2)], a[static_cast<size_t>(t)]) << t;
+        EXPECT_EQ(res.shifts[static_cast<size_t>(t * 2 + 1)], b[static_cast<size_t>(t)]) << t;
+    }
+
+    s.align_tile_size = 7;   // doesn't divide 40
+    EXPECT_FALSE(runAlignStep(&f, {}, s, res, noProgress(), err));
+    s.align_tile_size = 0;
+    s.ref_offset = NT;       // outside the range
+    EXPECT_FALSE(runAlignStep(&f, {}, s, res, noProgress(), err));
+    s.ref_offset = 0;
+    EXPECT_FALSE(runAlignStep(&f, {}, s, res, [](int, int) { return false; }, err));
+    EXPECT_EQ(err, "Cancelled.");
+}

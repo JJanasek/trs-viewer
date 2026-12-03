@@ -131,3 +131,16 @@ TEST(TraceWindow, SnrAppliesTheShifts) {
     ASSERT_EQ(a.size(), b.size());
     for (size_t i = 0; i < a.size(); i++) EXPECT_FLOAT_EQ(a[i], b[i]) << i;
 }
+
+// The aligned preview pads with the mean of what was read, not zeros.
+TEST(TraceWindow, MeanPadFillsTheEdgesWithTheMean) {
+    Numbered d;
+    std::vector<float> out(10);
+    ASSERT_TRUE(readShiftedWindow(&d.file, 1, -2, 10, 0, 0, out.data(), true));
+    // read 1000..1007 (8 samples), mean 1003.5
+    EXPECT_EQ(out[0], 1003.5f);
+    EXPECT_EQ(out[1], 1003.5f);
+    for (int i = 2; i < 10; i++) EXPECT_EQ(out[i], 1000.0f + (i - 2));
+    ASSERT_TRUE(readShiftedWindow(&d.file, 1, 45, 10, 0, 0, out.data(), true));
+    for (int i = 5; i < 10; i++) EXPECT_EQ(out[i], 1047.0f);   // mean of 1045..1049
+}

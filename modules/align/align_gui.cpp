@@ -538,21 +538,12 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         const auto pipeline_now = wsp->activeTraces().pipeline;
         const auto file_now = wsp->activeTraces().file;
         const int input_revision = draft->input_revision;
-        const int64_t ref_first = rawStartForProcessedIndex(pipeline_now, settings.ref_first, h.num_samples);
-        const int64_t ref_end = rawCountForProcessedCount(
-            pipeline_now, settings.ref_first + settings.ref_len, h.num_samples);
-        const int64_t ref_len = std::max<int64_t>(1, ref_end - ref_first);
-        const int32_t shalf = static_cast<int32_t>(std::max<int64_t>(1,
-            rawStartForProcessedIndex(pipeline_now, settings.search_half, h.num_samples)));
-        const float min_corr = settings.discard_enabled ? static_cast<float>(settings.min_corr) : -2.0f;
-
         QProgressDialog prog(
             is_peak ? "Finding peaks…" : "Cross-correlating…",
             "Cancel", 0, settings.trace_count, dlg);
         prog.setWindowModality(Qt::WindowModal);
         prog.setMinimumDuration(300);
         prog.setValue(0);
-
         auto progress_fn = [&](int done, int total) -> bool {
             prog.setValue(done);
             prog.setMaximum(total);
@@ -562,27 +553,11 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
 
         AlignResult result;
         std::string err;
-        bool ok;
-        if (settings.align_tile_size > 0) {
-            ok = runTiledAlignment(file_now.get(), pipeline_now,
-                                    settings.first_trace, settings.trace_count, settings.ref_offset, settings.ref_count,
-                                    ref_first, ref_len, shalf, settings.align_tile_size,
-                                    is_peak, settings.peak_use_abs, min_corr, result, progress_fn, err);
-        } else if (is_peak) {
-            ok = alignByPeak(file_now.get(), pipeline_now,
-                             settings.first_trace, settings.trace_count, settings.ref_offset, settings.ref_count,
-                             ref_first, ref_len, shalf, settings.peak_use_abs, result, progress_fn, err);
-        } else {
-            ok = alignByXCorr(file_now.get(), pipeline_now,
-                              settings.first_trace, settings.trace_count, settings.ref_offset, settings.ref_count,
-                              ref_first, ref_len, shalf, min_corr, result, progress_fn, err);
-        }
+        const bool ok = runAlignStep(file_now.get(), pipeline_now, settings, result, progress_fn, err);
         prog.setValue(prog.maximum());
-
         if (!ok) {
-            if (!err.empty())
-                QMessageBox::critical(dlg, "Alignment failed",
-                                      QString::fromStdString(err));
+            if (err != "Cancelled.")
+                QMessageBox::critical(dlg, "Alignment failed", QString::fromStdString(err));
             return;
         }
 

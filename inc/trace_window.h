@@ -45,10 +45,12 @@ std::vector<int32_t> keptTraces(const std::vector<int32_t>& shifts, int32_t shif
                                 int32_t first_trace, int32_t count);
 
 // Raw samples [start, start + len) of `trace` into out[0, len), zero outside
-// [read_lo, read_hi) and outside the trace itself. read_hi <= read_lo means
-// the whole trace. start may be negative. False when the read fails.
+// [read_lo, read_hi) and outside the trace itself (mean_pad: the mean of the
+// samples read instead, for a preview without steps at its edges).
+// read_hi <= read_lo means the whole trace. start may be negative. False when
+// the read fails.
 bool readShiftedWindow(TrsFile* file, int32_t trace, int64_t start, int64_t len,
-                       int64_t read_lo, int64_t read_hi, float* out);
+                       int64_t read_lo, int64_t read_hi, float* out, bool mean_pad = false);
 
 // Resets every stage and runs them over buf[0, n) in place: the output
 // length. buf must hold peakCountForRaw(pipeline, n) floats.

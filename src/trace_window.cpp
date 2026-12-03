@@ -25,7 +25,7 @@ std::vector<int32_t> keptTraces(const std::vector<int32_t>& shifts, int32_t shif
 }
 
 bool readShiftedWindow(TrsFile* file, int32_t trace, int64_t start, int64_t len,
-                       int64_t read_lo, int64_t read_hi, float* out) {
+                       int64_t read_lo, int64_t read_hi, float* out, bool mean_pad) {
     if (len <= 0) return true;
     std::fill(out, out + len, 0.0f);
     const int64_t ns = file->header().num_samples;
@@ -33,7 +33,16 @@ bool readShiftedWindow(TrsFile* file, int32_t trace, int64_t start, int64_t len,
     const int64_t lo = std::max({read_lo, start, int64_t{0}});
     const int64_t hi = std::min({read_hi, start + len, ns});
     if (lo >= hi) return true;   // nothing of the window is readable: all zero
-    return file->readSamples(trace, lo, hi - lo, out + (lo - start)) > 0;
+    float* got = out + (lo - start);
+    if (file->readSamples(trace, lo, hi - lo, got) <= 0) return false;
+    if (mean_pad) {
+        double sum = 0.0;
+        for (int64_t i = 0; i < hi - lo; i++) sum += got[i];
+        const float mean = static_cast<float>(sum / static_cast<double>(hi - lo));
+        std::fill(out, got, mean);
+        std::fill(got + (hi - lo), out + len, mean);
+    }
+    return true;
 }
 
 int64_t applyPipeline(const Pipeline& pipeline, float* buf, int64_t n) {

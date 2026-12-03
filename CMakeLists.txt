@@ -150,6 +150,7 @@ set(SOURCES
 # same way.
 add_library(trs-core STATIC
     src/trs_file.cpp
+    src/alignment_state.cpp
     src/npy.cpp
     src/npz.cpp
     src/shifts_io.cpp

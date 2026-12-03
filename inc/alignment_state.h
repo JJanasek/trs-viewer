@@ -8,6 +8,7 @@
 #include "trace_window.h"
 #include "trs_file.h"
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -16,7 +17,7 @@
 
 // Result of slicing one tile's plain per-trace shifts + sample window out of
 // a (possibly tile-flattened) shifts array — see sliceAlignmentTile()/
-// TraceAlignment::tile(). Defined in mainwindow.cpp.
+// TraceAlignment::tile().
 struct ResolvedAlignment {
     std::vector<int32_t> shifts;      // plain shifts[local_trace], untiled shape
     int64_t first_sample = 0;         // this tile's (or the whole array's) own window start
@@ -86,7 +87,6 @@ struct TraceAlignment {
 // (tile_idx*num_traces+done, n_tiles*num_traces) so it spans the whole run;
 // returns false (with error set) and leaves `out` untouched — not partially
 // filled — on cancellation or a per-tile failure.
-// Defined in mainwindow.cpp.
 bool runTiledAlignment(
     TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
     int32_t first_trace, int32_t num_traces, int32_t ref_trace_offset,
@@ -94,3 +94,20 @@ bool runTiledAlignment(
     int64_t ref_first_sample, int64_t ref_num_samples, int32_t search_half,
     int32_t tile_size, bool is_peak, bool peak_use_abs, float min_correlation,
     AlignResult& out, AlignProgress progress, std::string& error);
+
+// The output window [out_start, out_start + out_len) that every trace of
+// [first_trace, first_trace + count) the alignment keeps fills with real
+// samples when read at its shift: an aligned export or preview without
+// zero-padded edges. False with err when no trace is kept or no common
+// window remains.
+bool cropRangeForShifts(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
+                        int32_t first_trace, int32_t count, int64_t num_samples,
+                        int64_t& out_start, int64_t& out_len, std::string& err);
+
+// Runs an Align step (the Align Traces dialog's settings, or a Chain step):
+// its reference window converted from processed to raw samples for
+// `pipeline`, then by peak or cross-correlation, tiled when the step says so.
+// False with err set on failure ("Cancelled." when cancelled).
+struct ChainStep;
+bool runAlignStep(TrsFile* file, const Pipeline& pipeline, const ChainStep& step,
+                  AlignResult& out, AlignProgress progress, std::string& err);

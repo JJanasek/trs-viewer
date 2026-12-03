@@ -2441,91 +2441,10 @@ void MainWindow::rebuildTransformList() {
 // Export helpers
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Tile-aware alignment resolution — see Dataset::align_tile_size in
-// mainwindow.h. sliceAlignmentTile() is a free function operating on a raw
-// shifts vector (not Dataset) so it works both pre-Apply (the Align dialog's
-// own results/table/preview, which operate on result_ptr->shifts before
-// anything is written to Dataset) and post-Apply, via the
-// resolveAlignmentTile() wrapper below.
-// ---------------------------------------------------------------------------
-ResolvedAlignment sliceAlignmentTile(const std::vector<int32_t>& shifts,
-                                      int32_t tile_size, int64_t n_samples_total,
-                                      int32_t tile_idx,
-                                      int64_t fallback_first_sample,
-                                      int64_t fallback_n_samples)
-{
-    ResolvedAlignment out;
-    if (tile_size <= 0 || n_samples_total <= 0) {
-        // Untiled: shifts is already the plain per-trace array — pass it
-        // through unchanged, window comes from the caller's own fallback
-        // (a dataset's align_first_sample/align_n_samples, typically).
-        out.shifts       = shifts;
-        out.first_sample = fallback_first_sample;
-        out.n_samples    = fallback_n_samples;
-        return out;
-    }
-
-    int32_t n_tiles = static_cast<int32_t>(n_samples_total / tile_size);
-    if (n_tiles <= 0 || shifts.empty() || shifts.size() % static_cast<size_t>(n_tiles) != 0) {
-        // Malformed/stale tiled data — degrade to "no shifts" rather than
-        // misindex; every consumer already treats an empty shifts vector as
-        // "no alignment", the same safe fallback used everywhere else.
-        out.first_sample = fallback_first_sample;
-        out.n_samples    = fallback_n_samples;
-        return out;
-    }
-
-    tile_idx = std::clamp(tile_idx, 0, n_tiles - 1);
-    int32_t num_traces = static_cast<int32_t>(shifts.size() / static_cast<size_t>(n_tiles));
-    out.shifts.resize(static_cast<size_t>(num_traces));
-    for (int32_t lt = 0; lt < num_traces; lt++)
-        out.shifts[static_cast<size_t>(lt)] =
-            shifts[static_cast<size_t>(lt) * static_cast<size_t>(n_tiles) + static_cast<size_t>(tile_idx)];
-    out.first_sample = static_cast<int64_t>(tile_idx) * tile_size;
-    out.n_samples    = tile_size;
-    return out;
-}
-
 ResolvedAlignment resolveAlignmentTile(const Dataset& ds, int32_t tile_idx) {
     const TrsHeader& h = ds.file->header();
     return sliceAlignmentTile(ds.align_shifts, ds.align_tile_size, h.num_samples, tile_idx,
                                ds.align_first_sample, ds.align_n_samples);
-}
-
-// Common valid range for a set of shifts: the output window every kept trace
-// can fill entirely with real samples, given each is read at its own offset.
-// Exporting that window instead of the whole trace is what makes an aligned
-// export come out "fresh" — no per-trace zero-padded edges where a shift ran
-// off the end of the data. Same math as buildAlignedTraces()'s "Crop to
-// common range" output mode. Traces outside the alignment's own range or
-// marked kAlignDiscardShift are excluded from the export anyway, so they
-// don't constrain the range. Returns false (with err set) if the shifts are
-// too far apart for any common range to remain.
-static bool cropRangeForShifts(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
-                                int32_t first_trace, int32_t count, int64_t num_samples,
-                                int64_t& out_start, int64_t& out_len, QString& err)
-{
-    int64_t crop_start = 0;
-    int64_t crop_end   = num_samples;
-    int64_t kept       = 0;
-    for (int32_t i = 0; i < count; i++) {
-        int64_t idx = static_cast<int64_t>(first_trace) + i - shifts_first_trace;
-        if (idx < 0 || idx >= static_cast<int64_t>(shifts.size())) continue;
-        int64_t sh = shifts[static_cast<size_t>(idx)];
-        if (sh == kAlignDiscardShift) continue;
-        crop_start = std::max(crop_start, -sh);
-        crop_end   = std::min(crop_end, num_samples - sh);
-        kept++;
-    }
-    if (kept == 0)          { err = "No aligned traces in the selected range."; return false; }
-    if (crop_end <= crop_start) {
-        err = "No common valid range to crop to — the shifts span more than the trace length.";
-        return false;
-    }
-    out_start = crop_start;
-    out_len   = crop_end - crop_start;
-    return true;
 }
 
 // Adds an "Alignment" group box with an "Apply last alignment shifts"
@@ -2735,9 +2654,12 @@ static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
                 error = "No aligned traces in the selected range.";
             } else if (crop && crop->isChecked()) {
                 alignment_text = "Alignment: On · crop to common range";
+                std::string e;
                 if (cropRangeForShifts(shifts, output->alignment_first, output->first, output->count,
-                                      samples, output->sample_first, output->sample_count, error))
+                                       samples, output->sample_first, output->sample_count, e))
                     output->read_end = samples;
+                else
+                    error = QString::fromStdString(e);
             }
         } else if (!has_alignment && has_patterns) {
             alignment_text = "Alignment: Off · this export uses whole-trace or tiled shifts.";
@@ -4329,9 +4251,9 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment
 
     int64_t out_start = base_sample, out_len = window_len;
     if (output_mode == 2 && !tiled_window) {
-        QString err;
+        std::string err;
         if (!cropRangeForShifts(shifts, first_tr, first_tr, num_tr, h.num_samples, out_start, out_len, err)) {
-            QMessageBox::warning(msg_parent, "Align Traces", err);
+            QMessageBox::warning(msg_parent, "Align Traces", QString::fromStdString(err));
             return false;
         }
     }
@@ -4371,44 +4293,11 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment
         showBusy("Building aligned traces…", shown, to_build);
         if (!plot_guard) return false;
 
-        auto data = std::make_shared<std::vector<float>>(
-            static_cast<size_t>(buf_len), 0.0f);
-
-        int64_t raw_start = out_start + shift;
-        int64_t raw_end   = raw_start + out_len;
-        int64_t src_start = std::max<int64_t>(read_lo, raw_start);
-        int64_t src_end   = std::min<int64_t>(read_hi, raw_end);
-        int64_t dst_off   = src_start - raw_start;
-
-        if (src_start < src_end)
-            file->readSamples(first_tr + i, src_start,
-                                   src_end - src_start,
-                                   data->data() + static_cast<size_t>(dst_off));
-
-        if (output_mode == 0) {
-            int64_t valid = src_end - src_start;
-            if (valid > 0) {
-                double sum = 0.0;
-                const float* vp = data->data() + static_cast<size_t>(dst_off);
-                for (int64_t j = 0; j < valid; j++) sum += vp[j];
-                float avg = static_cast<float>(sum / valid);
-                if (dst_off > 0)
-                    std::fill(data->begin(),
-                              data->begin() + static_cast<size_t>(dst_off), avg);
-                int64_t tail_off = dst_off + valid;
-                if (tail_off < out_len)
-                    std::fill(data->begin() + static_cast<size_t>(tail_off),
-                              data->begin() + static_cast<size_t>(out_len), avg);
-            }
-        }
-
-        // Apply the processing pipeline so the displayed/baked trace is the
-        // aligned *result of the pipeline* — the same processed signal the
-        // alignment search itself matched against, not the raw trace.
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = out_len;
-        for (const auto& t : pipeline)
-            n_out = t->apply(data->data(), n_out, 0);
+        // Through the pipeline: the processed signal the alignment matched on.
+        auto data = std::make_shared<std::vector<float>>(static_cast<size_t>(buf_len), 0.0f);
+        readShiftedWindow(file.get(), first_tr + i, out_start + shift, out_len, read_lo, read_hi,
+                          data->data(), output_mode == 0);
+        const int64_t n_out = applyPipeline(pipeline, data->data(), out_len);
         data->resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
 
         pw->addTrace(std::move(data),
@@ -4464,75 +4353,6 @@ bool MainWindow::computeAndStoreAlignment(const std::vector<int32_t>& shifts, in
     plotWidget()->resetView();
     preparePlot("Drawing the aligned traces…");
     updateUndoButton();   // also refreshes btn_unapply_'s enabled state
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Loops tile_idx over every tile, calling alignByPeak/alignByXCorr once per
-// tile — unmodified, serially — with ref_first_sample offset by
-// tile_idx*tile_size, and assembles the flattened
-// out.shifts[local_trace*n_tiles+tile_idx] array. See mainwindow.h for the
-// full contract.
-// ---------------------------------------------------------------------------
-bool runTiledAlignment(
-    TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
-    int32_t first_trace, int32_t num_traces, int32_t ref_trace_offset,
-    int32_t ref_trace_count,
-    int64_t ref_first_sample, int64_t ref_num_samples, int32_t search_half,
-    int32_t tile_size, bool is_peak, bool peak_use_abs, float min_correlation,
-    AlignResult& out, AlignProgress progress, std::string& error)
-{
-    const TrsHeader& h = file->header();
-    if (tile_size <= 0 || h.num_samples % tile_size != 0) {
-        error = "Tile size must evenly divide the trace's raw sample count ("
-              + std::to_string(h.num_samples) + " samples).";
-        return false;
-    }
-    const int32_t n_tiles = static_cast<int32_t>(h.num_samples / tile_size);
-
-    // Assembled into a local first, only moved into `out` on full success —
-    // so a cancelled/failed run leaves the caller's `out` untouched rather
-    // than partially filled.
-    AlignResult assembled;
-    assembled.shifts.assign(
-        static_cast<size_t>(num_traces) * static_cast<size_t>(n_tiles), kAlignDiscardShift);
-    assembled.scores.assign(
-        static_cast<size_t>(num_traces) * static_cast<size_t>(n_tiles), 0.0f);
-
-    for (int32_t tile_idx = 0; tile_idx < n_tiles; tile_idx++) {
-        AlignResult tile_result;
-        int64_t tile_ref_first = static_cast<int64_t>(tile_idx) * tile_size + ref_first_sample;
-
-        // Combined tiles*traces progress spanning the whole run.
-        auto tile_progress = [&](int done, int total) -> bool {
-            (void)total;
-            return progress ? progress(tile_idx * num_traces + done, n_tiles * num_traces) : true;
-        };
-
-        bool ok;
-        if (is_peak) {
-            ok = alignByPeak(file, pipeline, first_trace, num_traces, ref_trace_offset,
-                              ref_trace_count, tile_ref_first, ref_num_samples, search_half,
-                              peak_use_abs, tile_result, tile_progress, error);
-        } else {
-            ok = alignByXCorr(file, pipeline, first_trace, num_traces, ref_trace_offset,
-                               ref_trace_count, tile_ref_first, ref_num_samples, search_half,
-                               min_correlation, tile_result, tile_progress, error);
-        }
-        if (!ok) return false;   // error/"Cancelled." already set by alignByPeak/alignByXCorr
-
-        for (int32_t lt = 0; lt < num_traces; lt++) {
-            assembled.shifts[static_cast<size_t>(lt) * static_cast<size_t>(n_tiles)
-                              + static_cast<size_t>(tile_idx)] =
-                tile_result.shifts[static_cast<size_t>(lt)];
-            if (!tile_result.scores.empty())
-                assembled.scores[static_cast<size_t>(lt) * static_cast<size_t>(n_tiles)
-                                  + static_cast<size_t>(tile_idx)] =
-                    tile_result.scores[static_cast<size_t>(lt)];
-        }
-    }
-
-    out = std::move(assembled);
     return true;
 }
 
@@ -4648,33 +4468,12 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
     }
 
     case ChainStep::Kind::Align: {
-        const TrsHeader& h = activeDs().file->header();
-        int32_t first_tr = step.first_trace;
-        int32_t num_tr   = std::min(step.trace_count, h.num_traces - first_tr);
-        if (num_tr <= 0) { err = "No traces in the step's trace range."; return false; }
-        if (step.ref_offset < 0 || step.ref_offset >= num_tr) {
-            err = QString("Reference trace is outside the step's trace range [%1, %2).")
-                      .arg(first_tr).arg(first_tr + num_tr);
-            return false;
-        }
-
-        // ref_first/ref_len/search_half are stored in pipeline-processed
-        // sample units, same convention as the Align Traces dialog (see its
-        // top-of-function comment) — convert to raw using the *current*
-        // pipeline, right before calling into align.cpp.
         // Copies: the progress loop below runs the event loop, where the tab
         // can be closed or its pipeline edited.
         const auto pipeline_now = clonePipeline(activeDs().pipeline);
         const std::shared_ptr<TrsFile> file_now = activeDs().file;
-        int64_t ref_first = rawStartForProcessedIndex(pipeline_now, step.ref_first, h.num_samples);
-        int64_t ref_end   = rawCountForProcessedCount(pipeline_now, step.ref_first + step.ref_len,
-                                                       h.num_samples);
-        int64_t ref_len   = std::max<int64_t>(1, ref_end - ref_first);
-        int32_t shalf     = static_cast<int32_t>(std::max<int64_t>(1,
-            rawStartForProcessedIndex(pipeline_now, step.search_half, h.num_samples)));
-
         QProgressDialog prog(step.align_method == 0 ? "Finding peaks…" : "Cross-correlating…",
-                              "Cancel", 0, num_tr, msg_parent);
+                              "Cancel", 0, std::max(1, step.trace_count), msg_parent);
         prog.setWindowModality(Qt::WindowModal);
         prog.setMinimumDuration(300);
         auto progress_fn = [&](int done, int total) -> bool {
@@ -4683,32 +4482,13 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             QApplication::processEvents();
             return !prog.wasCanceled();
         };
-
         AlignResult result;
         std::string aerr;
-        bool ok;
-        // loadChain() defaults ref_count to 1 for chains saved before this
-        // field existed, matching the single-reference behavior those chains
-        // ran with; alignByPeak/alignByXCorr/runTiledAlignment also clamp it
-        // to >= 1 themselves regardless, so it's safe to pass through as-is.
-        if (step.align_tile_size > 0) {
-            ok = runTiledAlignment(file_now.get(), pipeline_now, first_tr, num_tr, step.ref_offset,
-                                    step.ref_count, ref_first, ref_len, shalf, step.align_tile_size,
-                                    step.align_method == 0, step.peak_use_abs,
-                                    step.discard_enabled ? static_cast<float>(step.min_corr) : -2.0f,
-                                    result, progress_fn, aerr);
-        } else if (step.align_method == 0) {
-            ok = alignByPeak(file_now.get(), pipeline_now, first_tr, num_tr, step.ref_offset,
-                              step.ref_count, ref_first, ref_len, shalf, step.peak_use_abs, result, progress_fn, aerr);
-        } else {
-            float min_corr = step.discard_enabled ? static_cast<float>(step.min_corr) : -2.0f;
-            ok = alignByXCorr(file_now.get(), pipeline_now, first_tr, num_tr, step.ref_offset,
-                               step.ref_count, ref_first, ref_len, shalf, min_corr, result, progress_fn, aerr);
-        }
-        if (!ok) {
-            err = !aerr.empty() ? QString::fromStdString(aerr) : "Alignment cancelled.";
+        if (!runAlignStep(file_now.get(), pipeline_now, step, result, progress_fn, aerr)) {
+            err = QString::fromStdString(aerr);
             return false;
         }
+        const int32_t first_tr = step.first_trace;
         // The progress loop ran the event loop: a finished job may have made
         // another tab active. Commit to the file the shifts were computed on.
         if (!returnToFile(file_now, msg_parent)) {
@@ -4770,10 +4550,13 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             // Cropping only applies untiled — see ChainStep::export_crop.
             if (step.export_crop && activeDs().align_tile_size == 0 && !shifts.empty()) {
                 const int64_t total = activeDs().file->header().num_samples;
+                std::string e;
                 if (!cropRangeForShifts(shifts, activeDs().align_first_trace,
                                          step.exp_first, step.exp_count, total,
-                                         base_sample, window_len, err))
+                                         base_sample, window_len, e)) {
+                    err = QString::fromStdString(e);
                     return false;
+                }
                 read_lo = 0;
                 read_hi = total;
             }
