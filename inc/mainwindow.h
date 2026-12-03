@@ -215,7 +215,6 @@ private slots:
     void onThemeChanged(int index);
     void onExportTrs();
     void onAlignTraces();
-    void onLoadNpyTTest();
     void onLoadNpyHeatmap();
     void onLoadSpectrumNpz();
     void onOpenNpyTraces();
@@ -234,6 +233,7 @@ private:
     void updateFileInfo();
     void updateTraceDataDisplay();
     void rebuildTransformList();
+    void pipelineChanged(bool prepare = true);
     // A new stage of transform-registry entry `id`, with its parameter dialog;
     // nullptr when cancelled. params_out (if given) receives the parameters, as
     // a chain step stores them.
@@ -377,6 +377,8 @@ private:
     bool     hasActiveDs() const { return active_idx_ >= 0; }
     Dataset& activeDs()          { return datasets_[static_cast<size_t>(active_idx_)]; }
     const Dataset& activeDs() const { return datasets_[static_cast<size_t>(active_idx_)]; }
+    // The active tab when it shows a file's traces (not a result tab).
+    bool     hasTraceDs() const { return hasActiveDs() && !activeDs().is_result; }
     // The widget that should currently receive toolbar actions (zoom, mode,
     // reset, ...): the active tab's own widget, or a persistent empty
     // placeholder when no tab is open yet.

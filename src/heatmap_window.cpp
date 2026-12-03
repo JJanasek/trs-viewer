@@ -120,7 +120,7 @@ QWidget* makeHeatmapColourSection(QComboBox* scheme, QDoubleSpinBox* vmin,
 // A drop-down button whose entries click existing (hidden) buttons, so their
 // handlers stay exactly as they were.
 QToolButton* makeMenuButton(const QString& text, QWidget* parent,
-                                   std::initializer_list<std::pair<QString, QPushButton*>> items)
+                            const std::vector<std::pair<QString, QPushButton*>>& items)
 {
     auto* tb = new QToolButton(parent);
     tb->setText(text);
@@ -539,9 +539,11 @@ QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
     return row;
 }
 
-void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, int32_t cols,
-                             const MatrixWindowOptions& opt)
+void showMatrixWindow(QWidget* parent, std::shared_ptr<const std::vector<float>> data_ptr, int32_t rows,
+                      int32_t cols, const MatrixWindowOptions& opt)
 {
+    const std::vector<float>& data = *data_ptr;
+    const auto pick_save = opt.pick_save ? opt.pick_save : movableSaveFileName;
     auto* dlg = new QDialog(parent);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setWindowTitle(opt.title);
@@ -553,8 +555,6 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
     auto* lbl_hover = new QLabel("Hover over matrix to inspect values");
     lbl_hover->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
-    auto* lbl_vmin = new QLabel("Color min:");
-    auto* lbl_vmax = new QLabel("Color max:");
     auto* sp_vmin  = new QDoubleSpinBox;
     auto* sp_vmax  = new QDoubleSpinBox;
     sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setSingleStep(0.1);
@@ -581,14 +581,12 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
     });
 
     // Processing controls
-    auto* lbl_scheme  = new QLabel("Color scheme:");
     auto* combo_scheme = new QComboBox;
-    combo_scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma"});
+    combo_scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma", "Lukasz"});
     QObject::connect(combo_scheme, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
         heatmap->setColorScheme(static_cast<ColorScheme>(idx));
     });
 
-    auto* lbl_sigma   = new QLabel("Gaussian σ:");
     auto* sp_sigma    = new QDoubleSpinBox;
     sp_sigma->setRange(0.0, 50.0); sp_sigma->setDecimals(1); sp_sigma->setSingleStep(0.5);
     sp_sigma->setValue(0.0); sp_sigma->setSpecialValueText("off");
@@ -619,7 +617,6 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
         }
     });
 
-    auto* lbl_gamma  = new QLabel("Power γ:");
     auto* sp_gamma   = new QDoubleSpinBox;
     // min=1.0 so setSpecialValueText shows "off" at the off-state (gamma=1)
     sp_gamma->setRange(1.0, 10.0); sp_gamma->setDecimals(2); sp_gamma->setSingleStep(0.1);
@@ -648,12 +645,9 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
     QDoubleSpinBox* sp_clip_pct = nullptr;
     auto* btn_autoclip = makeAutoClipRow(heatmap, sp_vmin, sp_vmax, &sp_clip_pct);
 
-    // Keep a shared_ptr so the export lambda can safely capture the data
-    auto data_ptr = std::make_shared<std::vector<float>>(std::move(data));
-
     auto* btn_exp_png = new QPushButton("Export PNG…");
     QObject::connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString p = movableSaveFileName(dlg, "Export as PNG", recentDir("export"), "PNG images (*.png)");
+        QString p = pick_save(dlg, "Export as PNG", recentDir("export"), "PNG images (*.png)");
         if (p.isEmpty()) return;
         updateRecentDir("export", p);
         if (!heatmap->exportPng(p))
@@ -664,15 +658,8 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
 
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString p = movableSaveFileName(dlg, "Export as NumPy", recentDir("npy"), "NumPy files (*.npy)");
-        if (p.isEmpty()) return;
-        updateRecentDir("npy", p);
-        QString err;
-        if (!saveNpy(p, "<f4", {rows, cols}, data_ptr->data(),
-                     static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(float), err)) {
-            QMessageBox::critical(dlg, "Export failed", err); return;
-        }
-        QMessageBox::information(dlg, "Saved", "Saved: " + p);
+        saveNpyReport(dlg, pick_save(dlg, "Export as NumPy", recentDir("npy"), kNpyFilter),
+                      {rows, cols}, data_ptr->data());
     });
 
     auto* tone_row = makeHeatmapToneRow(heatmap, combo_scheme, sp_sigma, chk_abs, sp_gamma,
@@ -683,11 +670,21 @@ void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, in
     bar_l->setContentsMargins(4, 2, 4, 2);
     bar_l->addWidget(lbl_hover, 1);
     bar_l->addWidget(btn_reset_view);
-    bar_l->addWidget(makeMenuButton("Export", dlg, {{"PNG image…", btn_exp_png},
-                                                    {"Matrix as .npy…", btn_exp_npy}}));
-    delete lbl_vmin; delete lbl_vmax; delete lbl_scheme; delete lbl_sigma; delete lbl_gamma;
 
-    layoutHeatmapWindow(dlg, heatmap, {bar}, bar_l, {
+    MatrixWindowOptions::Extras extras;
+    if (opt.extend) opt.extend(dlg, heatmap, extras);
+    for (QWidget* b : extras.buttons) bar_l->addWidget(b);
+    std::vector<std::pair<QString, QPushButton*>> exports{{"PNG image…", btn_exp_png},
+                                                          {"Matrix as .npy…", btn_exp_npy}};
+    exports.insert(exports.end(), extras.exports.begin(), extras.exports.end());
+    bar_l->addWidget(makeMenuButton("Export", dlg, exports));
+    extras.rows.push_back(bar);
+
+    // Colour preset last, so Abs value's snap of the range takes effect.
+    combo_scheme->setCurrentIndex(static_cast<int>(opt.scheme));
+    chk_abs->setChecked(opt.abs_value);
+
+    layoutHeatmapWindow(dlg, heatmap, extras.rows, bar_l, {
         panelSection("Colour", makeHeatmapColourSection(combo_scheme, sp_vmin, sp_vmax, btn_autoclip,
                                                         chk_abs, sp_sigma, sp_gamma, chk_thresh, sp_thresh)),
         panelSection("Tone", tone_row),

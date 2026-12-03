@@ -180,28 +180,13 @@ void runSnr(Workspace& ws) {
 
             auto* btn_exp_npy = new QPushButton("Export .npy…");
             QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr, wsp = &ws]() {
-                QString path = wsp->pickSaveFile(win, "Export SNR as NumPy",
-                                                            recentDir("npy"), "NumPy files (*.npy)");
-                if (path.isEmpty()) return;
-                updateRecentDir("npy", path);
-                QString e;
-                if (!saveNpy(path, *snr_ptr, e))
-                    QMessageBox::critical(win, "Export failed", e);
-                else
-                    QMessageBox::information(win, "Export complete", "Saved: " + path);
+                saveNpyReport(win, wsp->pickSaveFile(win, "Export SNR as NumPy", recentDir("npy"), kNpyFilter), *snr_ptr);
             });
 
             auto* btn_exp_pdf = new QPushButton("Export Figure…");
             QObject::connect(btn_exp_pdf, &QPushButton::clicked, pw, [win, pw]() { showFigureExportDialog(pw, win); });
 
-            auto* extra = new QWidget;
-            auto* hl = new QHBoxLayout(extra);
-            hl->setContentsMargins(4, 2, 4, 2);
-            hl->addWidget(btn_exp_npy);
-            hl->addWidget(btn_exp_pdf);
-            hl->addStretch();
-
-            ws.setResultToolbar(extra);
+            ws.setResultToolbar(resultBar({btn_exp_npy, btn_exp_pdf, nullptr}));
         });
 }
 
@@ -304,29 +289,13 @@ void runStaticSnr(Workspace& ws) {
 
             auto* btn_exp_npy = new QPushButton("Export .npy…");
             QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr, wsp = &ws]() {
-                QString path = wsp->pickSaveFile(win, "Export static SNR as NumPy",
-                                                            recentDir("npy"), "NumPy files (*.npy)");
-                if (path.isEmpty()) return;
-                updateRecentDir("npy", path);
-                QString e;
-                if (!saveNpy(path, *snr_ptr, e))
-                    QMessageBox::critical(win, "Export failed", e);
-                else
-                    QMessageBox::information(win, "Export complete", "Saved: " + path);
+                saveNpyReport(win, wsp->pickSaveFile(win, "Export static SNR as NumPy", recentDir("npy"), kNpyFilter), *snr_ptr);
             });
 
             auto* btn_exp_pdf = new QPushButton("Export Figure…");
             QObject::connect(btn_exp_pdf, &QPushButton::clicked, pw, [win, pw]() { showFigureExportDialog(pw, win); });
 
-            auto* extra = new QWidget;
-            auto* hl = new QHBoxLayout(extra);
-            hl->setContentsMargins(4, 2, 4, 2);
-            hl->addWidget(lbl_stats);
-            hl->addStretch();
-            hl->addWidget(btn_exp_npy);
-            hl->addWidget(btn_exp_pdf);
-
-            ws.setResultToolbar(extra);
+            ws.setResultToolbar(resultBar({lbl_stats, nullptr, btn_exp_npy, btn_exp_pdf}));
         });
 }
 

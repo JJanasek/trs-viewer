@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -41,7 +42,7 @@ QWidget* makeHeatmapColourSection(QComboBox* scheme, QDoubleSpinBox* vmin,
                                          QDoubleSpinBox* thresh);
 
 QToolButton* makeMenuButton(const QString& text, QWidget* parent,
-                                   std::initializer_list<std::pair<QString, QPushButton*>> items);
+                            const std::vector<std::pair<QString, QPushButton*>>& items);
 
 void layoutHeatmapWindow(QDialog* dlg, HeatmapWidget* heatmap,
                                 const std::vector<QWidget*>& top_rows,
@@ -66,11 +67,30 @@ QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
                                   QWidget* dlg);
 
 // A matrix in the heatmap window (colour, tone, navigate, annotate panel,
-// PNG / .npy export). Used by Load heatmap NPY and the bivariate t-test.
+// PNG / .npy export). Used by Load heatmap NPY, the bivariate t-test and
+// cross-correlation.
 struct MatrixWindowOptions {
     QString title;
     std::function<QString(int row, int col, float v)> hover;
     float threshold = 0.0f;   // > 0: preset the binary-threshold level (off until ticked)
+    ColorScheme scheme = ColorScheme::RdBu;
+    bool abs_value = false;   // start with Abs value ticked
+    // The save-file dialog of the exports (default: movableSaveFileName).
+    std::function<QString(QWidget* parent, const QString& caption, const QString& dir,
+                          const QString& filter)> pick_save;
+
+    // What a caller adds to the window: rows above the top bar, buttons in
+    // it (after Reset View) and entries at the end of its Export menu.
+    struct Extras {
+        std::vector<QWidget*> rows;
+        std::vector<QWidget*> buttons;
+        std::vector<std::pair<QString, QPushButton*>> exports;
+    };
+    std::function<void(QDialog* dlg, HeatmapWidget* heatmap, Extras& extras)> extend;
 };
-void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, int32_t cols,
-                      const MatrixWindowOptions& opt);
+void showMatrixWindow(QWidget* parent, std::shared_ptr<const std::vector<float>> data, int32_t rows,
+                      int32_t cols, const MatrixWindowOptions& opt);
+inline void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, int32_t cols,
+                             const MatrixWindowOptions& opt) {
+    showMatrixWindow(parent, std::make_shared<const std::vector<float>>(std::move(data)), rows, cols, opt);
+}

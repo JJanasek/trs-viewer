@@ -251,12 +251,9 @@ void runSpectralLeakage(Workspace& ws) {
             if (fs_hz > 0.0) {
                 const double df      = fs_hz / static_cast<double>(wlen);
                 const double nyquist = fs_hz / 2.0;
-                double  us = 1.0; QString un = "Hz";
-                if      (nyquist >= 1e9) { us = 1e9; un = "GHz"; }
-                else if (nyquist >= 1e6) { us = 1e6; un = "MHz"; }
-                else if (nyquist >= 1e3) { us = 1e3; un = "kHz"; }
-                pw->setXScale(df / us, 0.0);
-                pw->setAxisLabels(QString("Frequency (%1)").arg(un), "max |t|");
+                const FreqUnit u = freqUnitFor(nyquist);
+                pw->setXScale(df / u.scale, 0.0);
+                pw->setAxisLabels(QString("Frequency (%1)").arg(u.name), "max |t|");
             } else {
                 pw->setAxisLabels("Frequency Bin", "max |t|");
             }

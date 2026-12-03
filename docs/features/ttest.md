@@ -243,6 +243,6 @@ come from the main toolbar, as for any tab.
 - **Style…**: plot title, line width, trace colour, dark/light theme
 - **Export ▾**: figure (PDF / SVG / PNG — see [Figures](figures.md)), copy figure, curve as `.npz`, or curve as TRS
 
-**File → Load Result → t-test Curve (NPY)…** — load a pre-computed 1-D `float32` t-statistic vector.
+**File → Load Result → t-test Curve (NPY)…** — load a pre-computed 1-D `float32` t-statistic vector (`.npy`), or the `.npz` exported above (`tstat.npy` with its `df.npy`). It opens in the same result tab as a computed t-test. Without `df.npy`, **Calc TH…** asks for the two group sizes and approximates ν̂ from them.
 
 ![T-test result and PDF export](../ttest_export.gif)

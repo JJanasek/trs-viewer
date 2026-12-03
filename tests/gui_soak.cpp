@@ -984,6 +984,54 @@ struct GuiTestAccess {
         drv.step([]() { QApplication::processEvents(); return true; });
     }
 
+    // File › Load Result › t-test Curve, from a bare .npy (Calc TH then asks
+    // for the group sizes) and from the .npz the result tab exports (it
+    // brings its df).
+    void loadTTestCurve(const QString& path, bool has_df) {
+        drv.onDialog("Load t-test NPY/NPZ", [path](QDialog* d) {
+            auto* fd = qobject_cast<QFileDialog*>(d);
+            if (!fd) return false;
+            if (auto* name = fd->findChild<QLineEdit*>("fileNameEdit")) name->setText(path);
+            QMetaObject::invokeMethod(fd, "accept", Qt::QueuedConnection);
+            return true;
+        });
+        drv.then([this]() { w.runAnalysis("ttest_load_curve"); });
+        drv.step([this]() { return drv.dialogsAnswered(); });
+        drv.step([this]() { return w.activeDs().is_result && w.activeDs().extra_toolbar; });
+        drv.then([this, path]() {
+            if (!w.activeDs().display_name.contains(QFileInfo(path).fileName()))
+                drv.fail("the curve tab is named " + w.activeDs().display_name);
+        });
+        drv.onDialog("Threshold Calculator", [this, has_df](QDialog* d) {
+            auto spins = d->findChildren<QSpinBox*>();
+            if (spins.size() != 2 || spins[0]->isEnabled() == has_df)
+                drv.fail("Calc TH: group sizes should be editable only without df");
+            d->close();
+            return true;
+        });
+        clickToolbar("Calc TH");
+        drv.step([this]() { return drv.dialogsAnswered(); });
+    }
+
+    void scenarioTtestCurve() {
+        const QDir dir = QFileInfo(file).dir();
+        const QString npy = dir.filePath("curve.npy"), npz = dir.filePath("curve.npz");
+        drv.then([this, npy, npz]() {
+            std::vector<float> t(500);
+            for (size_t i = 0; i < t.size(); i++) t[i] = std::sin(0.05f * static_cast<float>(i)) * 6.0f;
+            std::vector<double> df(t.size(), 180.0);
+            QString err;
+            const std::vector<int64_t> n{static_cast<int64_t>(t.size())};
+            if (!saveNpy(npy, t, err) ||
+                !saveNpz(npz, {{"tstat.npy", buildNpy("<f4", n, t.data(), t.size() * sizeof(float))},
+                               {"df.npy", buildNpy("<f8", n, df.data(), df.size() * sizeof(double))}}, err))
+                drv.fail("writing the curves: " + err);
+        });
+        loadTTestCurve(npy, false);
+        loadTTestCurve(npz, true);
+        closeResultTabs();
+    }
+
     // The calculations, stored shifts and exported samples must describe the
     // same trace IDs even if the configuration is edited between actions.
     void scenarioAlignmentExport() {
@@ -1492,6 +1540,7 @@ int main(int argc, char** argv) {
             else if (scenario == "cpa_top_curves") t.scenarioCpaTopCurves();
             else if (scenario == "plot_whole_trace") t.scenarioPlotWholeTrace();
             else if (scenario == "export_npz")   t.scenarioExportNpz();
+            else if (scenario == "ttest_curve")  t.scenarioTtestCurve();
             else if (scenario == "alignment_export") t.scenarioAlignmentExport();
             else if (scenario == "npy_labels")   t.scenarioNpyLabels();
             else if (scenario == "combined_npy") t.scenarioCombinedNpy();

@@ -536,9 +536,7 @@ void runXCorr(Workspace& ws) {
     auto showResultWindow = [=](XCorrResult result_in, const QString& extra_title) {
     auto result_ptr = std::make_shared<XCorrResult>(std::move(result_in));
 
-    auto* dlg = new QDialog(win);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-
+    MatrixWindowOptions opt;
     QString method_str = result_ptr->method == XCorrMethod::MPCleaned      ? "MP-Cleaned"
                        : result_ptr->method == XCorrMethod::DualMatrix      ? "Dual Matrix"
                        : result_ptr->method == XCorrMethod::TwoWindow       ? "Two-Window"
@@ -560,161 +558,29 @@ void runXCorr(Workspace& ws) {
             title += QString("×%1").arg(result_ptr->mp_threshold_scale, 0, 'f', 2);
         title += QString("  signal=%1").arg(result_ptr->n_signal);
     }
-    dlg->setWindowTitle(title);
-    dlg->resize(820, 760);
-
-    auto* heatmap = new HeatmapWidget(dlg);
-    heatmap->setMatrix(result_ptr->matrix, result_ptr->rows, result_ptr->cols);
-
-    // Controls row
-    auto* lbl_hover   = new QLabel("Hover over matrix to inspect values");
-    lbl_hover->setTextInteractionFlags(Qt::TextSelectableByMouse);
-
-    auto* lbl_vmin    = new QLabel("Color min:");
-    auto* lbl_vmax    = new QLabel("Color max:");
-    auto* sp_vmin     = new QDoubleSpinBox;
-    auto* sp_vmax     = new QDoubleSpinBox;
-    sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setValue(-1.0);
-    sp_vmax->setRange(-1e9, 1e9); sp_vmax->setDecimals(4); sp_vmax->setValue( 1.0);
-    sp_vmin->setSingleStep(0.1);
-    sp_vmax->setSingleStep(0.1);
-
-    auto* btn_reset_view     = new QPushButton("Reset View");
-    auto* btn_exp_png        = new QPushButton("Export PNG…");
-    auto* btn_exp_npy        = new QPushButton("Export matrix .npy…");
-    auto* btn_show_traces    = new QPushButton("Show corr traces…");
-    auto* btn_exp_corr_trs   = new QPushButton("Export corr traces .trs…");
-
-    // Compute actual data range for sensible default colour bounds
-    {
-        float dmin =  1e38f, dmax = -1e38f;
-        for (float v : result_ptr->matrix) {
-            if (v < dmin) dmin = v;
-            if (v > dmax) dmax = v;
-        }
-        float abs_max = std::max(std::abs(dmin), std::abs(dmax));
-        sp_vmin->setValue(static_cast<double>(-abs_max));
-        sp_vmax->setValue(static_cast<double>( abs_max));
-        heatmap->setColorRange(-abs_max, abs_max);
+    opt.title = title;
+    opt.pick_save = [wsp](QWidget* p, const QString& c, const QString& d, const QString& f) {
+        return wsp->pickSaveFile(p, c, d, f);
+    };
+    // Two-Window / Template Match: the Lukasz colormap (black → neon green)
+    // on |NCC|, for the template-match look.
+    if (result_ptr->method == XCorrMethod::TwoWindow || result_ptr->method == XCorrMethod::TemplateMatch) {
+        opt.scheme    = ColorScheme::Lukasz;
+        opt.abs_value = true;
     }
-
-    QObject::connect(sp_vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(v), static_cast<float>(sp_vmax->value()));
-    });
-    QObject::connect(sp_vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(sp_vmin->value()), static_cast<float>(v));
-    });
-    QObject::connect(btn_reset_view, &QPushButton::clicked, heatmap, &HeatmapWidget::resetView);
-
-    QObject::connect(heatmap, &HeatmapWidget::hoverInfo, dlg, [lbl_hover, result_ptr](int s1, int s2, float val) {
+    opt.hover = [result_ptr](int s1, int s2, float val) {
         if (result_ptr->method == XCorrMethod::TemplateMatch) {
             int64_t abs_sample = result_ptr->tm_search_first_sample
                                + static_cast<int64_t>(s2) * result_ptr->tm_lag_stride;
-            lbl_hover->setText(
-                QString("Trace %1  lag %2 (sample %3)  NCC = %4")
-                    .arg(tmRowTrace(*result_ptr, s1))
-                    .arg(s2).arg(abs_sample)
-                    .arg(static_cast<double>(val), 0, 'g', 6));
-        } else {
-            lbl_hover->setText(
-                QString("C[%1, %2] = %3").arg(s1).arg(s2)
-                    .arg(static_cast<double>(val), 0, 'g', 6));
+            return QString("Trace %1  lag %2 (sample %3)  NCC = %4")
+                .arg(tmRowTrace(*result_ptr, s1)).arg(s2).arg(abs_sample)
+                .arg(static_cast<double>(val), 0, 'g', 6);
         }
-    });
-
-    // Processing controls
-    auto* lbl_scheme2   = new QLabel("Color scheme:");
-    auto* combo_scheme2 = new QComboBox;
-    combo_scheme2->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma", "Lukasz"});
-    QObject::connect(combo_scheme2, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
-        heatmap->setColorScheme(static_cast<ColorScheme>(idx));
-    });
-
-    auto* lbl_sigma2  = new QLabel("Gaussian σ:");
-    auto* sp_sigma2   = new QDoubleSpinBox;
-    sp_sigma2->setRange(0.0, 50.0); sp_sigma2->setDecimals(1); sp_sigma2->setSingleStep(0.5);
-    sp_sigma2->setValue(0.0); sp_sigma2->setSpecialValueText("off");
-    QObject::connect(sp_sigma2, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setGaussianSigma(static_cast<float>(v));
-    });
-
-    auto* chk_abs2   = new QCheckBox("Abs value");
-
-    // A magnitude map wants a sequential colormap, a signed one a diverging
-    // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
-    // picked something else.
-    QObject::connect(chk_abs2, &QCheckBox::toggled, combo_scheme2, [combo_scheme2](bool on) {
-        if (on && combo_scheme2->currentIndex() == 0)       combo_scheme2->setCurrentIndex(3);
-        else if (!on && combo_scheme2->currentIndex() == 3) combo_scheme2->setCurrentIndex(0);
-    });
-    QObject::connect(chk_abs2, &QCheckBox::toggled, [=](bool on) {
-        heatmap->setAbsValue(on);
-        if (on) {
-            sp_vmin->setValue(0.0);
-            heatmap->setColorRange(0.0f, static_cast<float>(sp_vmax->value()));
-        } else {
-            double vm = sp_vmax->value();
-            sp_vmin->setValue(-vm);
-            heatmap->setColorRange(static_cast<float>(-vm), static_cast<float>(vm));
-        }
-    });
-
-    // Two-Window / Template Match: default to Lukasz colormap + abs value for
-    // template-match look
-    if (result_ptr->method == XCorrMethod::TwoWindow ||
-        result_ptr->method == XCorrMethod::TemplateMatch) {
-        combo_scheme2->setCurrentIndex(5);  // Lukasz (black → neon green)
-        chk_abs2->setChecked(true);         // abs: collapses to [0,1], snaps vmin→0
-    }
-
-    auto* lbl_gamma2 = new QLabel("Power γ:");
-    auto* sp_gamma2  = new QDoubleSpinBox;
-    sp_gamma2->setRange(1.0, 10.0); sp_gamma2->setDecimals(2); sp_gamma2->setSingleStep(0.1);
-    sp_gamma2->setValue(1.0); sp_gamma2->setSpecialValueText("off");
-    QObject::connect(sp_gamma2, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setPowerGamma(static_cast<float>(v));
-    });
-
-    auto* chk_thresh2 = new QCheckBox("Binary threshold |v|≥");
-    auto* sp_thresh2  = new QDoubleSpinBox;
-    sp_thresh2->setRange(0.0, 1e9); sp_thresh2->setDecimals(4);
-    sp_thresh2->setSingleStep(0.05); sp_thresh2->setValue(0.5);
-    sp_thresh2->setEnabled(false);
-    QObject::connect(chk_thresh2, &QCheckBox::toggled, [=](bool on) {
-        sp_thresh2->setEnabled(on);
-        heatmap->setBinaryThreshold(on, static_cast<float>(sp_thresh2->value()));
-    });
-    QObject::connect(sp_thresh2, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        if (chk_thresh2->isChecked())
-            heatmap->setBinaryThreshold(true, static_cast<float>(v));
-    });
-
-    QDoubleSpinBox* sp_clip_pct2 = nullptr;
-    auto* btn_autoclip2 = makeAutoClipRow(heatmap, sp_vmin, sp_vmax, &sp_clip_pct2);
-
-    QObject::connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString path = wsp->pickSaveFile(dlg, "Export heatmap as PNG",
-                                                    recentDir("export"), "PNG images (*.png)");
-        if (path.isEmpty()) return;
-        updateRecentDir("export", path);
-        if (!heatmap->exportPng(path))
-            QMessageBox::critical(dlg, "Export failed", "Could not write:\n" + path);
-        else
-            QMessageBox::information(dlg, "Saved", "Saved: " + path);
-    });
-
-    QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString path = wsp->pickSaveFile(dlg, "Export matrix as NumPy",
-                                                    recentDir("npy"), "NumPy files (*.npy)");
-        if (path.isEmpty()) return;
-        updateRecentDir("npy", path);
-        QString err;
-        if (!saveNpy(path, "<f4", {result_ptr->rows, result_ptr->cols}, result_ptr->matrix.data(),
-                     static_cast<size_t>(result_ptr->rows) * static_cast<size_t>(result_ptr->cols) * sizeof(float), err)) {
-            QMessageBox::critical(dlg, "Export failed", err); return;
-        }
-        QMessageBox::information(dlg, "Saved", "Saved: " + path);
-    });
+        return QString("C[%1, %2] = %3").arg(s1).arg(s2).arg(static_cast<double>(val), 0, 'g', 6);
+    };
+    opt.extend = [=](QDialog* dlg, HeatmapWidget*, MatrixWindowOptions::Extras& extras) {
+    auto* btn_show_traces  = new QPushButton("Show corr traces…");
+    auto* btn_exp_corr_trs = new QPushButton("Export corr traces .trs…");
 
     // ── Show correlation traces in a PlotWidget ───────────────────────────
     QObject::connect(btn_show_traces, &QPushButton::clicked, dlg, [=]() {
@@ -798,18 +664,6 @@ void runXCorr(Workspace& ws) {
         }
         QMessageBox::information(dlg, "Saved", "Saved: " + path);
     });
-
-    auto* ctrl = new QWidget(dlg);
-    auto* ctrl_l = new QHBoxLayout(ctrl);
-    ctrl_l->setContentsMargins(4, 2, 4, 2);
-    ctrl_l->addWidget(lbl_hover, 1);
-    ctrl_l->addWidget(btn_reset_view);
-    ctrl_l->addWidget(btn_show_traces);
-    ctrl_l->addWidget(makeMenuButton("Export", dlg, {
-        {"PNG image…",                 btn_exp_png},
-        {"Matrix as .npy…",            btn_exp_npy},
-        {"Correlation traces as .trs…", btn_exp_corr_trs}}));
-    delete lbl_vmin; delete lbl_vmax; delete lbl_scheme2; delete lbl_sigma2; delete lbl_gamma2;
 
     // Info bar (λ+, n_signal for MP-Cleaned)
     QWidget* info_bar = nullptr;
@@ -923,20 +777,13 @@ void runXCorr(Workspace& ws) {
         pl->addStretch();
     }
 
-    layoutHeatmapWindow(dlg, heatmap, {info_bar, peak_row, ctrl}, ctrl_l, {
-        panelSection("Colour", makeHeatmapColourSection(combo_scheme2, sp_vmin, sp_vmax,
-                                                        btn_autoclip2, chk_abs2, sp_sigma2,
-                                                        sp_gamma2, chk_thresh2, sp_thresh2)),
-        panelSection("Tone", makeHeatmapToneRow(heatmap, combo_scheme2, sp_sigma2, chk_abs2,
-                                                sp_gamma2, chk_thresh2, sp_thresh2,
-                                                sp_vmin, sp_vmax, sp_clip_pct2)),
-        panelSection("Navigate", makeHeatmapNavRow(heatmap, result_ptr->rows,
-                                                   result_ptr->cols, dlg)),
-        panelSection("Annotate", makeHeatmapAnnotateRow(heatmap, result_ptr->rows,
-                                                        result_ptr->cols, dlg)),
-    });
 
-    dlg->show();
+    extras.rows    = {info_bar, peak_row};
+    extras.buttons = {btn_show_traces};
+    extras.exports = {{"Correlation traces as .trs…", btn_exp_corr_trs}};
+    };
+    showMatrixWindow(win, std::shared_ptr<const std::vector<float>>(result_ptr, &result_ptr->matrix),
+                     result_ptr->rows, result_ptr->cols, opt);
     };
 
     // ---- Computation ----

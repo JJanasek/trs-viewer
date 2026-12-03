@@ -34,6 +34,15 @@
 inline const double kRateUnitMul[4] = {1.0, 1e3, 1e6, 1e9};
 inline const char*  kRateUnitName[4] = {"Hz", "kHz", "MHz", "GHz"};
 
+// One unit for a whole frequency axis that reaches `top_hz`, so the ticks
+// don't mix prefixes ("12.3k" next to "450").
+struct FreqUnit { double scale; const char* name; };
+inline FreqUnit freqUnitFor(double top_hz) {
+    for (int i = 3; i > 0; i--)
+        if (top_hz >= kRateUnitMul[i]) return {kRateUnitMul[i], kRateUnitName[i]};
+    return {1.0, "Hz"};
+}
+
 struct RateEntry {
     QDoubleSpinBox* spin = nullptr;
     QComboBox*      unit = nullptr;
@@ -58,7 +67,9 @@ inline double fileSampleRateHz(const TrsHeader& h) {
                ? 1.0 / static_cast<double>(h.scale_x) : 0.0;
 }
 
-inline RateEntry addSampleRateRow(QFormLayout* fl, const TrsHeader& h) {
+// `no_rate_hint`: what to tell the user when the file has no sample rate.
+inline RateEntry addSampleRateRow(QFormLayout* fl, const TrsHeader& h,
+                                  const QString& no_rate_hint = QString()) {
     RateEntry re;
     re.file_rate_hz = fileSampleRateHz(h);
 
@@ -82,6 +93,7 @@ inline RateEntry addSampleRateRow(QFormLayout* fl, const TrsHeader& h) {
         re.file_rate_hz > 0.0
             ? QString("File metadata implies %1 samples/sec — leave at 0 to use it.")
                   .arg(re.file_rate_hz, 0, 'g', 6)
+            : !no_rate_hint.isEmpty() ? no_rate_hint
             : QString("This file carries no sample rate. Set one here to enter "
                        "frequencies in Hz; otherwise use × Nyquist."));
     hint->setWordWrap(true);

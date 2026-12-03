@@ -489,45 +489,13 @@ void runFft(Workspace& ws) {
     cmb_output->setCurrentIndex(1);  // default: dB — lines and floor both readable
     fl->addRow("Output:", cmb_output);
 
-    // Sample rate override — the frequency axis is normally derived from the
-    // file's own scale_x (seconds/sample) TLV field, but plenty of TRS files
-    // (and every openNpy()/openFromArray() dataset) simply don't carry it, in
-    // which case scale_x sits at its default of 1.0f and the axis falls back
-    // to plain bin indices with no way to know the real sample rate. This
-    // lets you supply one by hand instead of being stuck with bin indices.
-    const bool file_has_freq_axis = (h.scale_x > 0.0f && h.scale_x < 1.0f);
-    QString file_rate_hint = file_has_freq_axis
-        ? QString("File metadata implies %1 samples/sec.")
-              .arg(1.0 / static_cast<double>(h.scale_x), 0, 'g', 6)
-        : QString("This file has no usable sample-rate metadata — the "
-                   "frequency axis shows plain bin indices unless you set "
-                   "a rate below.");
-    auto* sp_rate = new QDoubleSpinBox;
-    sp_rate->setRange(0.0, 1e7);
-    sp_rate->setDecimals(3);
-    sp_rate->setValue(0.0);
-    sp_rate->setSpecialValueText("Use file metadata");
-    auto* cmb_rate_unit = new QComboBox;
-    cmb_rate_unit->addItem("Hz");
-    cmb_rate_unit->addItem("kHz");
-    cmb_rate_unit->addItem("MHz");
-    cmb_rate_unit->addItem("GHz");
-    cmb_rate_unit->setCurrentIndex(2);  // MHz — typical SCA capture range
-    sp_rate->setToolTip(
-        "Only needed when the file's own sample-rate metadata (below) is "
-        "missing or wrong — leave at 0 to keep using it. When set above 0, "
-        "this overrides it for the frequency axis only (doesn't change the "
-        "FFT itself).");
-    auto* rate_row = new QWidget;
-    auto* rate_hl  = new QHBoxLayout(rate_row);
-    rate_hl->setContentsMargins(0, 0, 0, 0);
-    rate_hl->addWidget(sp_rate);
-    rate_hl->addWidget(cmb_rate_unit);
-    fl->addRow("Sample rate override:", rate_row);
-    auto* lbl_rate_hint = new QLabel(file_rate_hint);
-    lbl_rate_hint->setWordWrap(true);
-    lbl_rate_hint->setStyleSheet(themeHintStyle());
-    fl->addRow("", lbl_rate_hint);
+    // Sample rate: the frequency axis comes from the file's scale_x, but
+    // plenty of TRS files (and every .npy) don't carry one, and the axis then
+    // shows bin indices. A rate typed here wins over the file's, for the axis
+    // only (the FFT itself doesn't change).
+    const RateEntry rate = addSampleRateRow(fl, h,
+        "This file has no usable sample-rate metadata — the frequency axis shows "
+        "plain bin indices unless you set a rate here.");
 
     auto* chk_pad = new QCheckBox("Zero-pad to next power of 2");
     chk_pad->setToolTip(
@@ -613,18 +581,7 @@ void runFft(Workspace& ws) {
         info->fft_in_n = pad_pow2 ? nextPow2(info->win_n) : info->win_n;
         const int64_t fft_out_n = info->fft_in_n / 2 + 1;
 
-        // Sample rate: the override spinbox (if set > 0) wins over the
-        // file's own scale_x metadata — see the comment where sp_rate is
-        // built for why an override exists at all.
-        static const double kRateUnitMul[4] = {1.0, 1e3, 1e6, 1e9};
-        double rate_override_hz = 0.0;
-        if (sp_rate->value() > 0.0) {
-            int ui = cmb_rate_unit->currentIndex();
-            rate_override_hz = sp_rate->value() * kRateUnitMul[(ui >= 0 && ui < 4) ? ui : 0];
-        }
-        info->fs_hz = (rate_override_hz > 0.0)
-            ? rate_override_hz
-            : (file_has_freq_axis ? 1.0 / static_cast<double>(h.scale_x) : 0.0);
+        info->fs_hz = rate.effectiveHz();
         if (info->fs_hz > 0.0) {
             const double df      = info->fs_hz / static_cast<double>(info->fft_in_n); // Hz per bin
             const double nyquist = info->fs_hz / 2.0;
@@ -633,12 +590,9 @@ void runFft(Workspace& ws) {
             // per-tick k/M/G formatter pick a different prefix for every
             // tick — a mix of "12.3k" and "450" on one axis reads as
             // inconsistent units.
-            double unit_scale = 1.0;
-            info->x_unit = "Hz";
-            if      (nyquist >= 1e9) { unit_scale = 1e9; info->x_unit = "GHz"; }
-            else if (nyquist >= 1e6) { unit_scale = 1e6; info->x_unit = "MHz"; }
-            else if (nyquist >= 1e3) { unit_scale = 1e3; info->x_unit = "kHz"; }
-            info->x_per_bin = df / unit_scale;
+            const FreqUnit u = freqUnitFor(nyquist);
+            info->x_unit    = u.name;
+            info->x_per_bin = df / u.scale;
             info->x_label   = QString("Frequency (%1)").arg(info->x_unit);
         } else {
             info->x_label = "Frequency Bin";
@@ -813,15 +767,8 @@ void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info) {
     auto spec = info->spectrum;
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [wsp, win, spec]() {
-        QString path = wsp->pickSaveFile(win, "Export FFT spectrum as NumPy",
-                                                    recentDir("npy"), "NumPy files (*.npy)");
-        if (path.isEmpty()) return;
-        updateRecentDir("npy", path);
-        QString e;
-        if (!saveNpy(path, *spec, e))
-            QMessageBox::critical(win, "Export failed", e);
-        else
-            QMessageBox::information(win, "Export complete", "Saved: " + path);
+        saveNpyReport(win, wsp->pickSaveFile(win, "Export FFT spectrum as NumPy", recentDir("npy"), kNpyFilter),
+                      *spec);
     });
 
     auto* btn_exp_pdf = new QPushButton("Export Figure…");
@@ -851,15 +798,7 @@ void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info) {
                            "the inverse FFT without them, or remove them from every trace.");
     QObject::connect(btn_remove, &QPushButton::clicked, pw, [=]() { showRemoveFrequenciesDialog(*wsp, pw, info); });
 
-    auto* extra = new QWidget;
-    auto* hl = new QHBoxLayout(extra);
-    hl->setContentsMargins(4, 2, 4, 2);
-    hl->addWidget(btn_lines);
-    hl->addWidget(btn_remove);
-    hl->addWidget(btn_exp_npy);
-    hl->addWidget(btn_exp_pdf);
-    hl->addStretch();
-    wsp->setResultToolbar(extra);
+    wsp->setResultToolbar(resultBar({btn_lines, btn_remove, btn_exp_npy, btn_exp_pdf, nullptr}));
 }
 
 void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<const FftResultInfo> info) {

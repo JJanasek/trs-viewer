@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <utility>
@@ -55,6 +56,38 @@ inline QString recentDir(const QString& key) {
 inline void updateRecentDir(const QString& key, const QString& file_path) {
     QSettings("trs-viewer", "trs-viewer")
         .setValue("recentDir/" + key, QFileInfo(file_path).absolutePath());
+}
+
+inline const QString kNpyFilter = QStringLiteral("NumPy files (*.npy)");
+
+// Writes a float32 array of `shape` to `path`, picked in a save dialog (empty
+// = cancelled, nothing happens), and tells the user how it went.
+inline void saveNpyReport(QWidget* parent, const QString& path, const std::vector<int64_t>& shape,
+                          const float* data) {
+    if (path.isEmpty()) return;
+    updateRecentDir("npy", path);
+    size_t n = 1;
+    for (int64_t d : shape) n *= static_cast<size_t>(d);
+    QString err;
+    if (!saveNpy(path, "<f4", shape, data, n * sizeof(float), err))
+        QMessageBox::critical(parent, "Export failed", err);
+    else
+        QMessageBox::information(parent, "Saved", "Saved: " + path);
+}
+inline void saveNpyReport(QWidget* parent, const QString& path, const std::vector<float>& v) {
+    saveNpyReport(parent, path, {static_cast<int64_t>(v.size())}, v.data());
+}
+
+// A row of widgets for Workspace::setResultToolbar; a nullptr is a stretch.
+inline QWidget* resultBar(std::initializer_list<QWidget*> items) {
+    auto* bar = new QWidget;
+    auto* hl  = new QHBoxLayout(bar);
+    hl->setContentsMargins(4, 2, 4, 2);
+    for (QWidget* w : items) {
+        if (w) hl->addWidget(w);
+        else   hl->addStretch();
+    }
+    return bar;
 }
 
 // ---------------------------------------------------------------------------

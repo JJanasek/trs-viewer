@@ -1,6 +1,7 @@
 // The t-test's result views: see ttest_results_gui.h.
 
 #include "align.h"
+#include "analysis_registry.h"
 #include "bit_scan.h"
 #include "chain.h"
 #include "dcor.h"
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <numeric>
 
 // ---------------------------------------------------------------------------
@@ -460,8 +462,8 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
     auto tstat_ptr  = std::make_shared<std::vector<float>>(std::move(tstat));
     auto current_ptr = std::make_shared<std::vector<float>>(*tstat_ptr);
     auto df_orig    = std::make_shared<std::vector<double>>();
-    if (df_override) *df_orig = *df_override;
-    else             acc_ptr->computeWelchDf(*df_orig);
+    if (df_override)  *df_orig = *df_override;
+    else if (acc_ptr) acc_ptr->computeWelchDf(*df_orig);
     auto current_df = std::make_shared<std::vector<double>>(*df_orig);
 
     const QString value_label = !value_label_override.isEmpty() ? value_label_override
@@ -484,6 +486,7 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
             .arg(QLocale().toString(static_cast<qlonglong>(n0)))
             .arg(QLocale().toString(static_cast<qlonglong>(n1))));
     lbl_groups->setTextFormat(Qt::RichText);
+    lbl_groups->setVisible(n0 + n1 > 0);   // a loaded curve doesn't know its groups
 
     auto* lbl_thr  = new QLabel("Threshold ±:");
     auto* spin_thr = new QDoubleSpinBox;
@@ -549,53 +552,59 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
         sp_alpha->setValue(0.001);      sp_alpha->setSingleStep(0.01);
 
         int64_t n_L = static_cast<int64_t>(tstat_ptr->size());
-        auto* lbl_nL  = new QLabel(QString::number(n_L));
-        auto* lbl_nA  = new QLabel(QString::number(n0));
-        auto* lbl_nB  = new QLabel(QString::number(n1));
-
         auto* lbl_ath = new QLabel;
         auto* lbl_nu  = new QLabel;
         auto* lbl_th  = new QLabel;
         lbl_th->setTextFormat(Qt::RichText);
 
-        // Compute median Welch df from the accumulator (data-driven); a
-        // result without one (distance correlation) brings its own df.
-        std::vector<double> df_vec;
-        if (acc_ptr) acc_ptr->computeWelchDf(df_vec);
-        else         df_vec = *df_orig;
-        std::vector<double> df_sorted = df_vec;
+        // The median Welch df of the result (from the accumulator, or the
+        // one the result brought). Without one — a curve loaded without
+        // df.npy — the group sizes are asked for and ν approximated from
+        // them as if both groups had the same variance.
+        std::vector<double> df_sorted;
+        if (acc_ptr) acc_ptr->computeWelchDf(df_sorted);
+        else         df_sorted = *df_orig;
         std::sort(df_sorted.begin(), df_sorted.end());
-        double median_nu = df_sorted.empty()
-            ? static_cast<double>(n0 + n1 - 2)
-            : df_sorted[df_sorted.size() / 2];
-
+        const bool have_df = !df_sorted.empty();
+        const double median_nu = have_df ? df_sorted[df_sorted.size() / 2] : 0.0;
+        auto* sp_nA = new QSpinBox; sp_nA->setRange(2, 1000000000); sp_nA->setValue(n0 >= 2 ? int(n0) : 100);
+        auto* sp_nB = new QSpinBox; sp_nB->setRange(2, 1000000000); sp_nB->setValue(n1 >= 2 ? int(n1) : 100);
+        sp_nA->setEnabled(!have_df);
+        sp_nB->setEnabled(!have_df);
+        auto nu = [=]() {
+            if (have_df) return median_nu;
+            const double a = sp_nA->value(), b = sp_nB->value();
+            const double num = (1.0 / a + 1.0 / b) * (1.0 / a + 1.0 / b);
+            const double den = 1.0 / (a * a * (a - 1.0)) + 1.0 / (b * b * (b - 1.0));
+            return den > 0.0 ? num / den : a + b - 2.0;
+        };
+        auto threshold = [=]() {
+            const double a_th = 1.0 - std::pow(1.0 - sp_alpha->value(), 1.0 / static_cast<double>(n_L));
+            return std::make_pair(a_th, invTCdf(1.0 - a_th / 2.0, nu()));
+        };
         auto recalc = [=]() {
-            double a    = sp_alpha->value();
-            double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-            double th   = invTCdf(1.0 - a_th / 2.0, median_nu);
+            const auto [a_th, th] = threshold();
             lbl_ath->setText(QString::number(a_th, 'g', 4));
-            lbl_nu ->setText(QString::number(median_nu, 'f', 1));
+            lbl_nu ->setText(QString::number(nu(), 'f', 1));
             lbl_th ->setText(QString("<b>%1</b>").arg(th, 0, 'f', 4));
         };
-        QObject::connect(sp_alpha, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                cd, [=](double) { recalc(); });
+        QObject::connect(sp_alpha, QOverload<double>::of(&QDoubleSpinBox::valueChanged), cd, [=](double) { recalc(); });
+        QObject::connect(sp_nA, QOverload<int>::of(&QSpinBox::valueChanged), cd, [=](int) { recalc(); });
+        QObject::connect(sp_nB, QOverload<int>::of(&QSpinBox::valueChanged), cd, [=](int) { recalc(); });
         recalc();
 
         auto* bb = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close);
-        QObject::connect(bb->button(QDialogButtonBox::Apply), &QPushButton::clicked, cd, [=]() {
-            double a    = sp_alpha->value();
-            double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-            spin_thr->setValue(invTCdf(1.0 - a_th / 2.0, median_nu));
-        });
+        QObject::connect(bb->button(QDialogButtonBox::Apply), &QPushButton::clicked, cd,
+                         [=]() { spin_thr->setValue(threshold().second); });
         QObject::connect(bb, &QDialogButtonBox::rejected, cd, &QDialog::close);
 
         fl->addRow("Significance level α:", sp_alpha);
-        fl->addRow("Trace length n_L:",      lbl_nL);
-        fl->addRow("Group A  n_A:",           lbl_nA);
-        fl->addRow("Group B  n_B:",           lbl_nB);
+        fl->addRow("Trace length n_L:",      new QLabel(QString::number(n_L)));
+        fl->addRow("Group A  n_A:",           sp_nA);
+        fl->addRow("Group B  n_B:",           sp_nB);
         fl->addRow(new QLabel);
         fl->addRow("Šidák α_TH:",              lbl_ath);
-        fl->addRow("Median Welch ν̂:",         lbl_nu);
+        fl->addRow(have_df ? "Median Welch ν̂:" : "Approx. Welch ν̂:", lbl_nu);
         fl->addRow("Threshold TH:",           lbl_th);
         fl->addRow(bb);
         cd->show();
@@ -962,3 +971,51 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
     vl->addLayout(btns);
     dlg->show();
 }
+
+// ---------------------------------------------------------------------------
+// File › Load Result › t-test Curve: a t-statistic saved as .npy (1-D float)
+// or as the .npz the result tab exports (tstat.npy, df.npy), shown in the
+// same result tab as a computed t-test.
+// ---------------------------------------------------------------------------
+namespace {
+void loadTTestCurve(Workspace& ws) {
+    QWidget* const win = ws.window();
+    const QString path = ws.pickOpenFile(win, "Load t-test NPY/NPZ", recentDir("npy"),
+                                         "NumPy files (*.npy *.npz);;All files (*)");
+    if (path.isEmpty()) return;
+    updateRecentDir("npy", path);
+
+    std::vector<float> tstat;
+    std::vector<double> df;
+    std::vector<int64_t> shape;
+    QString err;
+    bool ok;
+    if (path.endsWith(".npz", Qt::CaseInsensitive)) {
+        std::map<std::string, std::vector<uint8_t>> entries;
+        ok = loadNpz(path, entries, err);
+        auto it = entries.find("tstat.npy");
+        if (ok && it == entries.end()) { ok = false; err = "NPZ does not contain 'tstat.npy'."; }
+        if (ok) ok = parseNpyBytes(it->second, tstat, shape, err);
+        auto it_df = entries.find("df.npy");
+        NpyArray a;
+        QString df_err;
+        if (ok && it_df != entries.end() && parseNpyArray(it_df->second, a, df_err))
+            for (int64_t i = 0; i < npyElementCount(a); i++) df.push_back(npyElementAsDouble(a, i));
+    } else {
+        ok = loadNpyFile(path, tstat, shape, err);
+    }
+    if (ok && shape.size() != 1) { ok = false; err = QString("Expected a 1-D array, got %1-D.").arg(shape.size()); }
+    if (!ok) { QMessageBox::critical(win, "Load failed", err); return; }
+
+    const QString title = QString("T-test — %1 samples — %2").arg(tstat.size()).arg(QFileInfo(path).fileName());
+    buildTTestResultTab(ws, nullptr, std::move(tstat), 0, 0, 0, false, &df, {}, title);
+}
+
+const RegisterAnalysis reg_load_curve([] {
+    AnalysisInfo a;
+    a.id     = "ttest_load_curve";
+    a.listed = false;   // File › Load Result
+    a.run    = loadTTestCurve;
+    return a;
+}());
+}  // namespace

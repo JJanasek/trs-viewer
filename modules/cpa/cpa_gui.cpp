@@ -339,7 +339,7 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
 
     // Buttons
     auto* btn_show_key = new QPushButton("Show corr traces...");
-    auto* btn_exp_npy  = new QPushButton("Export .npy...");
+    auto* btn_exp_npy  = new QPushButton("Export .npy…");
     auto* btn_close    = new QPushButton("Close");
     btn_show_key->setVisible(all_curves);   // the plot already is these, otherwise
     btn_exp_npy->setToolTip(all_curves
@@ -413,13 +413,8 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
 
     // Export .npy
     QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [wsp, win, result_ptr, n_rows, NS]() {
-        QString path = wsp->pickSaveFile(win, "Export CPA result", recentDir("npy"), "NumPy (*.npy)");
-        if (path.isEmpty()) return;
-        updateRecentDir("npy", path);
-        QString err;
-        if (!saveNpy(path, "<f4", {n_rows, NS}, result_ptr->corr.data(),
-                     result_ptr->corr.size() * sizeof(float), err))
-            QMessageBox::critical(win, "Export CPA result", err);
+        saveNpyReport(win, wsp->pickSaveFile(win, "Export CPA result", recentDir("npy"), kNpyFilter),
+                      {n_rows, NS}, result_ptr->corr.data());
     });
 
     QObject::connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);

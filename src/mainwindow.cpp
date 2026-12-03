@@ -400,22 +400,32 @@ MainWindow::MainWindow(QWidget* parent)
     FlowLayout* toolbar_l = new FlowLayout(toolbar, /*margin=*/0, /*h_spacing=*/4, /*v_spacing=*/2);
     toolbar_l->setContentsMargins(4, 2, 4, 2);
 
+    // A toolbar button, added in order. Zoom and amplitude are icon-only
+    // (with tooltips) so the toolbar fits one row at common widths.
+    auto toolBtn = [toolbar_l](const QString& text, const char* icon, const QString& tip,
+                               bool checkable = false) {
+        auto* b = new QPushButton(text);
+        setThemedIcon(b, icon);
+        b->setToolTip(tip);
+        b->setCheckable(checkable);
+        toolbar_l->addWidget(b);
+        return b;
+    };
+    auto separator = [toolbar_l]() {
+        auto* sep = new QFrame;
+        sep->setFrameShape(QFrame::VLine);
+        toolbar_l->addWidget(sep);
+    };
+
     // Mode buttons (checkable, exclusive)
-    btn_mode_pan_      = new QPushButton("Pan");
-    btn_mode_measure_  = new QPushButton("Measure");
-    btn_mode_box_zoom_ = new QPushButton("Box Zoom");
-    btn_mode_align_    = new QPushButton("Drag-shift");
-    btn_mode_pan_->setCheckable(true);
-    btn_mode_measure_->setCheckable(true);
-    btn_mode_box_zoom_->setCheckable(true);
-    btn_mode_align_->setCheckable(true);
+    btn_mode_pan_      = toolBtn("Pan", "pan", "Drag to pan, scroll wheel to zoom", true);
+    btn_mode_measure_  = toolBtn("Measure", "measure", "Click two points to measure distance (P)", true);
+    btn_mode_box_zoom_ = toolBtn("Box Zoom", "box-zoom", "Drag to select a region and zoom into it (Z)", true);
+    btn_mode_align_    = toolBtn("Drag-shift", "drag-shift",
+                                 "Drag a trace left/right to shift it by hand — this changes "
+                                 "the alignment (undo with Ctrl+Z). For automatic alignment "
+                                 "use Process › Align Traces.", true);
     btn_mode_pan_->setChecked(true);
-    btn_mode_pan_->setToolTip("Drag to pan, scroll wheel to zoom");
-    btn_mode_measure_->setToolTip("Click two points to measure distance (P)");
-    btn_mode_box_zoom_->setToolTip("Drag to select a region and zoom into it (Z)");
-    btn_mode_align_->setToolTip("Drag a trace left/right to shift it by hand — this changes "
-                                "the alignment (undo with Ctrl+Z). For automatic alignment "
-                                "use Process › Align Traces.");
 
     mode_group_ = new QButtonGroup(this);
     mode_group_->addButton(btn_mode_pan_,      0);
@@ -435,85 +445,36 @@ MainWindow::MainWindow(QWidget* parent)
 
     // Stacked view: draw each trace in its own non-overlapping lane instead
     // of overlaying them all. Independent of the interaction mode above.
-    btn_stack_ = new QPushButton("Stack");
-    btn_stack_->setCheckable(true);
-    btn_stack_->setToolTip("Draw each trace in its own lane instead of overlapping it with the others");
-    connect(btn_stack_, &QPushButton::toggled, this, [this](bool on) {
-        plotWidget()->setStacked(on);
-    });
-
-    // Separator
-    auto* sep1 = new QFrame; sep1->setFrameShape(QFrame::VLine);
-    auto* sep2 = new QFrame; sep2->setFrameShape(QFrame::VLine);
-    auto* sep3 = new QFrame; sep3->setFrameShape(QFrame::VLine);
-
-    // Zoom buttons
-    // Zoom and amplitude are icon-only (with tooltips) so the toolbar fits
-    // one row at common widths; the modes keep their labels.
-    btn_zoom_in_  = new QPushButton;
-    btn_zoom_out_ = new QPushButton;
-    btn_reset_    = new QPushButton("Reset");
-    btn_zoom_in_->setToolTip("Zoom in X  (+, or scroll wheel up)");
-    btn_zoom_out_->setToolTip("Zoom out X  (−, or scroll wheel down)");
-    btn_reset_->setToolTip("Back to the full range in Pan mode.\n"
-                           "Traces, pipeline, alignment and crop ranges are left alone.");
-
-    auto* btn_yzoom_in  = new QPushButton;
-    auto* btn_yzoom_out = new QPushButton;
-    btn_yzoom_in ->setToolTip("Zoom in Y / taller traces (also: Ctrl/Shift+scroll up)");
-    btn_yzoom_out->setToolTip("Zoom out Y / shorter traces (also: Ctrl/Shift+scroll down)");
+    btn_stack_ = toolBtn("Stack", "stack",
+                         "Draw each trace in its own lane instead of overlapping it with the others", true);
+    connect(btn_stack_, &QPushButton::toggled, this, [this](bool on) { plotWidget()->setStacked(on); });
+    separator();
 
     // plotWidget() resolves to whichever tab is active at click time (there's
     // no single fixed plot widget any more — each tab owns its own).
+    btn_zoom_in_  = toolBtn("", "zoom-in", "Zoom in X  (+, or scroll wheel up)");
+    btn_zoom_out_ = toolBtn("", "zoom-out", "Zoom out X  (−, or scroll wheel down)");
+    btn_reset_    = toolBtn("Reset", "reset", "Back to the full range in Pan mode.\n"
+                                              "Traces, pipeline, alignment and crop ranges are left alone.\n(R)");
+    auto* btn_yzoom_in  = toolBtn("", "amp-up", "Zoom in Y / taller traces (also: Ctrl/Shift+scroll up)");
+    auto* btn_yzoom_out = toolBtn("", "amp-down", "Zoom out Y / shorter traces (also: Ctrl/Shift+scroll down)");
     connect(btn_zoom_in_,  &QPushButton::clicked, this, [this](){ plotWidget()->zoomIn(); });
     connect(btn_zoom_out_, &QPushButton::clicked, this, [this](){ plotWidget()->zoomOut(); });
     connect(btn_reset_,    &QPushButton::clicked, this, &MainWindow::onResetView);
     connect(btn_yzoom_in,  &QPushButton::clicked, this, [this](){ plotWidget()->zoomInY(); });
     connect(btn_yzoom_out, &QPushButton::clicked, this, [this](){ plotWidget()->zoomOutY(); });
+    separator();
 
-    btn_undo_ = new QPushButton("Undo");
-    btn_undo_->setToolTip("Undo last action [Ctrl+Z]");
+    btn_undo_ = toolBtn("Undo", "undo", "Undo last action [Ctrl+Z]");
     btn_undo_->setEnabled(false);
     connect(btn_undo_, &QPushButton::clicked, this, &MainWindow::onUndoAction);
-
-
-    setThemedIcon(btn_mode_pan_,      "pan");
-    setThemedIcon(btn_mode_measure_,  "measure");
-    setThemedIcon(btn_mode_box_zoom_, "box-zoom");
-    setThemedIcon(btn_mode_align_,    "drag-shift");
-    setThemedIcon(btn_stack_,         "stack");
-    setThemedIcon(btn_zoom_in_,       "zoom-in");
-    setThemedIcon(btn_zoom_out_,      "zoom-out");
-    setThemedIcon(btn_reset_,         "reset");
-    setThemedIcon(btn_yzoom_in,       "amp-up");
-    setThemedIcon(btn_yzoom_out,      "amp-down");
-    setThemedIcon(btn_undo_,          "undo");
-    btn_reset_->setToolTip(btn_reset_->toolTip() + "\n(R)");
-
-    toolbar_l->addWidget(btn_mode_pan_);
-    toolbar_l->addWidget(btn_mode_measure_);
-    toolbar_l->addWidget(btn_mode_box_zoom_);
-    toolbar_l->addWidget(btn_mode_align_);
-    toolbar_l->addWidget(btn_stack_);
-    toolbar_l->addWidget(sep1);
-    toolbar_l->addWidget(btn_zoom_in_);
-    toolbar_l->addWidget(btn_zoom_out_);
-    toolbar_l->addWidget(btn_reset_);
-    toolbar_l->addWidget(btn_yzoom_in);
-    toolbar_l->addWidget(btn_yzoom_out);
-    toolbar_l->addWidget(sep2);
-    toolbar_l->addWidget(btn_undo_);
-    toolbar_l->addWidget(sep3);
+    separator();
 
     // "Tile Vertically" — show every open tab's plot stacked at once instead
     // of one at a time. Independent of everything else on the toolbar.
-    btn_tile_ = new QPushButton("Tile Tabs");
-    setThemedIcon(btn_tile_, "tile");
-    btn_tile_->setCheckable(true);
-    btn_tile_->setToolTip("Show every open tab stacked vertically, each with its own "
-                         "axes, instead of one at a time");
+    btn_tile_ = toolBtn("Tile Tabs", "tile", "Show every open tab stacked vertically, each with its own "
+                                             "axes, instead of one at a time", true);
     connect(btn_tile_, &QPushButton::toggled, this, &MainWindow::onToggleTile);
-    toolbar_l->addWidget(btn_tile_);
 
     // Dataset tab bar
     tab_bar_ = new QTabBar;
@@ -836,7 +797,7 @@ bool MainWindow::returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* par
 QString MainWindow::pickOpenFile(QWidget* parent, const QString& caption, const QString& dir,
                                  const QString& filter) {
     const std::shared_ptr<TrsFile> file =
-        hasActiveDs() && !activeDs().is_result ? activeDs().file : nullptr;
+        hasTraceDs() ? activeDs().file : nullptr;
     const QString p = movableOpenFileName(parent, caption, dir, filter);
     return p.isEmpty() || !returnToFile(file, this) ? QString() : p;
 }
@@ -844,7 +805,7 @@ QString MainWindow::pickOpenFile(QWidget* parent, const QString& caption, const 
 QString MainWindow::pickSaveFile(QWidget* parent, const QString& caption, const QString& dir,
                                  const QString& filter) {
     const std::shared_ptr<TrsFile> file =
-        hasActiveDs() && !activeDs().is_result ? activeDs().file : nullptr;
+        hasTraceDs() ? activeDs().file : nullptr;
     const QString p = movableSaveFileName(parent, caption, dir, filter);
     return p.isEmpty() || !returnToFile(file, this) ? QString() : p;
 }
@@ -919,7 +880,7 @@ static TraceSource traceSourceOf(const Dataset& ds) {
 }
 
 TraceSource MainWindow::activeTraces() const {
-    if (!hasActiveDs() || activeDs().is_result) return {};
+    if (!hasTraceDs()) return {};
     return traceSourceOf(activeDs());
 }
 
@@ -960,7 +921,7 @@ bool MainWindow::activateTraceTab(const std::shared_ptr<TrsFile>& file) {
 }
 
 bool MainWindow::addStageWithEditor(const QString& id, const QJsonObject& initial) {
-    if (!hasActiveDs() || activeDs().is_result) return false;
+    if (!hasTraceDs()) return false;
     std::shared_ptr<ITransform> tx;
     if (id == "spectral_excise") {
         // The one built-in editor that takes a starting point: its band list.
@@ -982,7 +943,7 @@ void MainWindow::showStatus(const QString& text, int ms) {
 }
 
 std::vector<Pattern> MainWindow::activePatterns() const {
-    if (!hasActiveDs() || activeDs().is_result) return {};
+    if (!hasTraceDs()) return {};
     return activeDs().patterns;
 }
 
@@ -1036,7 +997,7 @@ void MainWindow::setPatternPipeline(const std::shared_ptr<TrsFile>& file,
 }
 
 void MainWindow::clearPipeline() {
-    if (!hasActiveDs() || activeDs().is_result || activeDs().pipeline.empty()) return;
+    if (!hasTraceDs() || activeDs().pipeline.empty()) return;
     Dataset& d = activeDs();
     d.pipeline.clear();
     rebuildTransformList();
@@ -1271,86 +1232,60 @@ void MainWindow::setupMenuBar() {
         return m;
     };
 
+    // An action in menu `m` that runs `fn`, with an optional tooltip.
+    auto act = [this](QMenu* m, const QString& text, auto fn, const QString& tip = QString()) {
+        QAction* a = m->addAction(text);
+        if (!tip.isEmpty()) a->setToolTip(tip);
+        connect(a, &QAction::triggered, this, fn);
+        return a;
+    };
+
     // ---- File ----
     QMenu* file_menu = addMenu("&File");
-    auto* act_open = new QAction("&Open File…", this);
-    act_open->setShortcut(QKeySequence::Open);
-    connect(act_open, &QAction::triggered, this, &MainWindow::onOpenFile);
-    file_menu->addAction(act_open);
-    auto* act_open_comb = new QAction("Open Several Files as &One…", this);
-    act_open_comb->setToolTip(
+    act(file_menu, "&Open File…", &MainWindow::onOpenFile)->setShortcut(QKeySequence::Open);
+    act(file_menu, "Open Several Files as &One…", &MainWindow::onOpenCombined,
         "Read several trace files or capture folders one after another as one trace set — "
         "e.g. a capture split into parts of 500 traces, or several runs with their labels. "
         "Nothing is copied; the list can be saved (.trslist) to reopen the set.");
-    connect(act_open_comb, &QAction::triggered, this, &MainWindow::onOpenCombined);
-    file_menu->addAction(act_open_comb);
-    auto* act_open_npy = new QAction("Open &NPY/NPZ as Traces…", this);
-    connect(act_open_npy, &QAction::triggered, this, &MainWindow::onOpenNpyTraces);
-    file_menu->addAction(act_open_npy);
-    auto* act_import_subset = new QAction("&Import Trace Subset (TRS)…", this);
-    act_import_subset->setToolTip(
+    act(file_menu, "Open &NPY/NPZ as Traces…", &MainWindow::onOpenNpyTraces);
+    act(file_menu, "&Import Trace Subset (TRS)…", &MainWindow::onImportTraceSubset,
         "Pick a trace range from a (possibly huge) source TRS file and open "
         "only that range as a new file — writes it out first, same as Export "
         "TRS with a range, then opens the result. Avoids working with the "
         "whole file just to look at a slice of it.");
-    connect(act_import_subset, &QAction::triggered, this, &MainWindow::onImportTraceSubset);
-    file_menu->addAction(act_import_subset);
 
     recent_menu_ = file_menu->addMenu("Open &Recent");
     connect(recent_menu_, &QMenu::aboutToShow, this, &MainWindow::refreshRecentLists);
 
     QMenu* load_menu = file_menu->addMenu("&Load Result");
     load_menu->setToolTipsVisible(true);
-    auto* act_load_npy_ttest = new QAction("&t-test Curve (NPY)…", this);
-    connect(act_load_npy_ttest, &QAction::triggered, this, &MainWindow::onLoadNpyTTest);
-    load_menu->addAction(act_load_npy_ttest);
-    auto* act_load_npy_heatmap = new QAction("&Heatmap (NPY)…", this);
-    connect(act_load_npy_heatmap, &QAction::triggered, this, &MainWindow::onLoadNpyHeatmap);
-    load_menu->addAction(act_load_npy_heatmap);
-    auto* act_load_spectrum = new QAction("&Spectrum Curves (NPZ)…", this);
-    act_load_spectrum->setToolTip(
+    act(load_menu, "&t-test Curve (NPY)…", [this]() { runAnalysis("ttest_load_curve"); });
+    act(load_menu, "&Heatmap (NPY)…", &MainWindow::onLoadNpyHeatmap);
+    act(load_menu, "&Spectrum Curves (NPZ)…", &MainWindow::onLoadSpectrumNpz,
         "Load an NPZ holding one or more precomputed 1-D curves (e.g. from "
         "an external FFT/PSD comparison script) and overlay them — every "
         "1-D array becomes a curve; one named freq/frequency/x/etc. (if "
         "present) becomes the shared X axis instead of its own curve.");
-    connect(act_load_spectrum, &QAction::triggered, this, &MainWindow::onLoadSpectrumNpz);
-    load_menu->addAction(act_load_spectrum);
 
     QMenu* export_menu = file_menu->addMenu("&Export");
     export_menu->setToolTipsVisible(true);
-    auto* act_exp_trs = new QAction("&TRS (processed traces)…", this);
-    connect(act_exp_trs, &QAction::triggered, this, &MainWindow::onExportTrs);
-    export_menu->addAction(act_exp_trs);
-    auto* act_exp_npy_traces = new QAction("Traces as &NPY (2-D matrix)…", this);
-    connect(act_exp_npy_traces, &QAction::triggered, this, &MainWindow::onExportNpy);
-    export_menu->addAction(act_exp_npy_traces);
-    auto* act_exp_npz = new QAction("Traces as NP&Z (traces + data)…", this);
-    connect(act_exp_npz, &QAction::triggered, this, &MainWindow::onExportNpz);
-    export_menu->addAction(act_exp_npz);
+    act(export_menu, "&TRS (processed traces)…", &MainWindow::onExportTrs);
+    act(export_menu, "Traces as &NPY (2-D matrix)…", &MainWindow::onExportNpy);
+    act(export_menu, "Traces as NP&Z (traces + data)…", &MainWindow::onExportNpz);
     // The formats modules added (file_format.h).
-    for (const FileFormatInfo& fmt : FileFormatRegistry::instance().all()) {
-        if (!fmt.create) continue;
-        auto* act = new QAction(QString("Traces as %1…").arg(fmt.name), this);
-        connect(act, &QAction::triggered, this, [this, id = fmt.id]() { onExportFormat(id); });
-        export_menu->addAction(act);
-    }
-    auto* act_exp_dataset = new QAction("&Dataset (NPZ)…", this);
-    connect(act_exp_dataset, &QAction::triggered, this, &MainWindow::onExportDataset);
-    export_menu->addAction(act_exp_dataset);
+    for (const FileFormatInfo& fmt : FileFormatRegistry::instance().all())
+        if (fmt.create)
+            act(export_menu, QString("Traces as %1…").arg(fmt.name), [this, id = fmt.id]() { onExportFormat(id); });
+    act(export_menu, "&Dataset (NPZ)…", &MainWindow::onExportDataset);
     export_menu->addSeparator();
-    auto* act_exp_png = new QAction("&Figure (PDF, SVG, PNG)…", this);
-    act_exp_png->setToolTip("The current plot as a publication figure, sized for a paper, "
-                            "thesis or slide (also: right-click a plot)");
-    act_exp_png->setShortcut(QKeySequence("Ctrl+Shift+S"));
-    connect(act_exp_png, &QAction::triggered, this, [this]() { showFigureExportDialog(plotWidget(), this); });
-    export_menu->addAction(act_exp_png);
-    auto* act_exp_pdf = new QAction("&Copy Figure", this);
-    connect(act_exp_pdf, &QAction::triggered, this, [this]() { copyFigureToClipboard(plotWidget()); });
-    export_menu->addAction(act_exp_pdf);
+    act(export_menu, "&Figure (PDF, SVG, PNG)…", [this]() { showFigureExportDialog(plotWidget(), this); },
+        "The current plot as a publication figure, sized for a paper, "
+        "thesis or slide (also: right-click a plot)")
+        ->setShortcut(QKeySequence("Ctrl+Shift+S"));
+    act(export_menu, "&Copy Figure", [this]() { copyFigureToClipboard(plotWidget()); });
 
     file_menu->addSeparator();
-    auto* act_warm_cache = new QAction("&Warm Page Cache", this);
-    act_warm_cache->setToolTip(
+    act(file_menu, "&Warm Page Cache", &MainWindow::onWarmPageCache,
         "Opening a file never reads its data up front — every trace is read "
         "lazily, on demand, the first time something actually needs it. That "
         "keeps Open instant regardless of file size, but the *first* scroll/"
@@ -1359,47 +1294,32 @@ void MainWindow::setupMenuBar() {
         "page cache ahead of time — optional, and only worth it on slow/"
         "networked storage where you'd rather pay that cost up front, in one "
         "predictable pass, than have it show up as stutter later. Cancellable.");
-    connect(act_warm_cache, &QAction::triggered, this, &MainWindow::onWarmPageCache);
-    file_menu->addAction(act_warm_cache);
-    auto* act_details = new QAction("File &Details…", this);
-    act_details->setToolTip("Everything the file's header says: description, scales, the "
-                            "metadata of the whole set and the per-trace fields.");
-    connect(act_details, &QAction::triggered, this, &MainWindow::onShowFileDetails);
-    file_menu->addAction(act_details);
-    auto* act_close = new QAction("&Close Dataset", this);
-    act_close->setShortcut(QKeySequence("Ctrl+W"));
-    connect(act_close, &QAction::triggered, this, &MainWindow::onCloseDataset);
-    file_menu->addAction(act_close);
+    act(file_menu, "File &Details…", &MainWindow::onShowFileDetails,
+        "Everything the file's header says: description, scales, the "
+        "metadata of the whole set and the per-trace fields.");
+    act(file_menu, "&Close Dataset", &MainWindow::onCloseDataset)->setShortcut(QKeySequence("Ctrl+W"));
     file_menu->addSeparator();
-    auto* act_quit = new QAction("&Quit", this);
-    act_quit->setShortcut(QKeySequence::Quit);
-    connect(act_quit, &QAction::triggered, this, &QWidget::close);
-    file_menu->addAction(act_quit);
+    act(file_menu, "&Quit", &QWidget::close)->setShortcut(QKeySequence::Quit);
 
     // ---- View ----
     // The plot keys (P, Z, R, +, -, Ctrl+Z) stay bound to the window-level
     // QShortcuts in the constructor; "\t<key>" only *displays* the key here,
     // so binding it twice can't make Qt report an ambiguous shortcut.
     QMenu* view_menu = addMenu("&View");
-    auto viewAct = [this, view_menu](const QString& text, auto fn) {
-        QAction* a = view_menu->addAction(text);
-        connect(a, &QAction::triggered, this, fn);
-        return a;
-    };
-    viewAct("&Pan", [this]() { btn_mode_pan_->click(); });
-    viewAct("&Measure\tP", [this]() { btn_mode_measure_->click(); });
-    viewAct("&Box Zoom\tZ", [this]() { btn_mode_box_zoom_->click(); });
-    viewAct("&Drag-shift Traces", [this]() { btn_mode_align_->click(); })
-        ->setToolTip("Drag a trace left/right with the mouse to shift it by hand. "
-                     "Changes the alignment (undo with Ctrl+Z).");
+    act(view_menu, "&Pan", [this]() { btn_mode_pan_->click(); });
+    act(view_menu, "&Measure\tP", [this]() { btn_mode_measure_->click(); });
+    act(view_menu, "&Box Zoom\tZ", [this]() { btn_mode_box_zoom_->click(); });
+    act(view_menu, "&Drag-shift Traces", [this]() { btn_mode_align_->click(); },
+        "Drag a trace left/right with the mouse to shift it by hand. "
+        "Changes the alignment (undo with Ctrl+Z).");
     view_menu->addSeparator();
-    viewAct("&Reset View\tR", [this]() { onResetView(); });
-    viewAct("Zoom &In\t+", [this]() { plotWidget()->zoomIn(); });
-    viewAct("Zoom &Out\t-", [this]() { plotWidget()->zoomOut(); });
-    viewAct("&Undo\tCtrl+Z", [this]() { onUndoAction(); });
+    act(view_menu, "&Reset View\tR", [this]() { onResetView(); });
+    act(view_menu, "Zoom &In\t+", [this]() { plotWidget()->zoomIn(); });
+    act(view_menu, "Zoom &Out\t-", [this]() { plotWidget()->zoomOut(); });
+    act(view_menu, "&Undo\tCtrl+Z", [this]() { onUndoAction(); });
     view_menu->addSeparator();
-    viewAct("&Stack Traces in Lanes", [this]() { btn_stack_->toggle(); });
-    viewAct("&Tile Tabs", [this]() { btn_tile_->toggle(); });
+    act(view_menu, "&Stack Traces in Lanes", [this]() { btn_stack_->toggle(); });
+    act(view_menu, "&Tile Tabs", [this]() { btn_tile_->toggle(); });
     QMenu* theme_menu = view_menu->addMenu("T&heme");
     auto* theme_group = new QActionGroup(this);
     const std::pair<const char*, ThemeChoice> theme_items[] = {
@@ -1409,32 +1329,23 @@ void MainWindow::setupMenuBar() {
     };
     for (const auto& [label, choice] : theme_items) {
         const int i = static_cast<int>(choice);
-        QAction* a = theme_menu->addAction(label);
+        QAction* a = act(theme_menu, label, [this, i]() { onThemeChanged(i); });
         a->setCheckable(true);
         a->setChecked(i == theme_idx_);
         theme_group->addAction(a);
-        connect(a, &QAction::triggered, this, [this, i]() { onThemeChanged(i); });
     }
 
     // ---- Process ----
     QMenu* proc_menu = addMenu("&Process");
-    QAction* act_patterns = proc_menu->addAction("&Patterns…");
-    act_patterns->setToolTip("Mark several regions, align each on its own and keep the shifts "
-                             "for the t-test");
-    connect(act_patterns, &QAction::triggered, this, [this]() { runAnalysis("patterns"); });
-    auto* act_align = new QAction("&Align Traces…", this);
-    connect(act_align, &QAction::triggered, this, &MainWindow::onAlignTraces);
-    proc_menu->addAction(act_align);
-    auto* act_crop = new QAction("&Range Editor…", this);
-    connect(act_crop, &QAction::triggered, this, [this]() { runAnalysis("crop_merge"); });
-    proc_menu->addAction(act_crop);
+    act(proc_menu, "&Patterns…", [this]() { runAnalysis("patterns"); },
+        "Mark several regions, align each on its own and keep the shifts for the t-test");
+    act(proc_menu, "&Align Traces…", &MainWindow::onAlignTraces);
+    act(proc_menu, "&Range Editor…", [this]() { runAnalysis("crop_merge"); });
     proc_menu->addSeparator();
-    auto* act_chain = new QAction("&Chain Editor…", this);
-    act_chain->setToolTip("Build, save/load, and run a saved sequence of steps (add "
-                          "transform, align, clear pipeline, reload, export) instead "
-                          "of redoing the same clicks by hand every time.");
-    connect(act_chain, &QAction::triggered, this, &MainWindow::onChainEditor);
-    proc_menu->addAction(act_chain);
+    act(proc_menu, "&Chain Editor…", &MainWindow::onChainEditor,
+        "Build, save/load, and run a saved sequence of steps (add "
+        "transform, align, clear pipeline, reload, export) instead "
+        "of redoing the same clicks by hand every time.");
 
     // ---- Analyze ----
     QMenu* sca_menu = addMenu("&Analyze");
@@ -1443,14 +1354,10 @@ void MainWindow::setupMenuBar() {
     // SNR, Static SNR (90 to 110), a separator, and those from 150 on (CPA,
     // Cross-Correlation, FFT Spectrum, and whatever modules add).
     // Ranges in int64_t so the first and last groups cover every int order.
-    auto addRegistered = [this, sca_menu](int64_t from, int64_t below) {
-        for (const AnalysisInfo* a : AnalysisRegistry::instance().sorted()) {
-            if (!a->listed || a->order < from || a->order >= below) continue;
-            auto* act = new QAction(a->menu_text, this);
-            if (!a->tooltip.isEmpty()) act->setToolTip(a->tooltip);
-            connect(act, &QAction::triggered, this, [this, id = a->id]() { runAnalysis(id); });
-            sca_menu->addAction(act);
-        }
+    auto addRegistered = [&](int64_t from, int64_t below) {
+        for (const AnalysisInfo* a : AnalysisRegistry::instance().sorted())
+            if (a->listed && a->order >= from && a->order < below)
+                act(sca_menu, a->menu_text, [this, id = a->id]() { runAnalysis(id); }, a->tooltip);
     };
     addRegistered(std::numeric_limits<int64_t>::min(), 90);
     sca_menu->addSeparator();
@@ -1460,18 +1367,12 @@ void MainWindow::setupMenuBar() {
 
     // ---- Help ----
     QMenu* help_menu = addMenu("&Help");
-    QAction* act_docs = help_menu->addAction("&Documentation");
-    act_docs->setShortcut(QKeySequence::HelpContents);
-    connect(act_docs, &QAction::triggered, this, []() {
+    act(help_menu, "&Documentation", []() {
         QDesktopServices::openUrl(QUrl("https://github.com/JJanasek/trs-viewer/tree/main/docs"));
-    });
-    QAction* act_pipe_docs = help_menu->addAction("Signal &Processing Guide");
-    act_pipe_docs->setToolTip("What each pipeline stage does, when to use it, and in which order");
-    connect(act_pipe_docs, &QAction::triggered, this, []() {
-        QDesktopServices::openUrl(QUrl(kPipelineDocsUrl));
-    });
-    QAction* act_keys = help_menu->addAction("&Keyboard Shortcuts");
-    connect(act_keys, &QAction::triggered, this, [this]() {
+    })->setShortcut(QKeySequence::HelpContents);
+    act(help_menu, "Signal &Processing Guide", []() { QDesktopServices::openUrl(QUrl(kPipelineDocsUrl)); },
+        "What each pipeline stage does, when to use it, and in which order");
+    act(help_menu, "&Keyboard Shortcuts", [this]() {
         QMessageBox::information(this, "Keyboard Shortcuts",
             "<table cellspacing=6>"
             "<tr><td><b>Ctrl+O</b></td><td>Open TRS file</td></tr>"
@@ -1488,8 +1389,7 @@ void MainWindow::setupMenuBar() {
             "</table>");
     });
     help_menu->addSeparator();
-    QAction* act_about = help_menu->addAction("&About TRS Viewer");
-    connect(act_about, &QAction::triggered, this, [this]() {
+    act(help_menu, "&About TRS Viewer", [this]() {
         QMessageBox::about(this, "About TRS Viewer",
             QString("<b>TRS Viewer %1</b><br>Power-trace viewer and side-channel "
                     "analysis toolkit for Riscure .trs and NumPy trace sets."
@@ -1710,7 +1610,7 @@ void MainWindow::updateStateIndicators() {
 }
 
 void MainWindow::onDiscardAlignment() {
-    if (!hasActiveDs() || activeDs().is_result) return;
+    if (!hasTraceDs()) return;
     if (activeDs().align_shifts.empty() && activeDs().patterns.empty()) return;
     saveSnapshot();   // undoable — snapshots carry every align_* field and the patterns
     Dataset& ds = activeDs();
@@ -1758,7 +1658,7 @@ void MainWindow::onOpenFile() {
 // parameters (TRS v2 metadata such as scope settings and keys) and the
 // per-trace fields. Long values wrap; Copy puts it all on the clipboard as text.
 void MainWindow::onShowFileDetails() {
-    if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+    if (!hasTraceDs() || !activeDs().file) {
         QMessageBox::information(this, "File Details", "No file loaded.");
         return;
     }
@@ -1848,7 +1748,7 @@ void MainWindow::onShowFileDetails() {
 }
 
 void MainWindow::onWarmPageCache() {
-    if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+    if (!hasTraceDs() || !activeDs().file) {
         QMessageBox::information(this, "Warm Page Cache", "No file loaded.");
         return;
     }
@@ -1973,7 +1873,7 @@ static QString hexBytes(const uint8_t* p, size_t n, int group = 0) {
 
 void MainWindow::updateFileInfo() {
     if (btn_file_details_)
-        btn_file_details_->setEnabled(hasActiveDs() && !activeDs().is_result && activeDs().file);
+        btn_file_details_->setEnabled(hasTraceDs() && activeDs().file);
     if (!hasActiveDs()) { lbl_file_->setText("No file"); lbl_info_->clear();
                       lbl_trace_data_->setText("–"); return; }
     if (activeDs().is_result) {
@@ -2025,7 +1925,7 @@ void MainWindow::updateFileInfo() {
 }
 
 void MainWindow::updateTraceDataDisplay() {
-    if (!hasActiveDs() || activeDs().is_result) { lbl_trace_data_->setText("–"); return; }
+    if (!hasTraceDs()) { lbl_trace_data_->setText("–"); return; }
     const auto& h = activeDs().file->header();
     if (h.data_length <= 0) { lbl_trace_data_->setText("(no data)"); return; }
 
@@ -2087,7 +1987,7 @@ void MainWindow::updateTraceDataDisplay() {
 }
 
 void MainWindow::onApplyTraces() {
-    if (!hasActiveDs() || activeDs().is_result) return;
+    if (!hasTraceDs()) return;
 
     // This button (re)populates the trace list — it's not the Reset button,
     // so the current pan/zoom should survive it. clearTraces() unconditionally
@@ -2271,9 +2171,15 @@ void MainWindow::rebakeAlignedView() {
 // branch below is subtle enough that a second hand-written copy of it would
 // drift out of step.
 void MainWindow::addTransformToPipeline(std::shared_ptr<ITransform> tx) {
-    if (!tx || !hasActiveDs() || activeDs().is_result) return;
+    if (!tx || !hasTraceDs()) return;
     saveSnapshot();
     activeDs().pipeline.push_back(std::move(tx));
+    pipelineChanged();
+}
+
+// Brings everything that shows the active dataset's pipeline back into sync
+// after it changed.
+void MainWindow::pipelineChanged(bool prepare) {
     rebuildTransformList();
     updateFileInfo();
     // Only push the live pipeline to the plot when it's showing raw,
@@ -2284,7 +2190,7 @@ void MainWindow::addTransformToPipeline(std::shared_ptr<ITransform> tx) {
     // result the next time it repaints.
     if (activeDs().plot_file_backed) {
         plotWidget()->setTransforms(activeDs().pipeline);
-        preparePlot("Applying the pipeline…");
+        if (prepare) preparePlot("Applying the pipeline…");
     } else {
         rebakeAlignedView();
     }
@@ -2300,15 +2206,7 @@ void MainWindow::onRemoveTransform() {
     if (row < 0 || row >= static_cast<int>(activeDs().pipeline.size())) return;
     saveSnapshot();
     activeDs().pipeline.erase(activeDs().pipeline.begin() + row);
-    rebuildTransformList();
-    updateFileInfo();
-    if (activeDs().plot_file_backed) {
-        plotWidget()->setTransforms(activeDs().pipeline);
-        preparePlot("Applying the pipeline…");
-    } else {
-        rebakeAlignedView();
-    }
-    plotWidget()->update();
+    pipelineChanged();
 }
 
 void MainWindow::onMoveTransformUp() {
@@ -2316,16 +2214,8 @@ void MainWindow::onMoveTransformUp() {
     if (row <= 0 || row >= static_cast<int>(activeDs().pipeline.size())) return;
     saveSnapshot();
     std::swap(activeDs().pipeline[row], activeDs().pipeline[row - 1]);
-    rebuildTransformList();
+    pipelineChanged();
     list_transforms_->setCurrentRow(row - 1);
-    updateFileInfo();
-    if (activeDs().plot_file_backed) {
-        plotWidget()->setTransforms(activeDs().pipeline);
-        preparePlot("Applying the pipeline…");
-    } else {
-        rebakeAlignedView();
-    }
-    plotWidget()->update();
 }
 
 void MainWindow::onMoveTransformDown() {
@@ -2333,16 +2223,8 @@ void MainWindow::onMoveTransformDown() {
     if (row < 0 || row + 1 >= static_cast<int>(activeDs().pipeline.size())) return;
     saveSnapshot();
     std::swap(activeDs().pipeline[row], activeDs().pipeline[row + 1]);
-    rebuildTransformList();
+    pipelineChanged();
     list_transforms_->setCurrentRow(row + 1);
-    updateFileInfo();
-    if (activeDs().plot_file_backed) {
-        plotWidget()->setTransforms(activeDs().pipeline);
-        preparePlot("Applying the pipeline…");
-    } else {
-        rebakeAlignedView();
-    }
-    plotWidget()->update();
 }
 
 void MainWindow::onResetView() {
@@ -2690,7 +2572,7 @@ void MainWindow::onExportFormat(const QString& format_id) {
 // output window — the same choices for every format.
 void MainWindow::exportTraces(const FileFormatInfo& fmt) {
     const QString title = QString("Export as %1").arg(fmt.name);
-    if (!hasActiveDs() || activeDs().is_result) {
+    if (!hasTraceDs()) {
         QMessageBox::information(this, title, "No file loaded."); return;
     }
     // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
@@ -2830,360 +2712,6 @@ static bool readNpyScalar(const std::vector<uint8_t>& bytes, double& out) {
 // Load NPY helpers
 // ---------------------------------------------------------------------------
 
-void MainWindow::onLoadNpyTTest() {
-    QString path = pickOpenFile(
-        this, "Load t-test NPY/NPZ", recentDir("npy"),
-        "NumPy files (*.npy *.npz);;All files (*)");
-    if (path.isEmpty()) return;
-    updateRecentDir("npy", path);
-
-    std::vector<float> data;
-    std::vector<double> df_loaded;
-    QString err;
-
-    if (path.endsWith(".npz", Qt::CaseInsensitive)) {
-        std::map<std::string, std::vector<uint8_t>> entries;
-        if (!loadNpz(path, entries, err)) {
-            QMessageBox::critical(this, "Load failed", err); return;
-        }
-        auto it = entries.find("tstat.npy");
-        if (it == entries.end()) {
-            QMessageBox::critical(this, "Load failed",
-                "NPZ does not contain 'tstat.npy'."); return;
-        }
-        std::vector<int64_t> shape;
-        if (!parseNpyBytes(it->second, data, shape, err)) {
-            QMessageBox::critical(this, "Load failed", err); return;
-        }
-        auto it2 = entries.find("df.npy");
-        NpyArray df;
-        if (it2 != entries.end() && parseNpyArray(it2->second, df, err))
-            for (int64_t i = 0; i < npyElementCount(df); i++) df_loaded.push_back(npyElementAsDouble(df, i));
-    } else {
-        std::vector<int64_t> shape;
-        if (!loadNpyFile(path, data, shape, err)) {
-            QMessageBox::critical(this, "Load failed", err); return;
-        }
-        if (shape.size() != 1) {
-            QMessageBox::critical(this, "Load failed",
-                QString("Expected a 1-D array, got %1-D.").arg(shape.size())); return;
-        }
-    }
-
-    auto tstat_ptr   = std::make_shared<std::vector<float>>(std::move(data));
-    auto df_ptr      = std::make_shared<std::vector<double>>(std::move(df_loaded));
-    auto current_ptr = std::make_shared<std::vector<float>>(*tstat_ptr);
-
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(QString("T-test — %1 samples — %2")
-                            .arg(tstat_ptr->size())
-                            .arg(QFileInfo(path).fileName()));
-    dlg->resize(1100, 520);
-
-    auto* pw = new PlotWidget(dlg);
-    pw->addTrace(current_ptr, themeTraceColor(0), "t-value");
-    pw->setTraceFilled(0, true);
-    pw->setAxisLabels("Sample Index", "t-value");
-    pw->setThresholds(true, 4.5, -4.5);
-    pw->resetView();
-
-    auto* lbl_thr  = new QLabel("Threshold ±:");
-    auto* spin_thr = new QDoubleSpinBox;
-    spin_thr->setRange(0.1, 1000.0); spin_thr->setValue(4.5);
-    spin_thr->setDecimals(2); spin_thr->setSingleStep(0.1);
-    connect(spin_thr, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-            [pw](double v) { pw->setThresholds(true, v, -v); });
-
-    auto* chk_onesided_npy = new QCheckBox("One-sided (+)");
-    chk_onesided_npy->setToolTip("Show only positive threshold (use after abs() preprocessing)");
-    connect(chk_onesided_npy, &QCheckBox::toggled, dlg, [pw, lbl_thr](bool on) {
-        pw->setThresholdOneSided(on);
-        lbl_thr->setText(on ? "Threshold +:" : "Threshold ±:");
-    });
-
-    auto* btn_exp_npy = new QPushButton("Export .npy…");
-    connect(btn_exp_npy, &QPushButton::clicked, dlg, [dlg, current_ptr]() {
-        QString p = movableSaveFileName(dlg, "Export t-test as NumPy",
-                                                 recentDir("npy"), "NumPy files (*.npy)");
-        if (p.isEmpty()) return;
-        updateRecentDir("npy", p);
-        QString e;
-        if (!saveNpy(p, *current_ptr, e))
-            QMessageBox::critical(dlg, "Export failed", e);
-        else
-            QMessageBox::information(dlg, "Saved", "Saved: " + p);
-    });
-
-    auto* btn_calc_th_npy = new QPushButton("Calc TH…");
-    connect(btn_calc_th_npy, &QPushButton::clicked, dlg, [=]() {
-        auto* cd = new QDialog(dlg);
-        cd->setWindowTitle("Threshold Calculator");
-        cd->setWindowModality(Qt::WindowModal);
-        auto* fl = new QFormLayout(cd);
-
-        auto* sp_alpha = new QDoubleSpinBox;
-        sp_alpha->setRange(1e-6, 0.5); sp_alpha->setDecimals(6);
-        sp_alpha->setValue(0.01);      sp_alpha->setSingleStep(0.01);
-
-        int64_t n_L = static_cast<int64_t>(tstat_ptr->size());
-        auto* lbl_nL = new QLabel(QString::number(n_L));
-
-        auto* lbl_ath = new QLabel;
-        auto* lbl_nu  = new QLabel;
-        auto* lbl_th  = new QLabel;
-        lbl_th->setTextFormat(Qt::RichText);
-
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close);
-        connect(bb, &QDialogButtonBox::rejected, cd, &QDialog::close);
-
-        fl->addRow("Significance level α:", sp_alpha);
-        fl->addRow("Trace length n_L:",      lbl_nL);
-        fl->addRow(new QLabel);
-        fl->addRow("Šidák α_TH:",            lbl_ath);
-
-        if (!df_ptr->empty()) {
-            // Use median Welch df from the loaded df array
-            std::vector<double> df_sorted = *df_ptr;
-            std::sort(df_sorted.begin(), df_sorted.end());
-            double median_nu = df_sorted[df_sorted.size() / 2];
-
-            auto recalc = [=]() {
-                double a    = sp_alpha->value();
-                double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-                double th   = invTCdf(1.0 - a_th / 2.0, median_nu);
-                lbl_ath->setText(QString::number(a_th, 'g', 4));
-                lbl_nu ->setText(QString::number(median_nu, 'f', 1));
-                lbl_th ->setText(QString("<b>%1</b>").arg(th, 0, 'f', 4));
-            };
-            connect(sp_alpha, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                    cd, [=](double) { recalc(); });
-            connect(bb->button(QDialogButtonBox::Apply), &QPushButton::clicked, cd, [=]() {
-                double a    = sp_alpha->value();
-                double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-                spin_thr->setValue(invTCdf(1.0 - a_th / 2.0, median_nu));
-            });
-            fl->addRow("Median Welch ν̂:", lbl_nu);
-            recalc();
-        } else {
-            // No df data — let user enter group sizes for approximation
-            auto* sp_nA = new QSpinBox; sp_nA->setRange(2, 10000000); sp_nA->setValue(100);
-            auto* sp_nB = new QSpinBox; sp_nB->setRange(2, 10000000); sp_nB->setValue(100);
-
-            auto calc_nu = [](int64_t nA, int64_t nB) -> double {
-                double a = static_cast<double>(nA), b = static_cast<double>(nB);
-                double num = (1.0/a + 1.0/b) * (1.0/a + 1.0/b);
-                double den = 1.0/(a*a*(a-1.0)) + 1.0/(b*b*(b-1.0));
-                return (den > 0.0) ? num / den : a + b - 2.0;
-            };
-
-            auto recalc = [=]() {
-                double a    = sp_alpha->value();
-                double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-                double nu   = calc_nu(sp_nA->value(), sp_nB->value());
-                double th   = invTCdf(1.0 - a_th / 2.0, nu);
-                lbl_ath->setText(QString::number(a_th, 'g', 4));
-                lbl_nu ->setText(QString::number(nu, 'f', 1));
-                lbl_th ->setText(QString("<b>%1</b>").arg(th, 0, 'f', 4));
-            };
-            connect(sp_alpha, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                    cd, [=](double) { recalc(); });
-            connect(sp_nA, QOverload<int>::of(&QSpinBox::valueChanged), cd, [=](int) { recalc(); });
-            connect(sp_nB, QOverload<int>::of(&QSpinBox::valueChanged), cd, [=](int) { recalc(); });
-            connect(bb->button(QDialogButtonBox::Apply), &QPushButton::clicked, cd, [=]() {
-                double a    = sp_alpha->value();
-                double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-                spin_thr->setValue(invTCdf(1.0 - a_th / 2.0, calc_nu(sp_nA->value(), sp_nB->value())));
-            });
-            fl->addRow("Group A  n_A:",       sp_nA);
-            fl->addRow("Group B  n_B:",       sp_nB);
-            fl->addRow("Approx. Welch ν̂:",   lbl_nu);
-            recalc();
-        }
-
-        fl->addRow("Threshold TH:", lbl_th);
-        fl->addRow(bb);
-        cd->show();
-    });
-
-    // Style dialog for NPY dialog
-    auto* btn_style_npy = new QPushButton("Style…");
-    connect(btn_style_npy, &QPushButton::clicked, dlg, [=]() {
-        auto* sd = new QDialog(dlg);
-        sd->setWindowTitle("Plot Style");
-        sd->setWindowModality(Qt::NonModal);
-        auto* fl2 = new QFormLayout(sd);
-
-        auto* le_title = new QLineEdit;
-        le_title->setPlaceholderText("e.g. Welch t-test — AES-128 key byte 0");
-        connect(le_title, &QLineEdit::textChanged, sd, [pw](const QString& t) { pw->setTitle(t); });
-
-        auto* sp_width = new QDoubleSpinBox;
-        sp_width->setRange(0.5, 6.0); sp_width->setValue(1.5); sp_width->setSingleStep(0.5);
-        connect(sp_width, QOverload<double>::of(&QDoubleSpinBox::valueChanged), sd,
-                [pw](double v) { pw->setTraceWidth(static_cast<float>(v)); });
-
-        auto* btn_color = new QPushButton("Pick color…");
-        btn_color->setStyleSheet(QString("background:%1").arg(themeTraceColor(0).name()));
-        connect(btn_color, &QPushButton::clicked, sd, [=]() {
-            QColor c = QColorDialog::getColor(themeTraceColor(0), sd);
-            if (!c.isValid()) return;
-            pw->setTraceColor(0, c);
-            btn_color->setStyleSheet(QString("background:%1").arg(c.name()));
-        });
-
-        auto* btn_dark  = new QPushButton("Dark theme");
-        auto* btn_light = new QPushButton("Light theme");
-        connect(btn_dark,  &QPushButton::clicked, sd, [pw]() { pw->setTheme(PlotTheme::dark()); });
-        connect(btn_light, &QPushButton::clicked, sd, [pw]() { pw->setTheme(PlotTheme::light()); });
-
-        auto* bb2 = new QDialogButtonBox(QDialogButtonBox::Close);
-        connect(bb2, &QDialogButtonBox::rejected, sd, &QDialog::close);
-
-        fl2->addRow("Title:",       le_title);
-        fl2->addRow("Line width:",  sp_width);
-        fl2->addRow("Trace color:", btn_color);
-        auto* theme_row = new QWidget; auto* trl = new QHBoxLayout(theme_row);
-        trl->setContentsMargins(0,0,0,0); trl->addWidget(btn_dark); trl->addWidget(btn_light);
-        fl2->addRow("Theme:", theme_row);
-        fl2->addRow(bb2);
-        sd->show();
-    });
-
-    auto* btn_exp_pdf_npy = new QPushButton("Export Figure…");
-    connect(btn_exp_pdf_npy, &QPushButton::clicked, dlg, [this, pw]() { showFigureExportDialog(pw, this); });
-    auto* btn_exp_png_npy = new QPushButton("Copy Figure");
-    connect(btn_exp_png_npy, &QPushButton::clicked, dlg, [pw]() { copyFigureToClipboard(pw); });
-
-    auto* ctrl   = new QWidget(dlg);
-    // Wraps onto extra rows instead of forcing the window wider than the
-    // screen once there are this many controls — see inc/flow_layout.h.
-    auto* ctrl_l = new FlowLayout(ctrl, /*margin=*/0, /*h_spacing=*/6, /*v_spacing=*/4);
-    ctrl_l->setContentsMargins(4, 2, 4, 2);
-
-    // Mode buttons
-    auto* btn_pan_npy  = new QPushButton("Pan");
-    auto* btn_meas_npy = new QPushButton("Measure");
-    auto* btn_bz_npy   = new QPushButton("⬚ Zoom");
-    auto* btn_crop_npy = new QPushButton("✂ Cut");
-    auto* btn_rst_npy  = new QPushButton("Reset");
-    btn_pan_npy->setCheckable(true);  btn_pan_npy->setChecked(true);
-    btn_meas_npy->setCheckable(true);
-    btn_bz_npy->setCheckable(true);
-    btn_crop_npy->setCheckable(true);
-    btn_pan_npy->setToolTip("Drag to pan, scroll to zoom");
-    btn_meas_npy->setToolTip("Click two points to measure distance");
-    btn_bz_npy->setToolTip("Drag to rubber-band zoom");
-    btn_crop_npy->setToolTip("Drag to select a region to cut (exclude from export)");
-    btn_rst_npy->setToolTip("Reset view");
-    auto* mg_npy = new QButtonGroup(dlg);
-    mg_npy->addButton(btn_pan_npy,  0);
-    mg_npy->addButton(btn_meas_npy, 1);
-    mg_npy->addButton(btn_bz_npy,   2);
-    mg_npy->addButton(btn_crop_npy, 3);
-    connect(mg_npy, QOverload<int>::of(&QButtonGroup::idClicked), dlg, [pw](int id) {
-        InteractionMode m = id == 0 ? InteractionMode::Pan
-                          : id == 1 ? InteractionMode::Measure
-                          : id == 2 ? InteractionMode::BoxZoom
-                                    : InteractionMode::CropSelect;
-        pw->setMode(m);
-    });
-    connect(btn_rst_npy, &QPushButton::clicked, dlg, [pw]() { pw->resetView(); });
-
-    ctrl_l->addWidget(btn_pan_npy);
-    ctrl_l->addWidget(btn_meas_npy);
-    ctrl_l->addWidget(btn_bz_npy);
-    ctrl_l->addWidget(btn_crop_npy);
-    ctrl_l->addWidget(btn_rst_npy);
-    ctrl_l->addItem(new QSpacerItem(8, 1, QSizePolicy::Fixed, QSizePolicy::Minimum));
-    ctrl_l->addWidget(new QLabel(QString("Samples: <b>%1</b>").arg(tstat_ptr->size())));
-    {
-        auto* lbl_f = qobject_cast<QLabel*>(ctrl_l->itemAt(ctrl_l->count()-1)->widget());
-        if (lbl_f) lbl_f->setTextFormat(Qt::RichText);
-    }
-    auto* btn_yzi_npy = new QPushButton("↑ Amp");
-    auto* btn_yzo_npy = new QPushButton("↓ Amp");
-    btn_yzi_npy->setToolTip("Zoom in Y (Ctrl/Shift+scroll up)");
-    btn_yzo_npy->setToolTip("Zoom out Y / shorter traces (Ctrl/Shift+scroll down)");
-    connect(btn_yzi_npy, &QPushButton::clicked, dlg, [pw](){ pw->zoomInY(); });
-    connect(btn_yzo_npy, &QPushButton::clicked, dlg, [pw](){ pw->zoomOutY(); });
-
-    ctrl_l->addWidget(lbl_thr);
-    ctrl_l->addWidget(spin_thr);
-    ctrl_l->addWidget(chk_onesided_npy);
-    ctrl_l->addWidget(btn_calc_th_npy);
-    ctrl_l->addItem(new QSpacerItem(8, 1, QSizePolicy::Fixed, QSizePolicy::Minimum));
-    ctrl_l->addWidget(btn_yzi_npy);
-    ctrl_l->addWidget(btn_yzo_npy);
-    ctrl_l->addItem(new QSpacerItem(8, 1, QSizePolicy::Fixed, QSizePolicy::Minimum));
-    ctrl_l->addWidget(btn_style_npy);
-    ctrl_l->addWidget(btn_exp_npy);
-    ctrl_l->addWidget(btn_exp_pdf_npy);
-    ctrl_l->addWidget(btn_exp_png_npy);
-
-    // Trim row
-    int64_t n_full_npy = static_cast<int64_t>(tstat_ptr->size());
-    auto* trim_row_npy = new QWidget(dlg);
-    auto* trim_l_npy   = new QHBoxLayout(trim_row_npy);
-    trim_l_npy->setContentsMargins(4, 0, 4, 0);
-    auto* sp_excl_start_npy = new QSpinBox; sp_excl_start_npy->setRange(0, static_cast<int>(n_full_npy / 2));
-    auto* sp_excl_end_npy   = new QSpinBox; sp_excl_end_npy->setRange(0, static_cast<int>(n_full_npy / 2));
-    sp_excl_start_npy->setToolTip("Samples to exclude from the start");
-    sp_excl_end_npy->setToolTip("Samples to exclude from the end");
-    auto* lbl_vis_npy = new QLabel; lbl_vis_npy->setTextFormat(Qt::RichText);
-
-    auto upd_lbl_npy = [=]() {
-        lbl_vis_npy->setText(QString("Exporting <b>%1</b> / %2 samples")
-            .arg(current_ptr->size()).arg(n_full_npy));
-    };
-    // Spinbox trim: rebuild current_ptr from original
-    auto skip_npy = std::make_shared<bool>(false);
-    auto do_trim_npy = [=]() {
-        int ts = sp_excl_start_npy->value(), te = sp_excl_end_npy->value();
-        int64_t s = ts, e = std::max<int64_t>(ts + 1, n_full_npy - te);
-        *current_ptr = std::vector<float>(tstat_ptr->begin() + s, tstat_ptr->begin() + e);
-        *skip_npy = true; pw->clearCropRanges(); *skip_npy = false;
-        pw->replaceMemTrace(0, current_ptr);
-        upd_lbl_npy();
-    };
-    // Cut confirmed: physically splice the selected range out of current_ptr
-    connect(pw, &PlotWidget::cropRangesChanged, dlg, [=]() {
-        if (*skip_npy) return;
-        const auto& cr = pw->cropRanges();
-        if (cr.empty()) return;
-        std::vector<std::pair<int64_t,int64_t>> cuts(cr.begin(), cr.end());
-        std::sort(cuts.begin(), cuts.end(),
-                  [](const auto& a, const auto& b){ return a.first > b.first; });
-        for (const auto& r : cuts) {
-            auto s = std::max<int64_t>(0, r.first);
-            auto e = std::min<int64_t>((int64_t)current_ptr->size(), r.second);
-            if (s < e) current_ptr->erase(current_ptr->begin() + s, current_ptr->begin() + e);
-        }
-        *skip_npy = true; pw->clearCropRanges(); *skip_npy = false;
-        pw->replaceMemTrace(0, current_ptr);
-        upd_lbl_npy();
-    });
-    connect(sp_excl_start_npy, QOverload<int>::of(&QSpinBox::valueChanged), dlg, [=](int){ do_trim_npy(); });
-    connect(sp_excl_end_npy,   QOverload<int>::of(&QSpinBox::valueChanged), dlg, [=](int){ do_trim_npy(); });
-    upd_lbl_npy();
-
-    trim_l_npy->addWidget(new QLabel("Exclude:"));
-    trim_l_npy->addWidget(new QLabel("start"));
-    trim_l_npy->addWidget(sp_excl_start_npy);
-    trim_l_npy->addWidget(new QLabel("end"));
-    trim_l_npy->addWidget(sp_excl_end_npy);
-    trim_l_npy->addWidget(new QLabel("samples  —"));
-    trim_l_npy->addWidget(lbl_vis_npy);
-    trim_l_npy->addStretch();
-
-    auto* vl = new QVBoxLayout(dlg);
-    vl->setContentsMargins(4, 4, 4, 4); vl->setSpacing(4);
-    vl->addWidget(ctrl);
-    vl->addWidget(trim_row_npy);
-    vl->addWidget(pw, 1);
-    dlg->show();
-}
-
 void MainWindow::onLoadNpyHeatmap() {
     QString path = pickOpenFile(
         this, "Load heatmap NPY", recentDir("npy"), "NumPy files (*.npy);;All files (*)");
@@ -3286,14 +2814,10 @@ void MainWindow::onLoadSpectrumNpz() {
             const double x0 = xdata.front(), x1 = xdata.back();
             const double step = (x1 - x0) / static_cast<double>(xdata.size() - 1);
             const double top  = std::max(std::abs(x0), std::abs(x1));
-            double  unit_scale = 1.0;
-            QString unit_name  = "Hz";
-            if      (top >= 1e9) { unit_scale = 1e9; unit_name = "GHz"; }
-            else if (top >= 1e6) { unit_scale = 1e6; unit_name = "MHz"; }
-            else if (top >= 1e3) { unit_scale = 1e3; unit_name = "kHz"; }
-            x_scale  = step / unit_scale;
-            x_offset = x0   / unit_scale;
-            x_label  = QString("Frequency (%1)").arg(unit_name);
+            const FreqUnit u = freqUnitFor(top);
+            x_scale  = step / u.scale;
+            x_offset = x0   / u.scale;
+            x_label  = QString("Frequency (%1)").arg(u.name);
         } else {
             x_label = curves[static_cast<size_t>(x_idx)].name;
         }
@@ -4289,7 +3813,7 @@ bool MainWindow::computeAndStoreAlignment(const std::vector<int32_t>& shifts, in
                                            int output_mode, int32_t tile_size, int32_t tile_idx,
                                            QWidget* msg_parent, QString& err)
 {
-    if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+    if (!hasTraceDs() || !activeDs().file) {
         err = "No trace tab is active to store the alignment on.";
         return false;
     }
@@ -4397,7 +3921,7 @@ bool MainWindow::runAlignPatternsChainStep(const ChainStep& step, QWidget* msg_p
 // (memory warnings, "no path set" export prompts).
 // ---------------------------------------------------------------------------
 bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QString& err) {
-    if (!hasActiveDs() || activeDs().is_result) {
+    if (!hasTraceDs()) {
         err = "No file loaded.";
         return false;
     }
@@ -4409,26 +3933,14 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
         // Same tail as onAddTransform(), minus the interactive createTransform() call.
         saveSnapshot();
         activeDs().pipeline.push_back(tx);
-        rebuildTransformList();
-        updateFileInfo();
-        if (activeDs().plot_file_backed)
-            plotWidget()->setTransforms(activeDs().pipeline);
-        else
-            rebakeAlignedView();
-        plotWidget()->update();
+        pipelineChanged(/*prepare=*/false);
         return true;
     }
 
     case ChainStep::Kind::ClearPipeline: {
         saveSnapshot();
         activeDs().pipeline.clear();
-        rebuildTransformList();
-        updateFileInfo();
-        if (activeDs().plot_file_backed)
-            plotWidget()->setTransforms({});
-        else
-            rebakeAlignedView();
-        plotWidget()->update();
+        pipelineChanged(/*prepare=*/false);
         return true;
     }
 
@@ -4620,7 +4132,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
 // steps against the active dataset. See inc/chain.h for the step model.
 // ---------------------------------------------------------------------------
 void MainWindow::onChainEditor() {
-    if (!hasActiveDs() || activeDs().is_result) {
+    if (!hasTraceDs()) {
         QMessageBox::information(this, "Chain Editor", "No file loaded.");
         return;
     }
@@ -4694,7 +4206,7 @@ void MainWindow::onChainEditor() {
     // ── Export sub-dialog ──────────────────────────────────────────────────
     auto addExportStep = [=]() {
         // The Chain Editor stays open while the user switches tabs.
-        if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+        if (!hasTraceDs() || !activeDs().file) {
             QMessageBox::information(dlg, "Add Step — Export",
                 "Select a trace tab first: the export options come from its file.");
             return;
@@ -4824,7 +4336,7 @@ void MainWindow::onChainEditor() {
             if (!p.isEmpty()) le_path->setText(p);
         });
 
-        auto* bb = addOkCancel(fl, &d);
+        addOkCancel(fl, &d);
         if (d.exec() != QDialog::Accepted) return;
 
         ChainStep s;
@@ -4865,7 +4377,7 @@ void MainWindow::onChainEditor() {
         QAction* act_load_sh = menu.addAction("Load Shifts…");
         QAction* act_ttest   = menu.addAction("Run T-test…");
         QAction* act_patterns = menu.addAction("Align Patterns (current patterns)");
-        act_patterns->setEnabled(hasActiveDs() && !activeDs().is_result && !activeDs().patterns.empty());
+        act_patterns->setEnabled(hasTraceDs() && !activeDs().patterns.empty());
         // Steps from the chain step registry (modules), by their order.
         std::vector<std::pair<QAction*, const ChainStepInfo*>> module_acts;
         const auto module_steps = ChainStepRegistry::instance().sorted();
@@ -4969,7 +4481,7 @@ void MainWindow::onChainEditor() {
 
     connect(btn_run, &QPushButton::clicked, dlg, [=]() {
         if (steps->empty()) return;
-        if (!hasActiveDs() || activeDs().is_result) {
+        if (!hasTraceDs()) {
             QMessageBox::information(dlg, "Chain Editor", "No file loaded.");
             return;
         }
@@ -5228,7 +4740,7 @@ static bool runAddLabelDialog(QWidget* parent, int max_byte, LabelDef& def)
 }
 
 void MainWindow::onExportDataset() {
-    if (!hasActiveDs() || activeDs().is_result) {
+    if (!hasTraceDs()) {
         QMessageBox::information(this, "Export Dataset", "No file loaded.");
         return;
     }
