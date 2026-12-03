@@ -37,8 +37,16 @@ struct NpyArray {
     bool    is_unsigned   = false;
     std::vector<uint8_t> payload;
 };
-// Supports |u1 |i1 |b1 <u2 <i2 <u4 <i4 <u8 <i8 <f4 <f8.
+// Supports |u1 |i1 |b1 <u2 <i2 <u4 <i4 <u8 <i8 <f4 <f8. Fails if the payload
+// is shorter than the shape says.
 bool parseNpyArray(const std::vector<uint8_t>& buf, NpyArray& out, QString& err);
+
+// Elements in the array (the product of its shape).
+int64_t npyElementCount(const NpyArray& a);
+// Element i (in storage order) of a parsed array, as its dtype means it:
+// unsigned stays unsigned, floats are converted.
+double  npyElementAsDouble(const NpyArray& a, int64_t i);
+int64_t npyElementAsInt64(const NpyArray& a, int64_t i);
 
 struct TraceLabels {
     std::vector<uint8_t> data;       // n_traces × data_length, row-major

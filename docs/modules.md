@@ -84,9 +84,8 @@ That entry gives the stage:
 | `detail` | Text in brackets in a chain step list. Defaults to `key=value, …`. |
 | `matches` | Finds the entry from a stage's `name()`. Defaults to "starts with `short_name`". |
 
-`describe`, `legacy_index` and `from_legacy` exist for the built-in stages
-only (their own editors, and chain files from before stages had ids). A module
-leaves them unset.
+`describe` and `editor_index` exist for the built-in stages only (they have
+their own editors in the GUI). A module leaves them unset.
 
 ### Parameters
 

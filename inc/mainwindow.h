@@ -244,8 +244,8 @@ private:
     std::shared_ptr<ITransform> createTransformById(const QString& id,
                                                     QJsonObject* params_out = nullptr);
     // The built-in stages' own editors, by their original number
-    // (TransformInfo::legacy_index).
-    std::shared_ptr<ITransform> createTransform(int legacy_index);
+    // (TransformInfo::editor_index).
+    std::shared_ptr<ITransform> createTransform(int editor_index);
     // Split out of createTransform()'s switch because, unlike the other
     // stages, these two are configured in real frequency units and so need
     // the sample-rate plumbing (and, for excision, a band table) that would

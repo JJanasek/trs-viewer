@@ -38,8 +38,8 @@ ChainStep roundTrip(const ChainStep& in) {
     return out.empty() ? ChainStep{} : out[0];
 }
 
-// Writes a chain.json by hand with an AddTransform step that carries only the
-// fields that existed before this work, to prove an older file still loads.
+// Writes a chain.json by hand with an AddTransform step in the format from
+// before stages had ids (a number and one fixed set of fields).
 QString writeLegacyChain(const QTemporaryDir& dir, int transform_type) {
     QJsonObject step;
     step["kind"]           = "add_transform";
@@ -106,31 +106,6 @@ TEST(ChainFilter, DescribeThenBuildPreservesZeroPhase) {
     EXPECT_EQ(f->type(), BiquadFilterTransform::FilterType::Bandpass);
     EXPECT_NEAR(f->cutoff(), 0.3f, 1e-6);
     EXPECT_NEAR(f->q(), 4.0f, 1e-6);
-}
-
-// A chain written before zero-phase existed must keep replaying the causal
-// filter it was authored with, not silently switch behaviour.
-TEST(ChainFilter, LegacyChainStaysCausal) {
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    const QString path = writeLegacyChain(dir, 10);
-
-    std::vector<ChainStep> steps;
-    QString err;
-    ASSERT_TRUE(loadChain(path, steps, err)) << err.toStdString();
-    ASSERT_EQ(steps.size(), 1u);
-    EXPECT_EQ(steps[0].transform_id, "filter");
-    EXPECT_FALSE(steps[0].transform_params.value("zero_phase").toBool());
-
-    auto tx = buildTransformFromStep(steps[0]);
-    auto* f = dynamic_cast<BiquadFilterTransform*>(tx.get());
-    ASSERT_NE(f, nullptr);
-    EXPECT_FALSE(f->zeroPhase());
-    EXPECT_FALSE(f->requiresWholeTrace());
-    // The old file's fields, read as this stage's parameters.
-    EXPECT_EQ(static_cast<int>(f->type()), 3);
-    EXPECT_NEAR(f->cutoff(), 0.1f, 1e-6);
-    EXPECT_NEAR(f->q(), 0.707f, 1e-6);
 }
 
 // ---------------------------------------------------------------------------
@@ -253,65 +228,6 @@ TEST(ChainSpectralExcise, EmptyBandListRoundTrips) {
 // Chain files from before stages had ids
 // ---------------------------------------------------------------------------
 
-// Those files store a number for the stage. Every number must still load as
-// the stage it was saved as, with the old fields as its parameters.
-TEST(ChainCompat, LegacyTypeIndicesStillMapToTheSameTransforms) {
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-
-    // writeLegacyChain(): i_window 64, i_stride 4, i_hop 32, d_overlap 0.5,
-    // d_value 1.25, d_q 0.707, d_cutoff 0.1, i_choice 3.
-    const std::vector<std::pair<int, const char*>> expect = {
-        {0, "abs"}, {1, "negate"}, {2, "moving_average"}, {3, "window_resample"},
-        {4, "stride_resample"}, {5, "offset"}, {6, "scale"}, {7, "fft_magnitude"},
-        {8, "stft_magnitude"}, {9, "gaussian_noise"}, {10, "filter"},
-        {11, "harmonic_notch"}, {12, "spectral_excise"}, {13, "periodic_subtract"},
-        {14, "demodulate"},
-    };
-    for (auto [type, id] : expect) {
-        const QString path = writeLegacyChain(dir, type);
-        std::vector<ChainStep> steps;
-        QString err;
-        ASSERT_TRUE(loadChain(path, steps, err)) << "type " << type;
-        ASSERT_EQ(steps.size(), 1u);
-        EXPECT_EQ(steps[0].transform_id, id) << "type " << type;
-        auto tx = buildTransformFromStep(steps[0]);
-        ASSERT_NE(tx, nullptr) << "type " << type;
-
-        if (auto* t = dynamic_cast<MovingAverageTransform*>(tx.get())) {
-            EXPECT_EQ(t->windowSize(), 64);
-        } else if (auto* t = dynamic_cast<WindowResampleTransform*>(tx.get())) {
-            EXPECT_EQ(t->windowSize(), 64);
-            EXPECT_NEAR(t->overlap(), 0.5, 1e-6);
-        } else if (auto* t = dynamic_cast<StrideResampleTransform*>(tx.get())) {
-            EXPECT_EQ(t->stride(), 4);
-        } else if (auto* t = dynamic_cast<OffsetTransform*>(tx.get())) {
-            EXPECT_NEAR(t->offset(), 1.25, 1e-6);
-        } else if (auto* t = dynamic_cast<ScaleTransform*>(tx.get())) {
-            EXPECT_NEAR(t->scale(), 1.25, 1e-6);
-        } else if (auto* t = dynamic_cast<FFTMagnitudeTransform*>(tx.get())) {
-            EXPECT_EQ(static_cast<int>(t->window()), 3);
-        } else if (auto* t = dynamic_cast<STFTMagnitudeTransform*>(tx.get())) {
-            EXPECT_EQ(t->windowSize(), 64);
-            EXPECT_EQ(t->hopSize(), 32);
-            EXPECT_EQ(static_cast<int>(t->window()), 3);
-        } else if (auto* t = dynamic_cast<GaussianNoiseTransform*>(tx.get())) {
-            EXPECT_NEAR(t->noiseStd(), 1.25, 1e-6);
-        } else if (auto* t = dynamic_cast<HarmonicNotchTransform*>(tx.get())) {
-            EXPECT_NEAR(t->f0(), 0.1f, 1e-6);
-            EXPECT_EQ(t->harmonics(), 1);        // the default an old file gets
-            EXPECT_FALSE(t->zeroPhase());
-        } else if (auto* t = dynamic_cast<PeriodicSubtractTransform*>(tx.get())) {
-            EXPECT_DOUBLE_EQ(t->period(), 0.0);  // ...and here: auto, 8 to 100000
-            EXPECT_EQ(t->autoMin(), 8);
-            EXPECT_EQ(t->autoMax(), 100000);
-            EXPECT_NEAR(t->autoMinCorrelation(), 0.3, 1e-9);
-        } else if (auto* t = dynamic_cast<ComplexDemodulateTransform*>(tx.get())) {
-            EXPECT_NEAR(t->center(), 0.1f, 1e-6);
-        }
-    }
-}
-
 // A chain saved now names the stage by id, and loads as the same stage.
 TEST(ChainCompat, SavedFileNamesTheStageById) {
     QTemporaryDir dir;
@@ -428,18 +344,15 @@ TEST(ChainCompat, UnknownTransformReturnsNullptr) {
     }
 }
 
-// ...and so must an old file's number that no stage has.
-TEST(ChainCompat, UnknownLegacyIndexLoadsButCannotBeBuilt) {
+// A chain file from before stages had ids is refused with a reason, not
+// loaded as something else.
+TEST(ChainCompat, PreRegistryChainFilesAreRefused) {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    for (int bogus : {15, 99, -1, 1000}) {
-        std::vector<ChainStep> steps;
-        QString err;
-        ASSERT_TRUE(loadChain(writeLegacyChain(dir, bogus), steps, err)) << bogus;
-        ASSERT_EQ(steps.size(), 1u);
-        EXPECT_EQ(buildTransformFromStep(steps[0]), nullptr) << bogus;
-        EXPECT_TRUE(steps[0].summary().contains("Unknown transform")) << bogus;
-    }
+    std::vector<ChainStep> steps;
+    QString err;
+    EXPECT_FALSE(loadChain(writeLegacyChain(dir, 2), steps, err));
+    EXPECT_TRUE(err.contains("transform")) << err.toStdString();
 }
 
 // ---------------------------------------------------------------------------

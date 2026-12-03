@@ -112,11 +112,10 @@ struct TransformInfo {
     // Finds this entry for a stage name; unset = starts with stage_prefix.
     std::function<bool(const QString& stage_name)> matches;
 
-    // Chain files written before the registry stored a number and a fixed set
-    // of fields for every stage: that number, and the Params those fields
-    // stand for. Built-in stages only; new ones leave both unset.
-    int legacy_index = -1;
-    std::function<Params(const QJsonObject& legacy_step)> from_legacy;
+    // Built-in stages only: which of the GUI's own editors makes this stage
+    // (MainWindow::createTransform). New stages leave it unset and get the
+    // ParamSpec editor.
+    int editor_index = -1;
 
     QString shortName() const { return short_name.isEmpty() ? name : short_name; }
 };
@@ -134,7 +133,6 @@ public:
     const std::vector<TransformInfo>& all() const { return infos_; }
 
     const TransformInfo* find(const QString& id) const;
-    const TransformInfo* findLegacy(int legacy_index) const;
     // For a stage already in a pipeline, from its ITransform::name().
     const TransformInfo* findForStage(const QString& stage_name) const;
 

@@ -761,7 +761,15 @@ bool computeTemplateMatch(
     const int64_t n_lags = (search_eff - template_eff) / lag_stride + 1;
     if (n_lags < 1) { error = "No valid lag positions."; return false; }
 
-    const int n = num_traces;
+    // Traces marked kAlignDiscardShift get no row, as in the other methods.
+    std::vector<int32_t> kept;
+    kept.reserve(static_cast<size_t>(num_traces));
+    for (int32_t ti = 0; ti < num_traces; ti++) {
+        const int32_t s = ti < static_cast<int32_t>(shifts.size()) ? shifts[static_cast<size_t>(ti)] : 0;
+        if (s != kAlignDiscardShift) kept.push_back(ti);
+    }
+    const int n = static_cast<int>(kept.size());
+    if (n < 1) { error = "Every trace in the range is discarded by the alignment."; return false; }
 
     // Memory guard: output matrix only (n_traces × n_lags floats); per-trace
     // work buffers are tiny in comparison.
@@ -795,11 +803,12 @@ bool computeTemplateMatch(
 
     std::vector<float> raw_full(static_cast<size_t>(peakCountForRaw(pipeline, search_num_samples)));
 
-    for (int ti = 0; ti < n; ti++) {
-        if (progress && !progress(ti, n)) { error = "Cancelled."; return false; }
+    for (int row_i = 0; row_i < n; row_i++) {
+        if (progress && !progress(row_i, n)) { error = "Cancelled."; return false; }
 
-        int32_t shift = (ti < static_cast<int>(shifts.size())) ? shifts[ti] : 0;
-        int32_t src   = first_trace + ti;
+        const int32_t ti    = kept[static_cast<size_t>(row_i)];
+        const int32_t shift = ti < static_cast<int32_t>(shifts.size()) ? shifts[static_cast<size_t>(ti)] : 0;
+        const int32_t src   = first_trace + ti;
         const int64_t adj_start = search_first_sample + shift;
 
         std::fill(raw_full.begin(), raw_full.end(), 0.0f);
@@ -813,7 +822,7 @@ bool computeTemplateMatch(
         int64_t n_out = search_num_samples;
         for (const auto& t : pipeline) n_out = t->apply(raw_full.data(), n_out, 0);
 
-        float* row = out.matrix.data() + static_cast<size_t>(ti) * static_cast<size_t>(n_lags);
+        float* row = out.matrix.data() + static_cast<size_t>(row_i) * static_cast<size_t>(n_lags);
         // Lags whose placement fits in what the pipeline returned; the rest stay 0.
         const int64_t n_fit = n_out < template_eff ? 0
             : std::min<int64_t>(n_lags, (n_out - template_eff) / lag_stride + 1);
@@ -833,5 +842,7 @@ bool computeTemplateMatch(
     out.tm_template_len        = template_eff;
     out.tm_search_first_sample = search_first_sample;
     out.tm_lag_stride          = lag_stride;
+    out.tm_traces.reserve(kept.size());
+    for (int32_t ti : kept) out.tm_traces.push_back(first_trace + ti);
     return true;
 }

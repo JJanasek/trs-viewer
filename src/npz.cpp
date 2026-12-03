@@ -1,4 +1,6 @@
 #include "npz.h"
+
+#include <climits>
 #include "file_format.h"
 
 #include <QDir>
@@ -7,6 +9,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -413,7 +416,41 @@ bool parseNpyArray(const std::vector<uint8_t>& buf, NpyArray& out, QString& err)
 
     size_t data_start = hstart + hlen;
     out.payload.assign(buf.begin() + static_cast<std::ptrdiff_t>(data_start), buf.end());
+    int64_t n = 1;
+    for (int64_t d : out.shape) {
+        if (d < 0 || (d > 0 && n > INT64_MAX / d)) { err = "Invalid NPY shape."; return false; }
+        n *= d;
+    }
+    if (n > static_cast<int64_t>(out.payload.size()) / out.elem_size) {
+        err = "NPY entry is truncated: its data is shorter than its shape."; return false;
+    }
     return true;
+}
+
+int64_t npyElementCount(const NpyArray& a) {
+    int64_t n = 1;
+    for (int64_t d : a.shape) n *= d;
+    return n;
+}
+
+int64_t npyElementAsInt64(const NpyArray& a, int64_t i) {
+    const uint8_t* p = a.payload.data() + i * a.elem_size;
+    if (a.param_type == TrsParamType::FLOAT || a.param_type == TrsParamType::DOUBLE)
+        return static_cast<int64_t>(npyElementAsDouble(a, i));
+    switch (a.elem_size) {
+    case 1: return a.is_unsigned ? p[0] : static_cast<int8_t>(p[0]);
+    case 2: { uint16_t x; std::memcpy(&x, p, 2); return a.is_unsigned ? x : static_cast<int16_t>(x); }
+    case 4: { uint32_t x; std::memcpy(&x, p, 4); return a.is_unsigned ? x : static_cast<int32_t>(x); }
+    default: { int64_t x; std::memcpy(&x, p, 8); return x; }
+    }
+}
+
+double npyElementAsDouble(const NpyArray& a, int64_t i) {
+    const uint8_t* p = a.payload.data() + i * a.elem_size;
+    if (a.param_type == TrsParamType::FLOAT) { float x; std::memcpy(&x, p, 4); return x; }
+    if (a.param_type == TrsParamType::DOUBLE) { double x; std::memcpy(&x, p, 8); return x; }
+    if (a.elem_size == 8 && a.is_unsigned) { uint64_t x; std::memcpy(&x, p, 8); return static_cast<double>(x); }
+    return static_cast<double>(npyElementAsInt64(a, i));
 }
 
 namespace {

@@ -310,3 +310,15 @@ TEST(TTestAccumulator, AddTracesEqualsAddTraceInOrder) {
     ASSERT_TRUE(batched.compute(got, err, 4)) << err;
     EXPECT_EQ(got, want);
 }
+
+// With a single trace in a group there is no variance to estimate the
+// Welch degrees of freedom from: n0 + n1 − 2, not a division by zero.
+TEST(TTestAccumulator, WelchDfOfAOneTraceGroupIsFinite) {
+    TTestAccumulator acc(2);
+    addTrace(acc, 0, {1.f, 2.f});
+    for (int i = 0; i < 4; ++i) addTrace(acc, 1, {static_cast<float>(i), 1.f});
+    std::vector<double> df;
+    acc.computeWelchDf(df);
+    ASSERT_EQ(df.size(), 2u);
+    for (double d : df) EXPECT_EQ(d, 3.0);
+}

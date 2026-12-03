@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 #include <limits>
 
 namespace ta {
@@ -61,23 +62,13 @@ bool getAny(const NpzFile& f, const std::string& name, std::vector<T>& out, std:
     NpyArray a;
     QString qerr;
     if (!parseNpyArray(it->second, a, qerr)) { err = name + ": " + qerr.toStdString(); return false; }
-    int64_t n = 1;
-    for (int64_t d : a.shape) n *= d;
-    if (static_cast<int64_t>(a.payload.size()) < n * a.elem_size) { err = name + ": truncated"; return false; }
+    if (a.fortran_order && a.shape.size() > 1) { err = name + ": Fortran-ordered arrays are not supported"; return false; }
+    const int64_t n = npyElementCount(a);
     shape = a.shape;
     out.resize(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; i++) {
-        const uint8_t* p = a.payload.data() + i * a.elem_size;
-        double v = 0;
-        if (a.param_type == TrsParamType::FLOAT) { float x; std::memcpy(&x, p, 4); v = x; }
-        else if (a.param_type == TrsParamType::DOUBLE) { std::memcpy(&v, p, 8); }
-        else switch (a.elem_size) {
-            case 1: v = a.param_type == TrsParamType::BOOL ? p[0] : static_cast<int8_t>(p[0]); break;
-            case 2: { int16_t x; std::memcpy(&x, p, 2); v = x; break; }
-            case 4: { int32_t x; std::memcpy(&x, p, 4); v = x; break; }
-            default: { int64_t x; std::memcpy(&x, p, 8); out[static_cast<size_t>(i)] = static_cast<T>(x); continue; }
-        }
-        out[static_cast<size_t>(i)] = static_cast<T>(v);
+        if constexpr (std::is_integral_v<T>) out[static_cast<size_t>(i)] = static_cast<T>(npyElementAsInt64(a, i));
+        else                                 out[static_cast<size_t>(i)] = static_cast<T>(npyElementAsDouble(a, i));
     }
     return true;
 }

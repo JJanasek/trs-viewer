@@ -316,3 +316,32 @@ TEST(Captures, NamesKeepTheirFolder) {
     EXPECT_EQ(traceFileName("/x/run_1/a.trs"), "a.trs");
     EXPECT_EQ(traceFileName("traces.npy"), "traces.npy");
 }
+
+// Unsigned values read as unsigned, whatever their width.
+TEST(Npy, UnsignedElementsKeepTheirValue) {
+    const uint8_t  u1[] = {200, 255};
+    const uint16_t u2[] = {40000, 65535};
+    const uint32_t u4[] = {3000000000u, 1};
+    const int8_t   i1[] = {-56, 5};
+    NpyArray a;
+    QString err;
+    ASSERT_TRUE(parseNpyArray(npy("|u1", "(2,)", u1, sizeof u1), a, err)) << err.toStdString();
+    EXPECT_EQ(npyElementAsInt64(a, 0), 200);
+    EXPECT_EQ(npyElementAsDouble(a, 1), 255.0);
+    ASSERT_TRUE(parseNpyArray(npy("<u2", "(2,)", u2, sizeof u2), a, err));
+    EXPECT_EQ(npyElementAsInt64(a, 0), 40000);
+    ASSERT_TRUE(parseNpyArray(npy("<u4", "(2,)", u4, sizeof u4), a, err));
+    EXPECT_EQ(npyElementAsInt64(a, 0), 3000000000LL);
+    ASSERT_TRUE(parseNpyArray(npy("|i1", "(2,)", i1, sizeof i1), a, err));
+    EXPECT_EQ(npyElementAsInt64(a, 0), -56);
+    EXPECT_EQ(npyElementCount(a), 2);
+}
+
+// A payload shorter than the shape is refused, not read past its end.
+TEST(Npy, ATruncatedPayloadIsRefused) {
+    const float v[] = {1, 2, 3};
+    NpyArray a;
+    QString err;
+    EXPECT_FALSE(parseNpyArray(npy("<f4", "(2, 2)", v, sizeof v), a, err));
+    EXPECT_TRUE(parseNpyArray(npy("<f4", "(3,)", v, sizeof v), a, err)) << err.toStdString();
+}

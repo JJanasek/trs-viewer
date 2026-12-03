@@ -168,13 +168,6 @@ const TransformInfo* TransformRegistry::find(const QString& id) const {
     return nullptr;
 }
 
-const TransformInfo* TransformRegistry::findLegacy(int legacy_index) const {
-    if (legacy_index < 0) return nullptr;
-    for (const TransformInfo& i : infos_)
-        if (i.legacy_index == legacy_index) return &i;
-    return nullptr;
-}
-
 const TransformInfo* TransformRegistry::findForStage(const QString& stage_name) const {
     for (const TransformInfo& i : infos_) {
         if (i.matches) {

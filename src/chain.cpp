@@ -261,23 +261,13 @@ bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err) {
     }
     switch (s.kind) {
     case ChainStep::Kind::AddTransform:
-        if (o.value("transform").isString()) {
-            s.transform_id     = o.value("transform").toString();
-            s.transform_params = o.value("params").toObject();
-        } else {
-            // Before stages had ids: a number, and one fixed set of fields
-            // shared by every stage. The registry entry with that number
-            // knows which of the fields are its own.
-            const int legacy = o.value("transform_type").toInt();
-            const TransformInfo* info = TransformRegistry::instance().findLegacy(legacy);
-            if (info) {
-                s.transform_id     = info->id;
-                s.transform_params = info->from_legacy ? info->from_legacy(o) : QJsonObject();
-            } else {
-                s.transform_id     = QString("legacy_%1").arg(legacy);
-                s.transform_params = QJsonObject();
-            }
+        if (!o.value("transform").isString()) {
+            err = "Add Transform step without a \"transform\" id (chain files from before "
+                  "the transform registry are no longer read: rebuild and save the chain again)";
+            return false;
         }
+        s.transform_id     = o.value("transform").toString();
+        s.transform_params = o.value("params").toObject();
         break;
     case ChainStep::Kind::ClearPipeline:
     case ChainStep::Kind::Reload:

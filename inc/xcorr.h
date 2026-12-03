@@ -33,7 +33,13 @@ struct XCorrResult {
     int64_t  tm_template_len        = 0; // template length after pipeline (samples)
     int64_t  tm_search_first_sample = 0; // absolute sample index where lag 0 starts
     int32_t  tm_lag_stride          = 1; // samples between consecutive lag columns
+    std::vector<int32_t> tm_traces;      // file trace index of each row (discarded traces have none)
 };
+
+// The file trace a Template Match row stands for.
+inline int32_t tmRowTrace(const XCorrResult& r, int32_t row) {
+    return row >= 0 && row < static_cast<int32_t>(r.tm_traces.size()) ? r.tm_traces[static_cast<size_t>(row)] : row;
+}
 
 // progress(done, total) → return false to cancel
 using XCorrProgress = std::function<bool(int32_t, int32_t)>;
@@ -97,7 +103,8 @@ bool computeTwoWindowCorr(
 // Template matching: extract a fixed template from one trace/region, then slide
 // it across the search window of each of num_traces traces, computing the
 // normalised cross-correlation (NCC) at every lag. out.matrix is row-major
-// n_traces × n_lags: matrix[ti * n_lags + lag].
+// n_traces × n_lags: matrix[row * n_lags + lag]. Traces whose shift is
+// kAlignDiscardShift get no row; out.tm_traces gives each row's trace.
 // template_trace is an absolute trace index (need not be inside [first_trace, first_trace+num_traces)).
 // lag_stride: step in samples between consecutive lag columns (>=1; 1 = every position).
 bool computeTemplateMatch(

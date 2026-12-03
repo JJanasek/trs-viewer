@@ -2634,7 +2634,8 @@ static bool exportTracesToTrs(
     const TrsHeader& h = src->header();
     int32_t n_req  = std::min(count, h.num_traces - first_trace);
     if (n_req <= 0) { err_out = "No traces to export."; return false; }
-    if (window_len <= 0) window_len = h.num_samples;
+    if (window_len <= 0) window_len = h.num_samples - base_sample;
+    if (window_len <= 0) { err_out = "The export window is empty."; return false; }
     // Bounds a shifted read may legitimately touch. The default (0/0) means
     // "the output window itself", which is what a tiled export needs — a shift
     // must not pull in a neighbouring tile's samples. A *cropped* export
@@ -2670,9 +2671,8 @@ static bool exportTracesToTrs(
     if (n_written_out) *n_written_out = n_traces;
 
     // Compute effective output sample count after pipeline transforms.
-    int64_t out_samples = n_samples;
-    for (const auto& t : pipeline)
-        out_samples = t->transformedCount(out_samples);
+    const int64_t out_samples = processedCountForRaw(pipeline, n_samples);
+    if (out_samples <= 0) { err_out = "The pipeline leaves no samples to export."; return false; }
 
     FILE* fp = std::fopen(out_path.toLocal8Bit().constData(), "wb");
     if (!fp) { err_out = "Cannot create file:\n" + out_path; return false; }
@@ -4040,7 +4040,8 @@ static bool exportTracesToNpy(
     const TrsHeader& h = src->header();
     int32_t n_req = std::min(count, h.num_traces - first_trace);
     if (n_req <= 0) { err_out = "No traces to export."; return false; }
-    if (window_len <= 0) window_len = h.num_samples;
+    if (window_len <= 0) window_len = h.num_samples - base_sample;
+    if (window_len <= 0) { err_out = "The export window is empty."; return false; }
     // Bounds a shifted read may legitimately touch. The default (0/0) means
     // "the output window itself", which is what a tiled export needs — a shift
     // must not pull in a neighbouring tile's samples. A *cropped* export
@@ -4076,8 +4077,8 @@ static bool exportTracesToNpy(
     int32_t n_out = static_cast<int32_t>(keep.size());
     if (n_written_out) *n_written_out = n_out;
 
-    int64_t out_samples = window_len;
-    for (const auto& t : pipeline) out_samples = t->transformedCount(out_samples);
+    const int64_t out_samples = processedCountForRaw(pipeline, window_len);
+    if (out_samples <= 0) { err_out = "The pipeline leaves no samples to export."; return false; }
 
     // Allocate full matrix (may be large)
     const size_t total = static_cast<size_t>(n_out) * static_cast<size_t>(out_samples);
@@ -4107,7 +4108,7 @@ static bool exportTracesToNpy(
         for (const auto& t : pipeline) t->reset();
         int64_t n_samp = window_len;
         for (const auto& t : pipeline) n_samp = t->apply(buf.data(), n_samp, 0);
-        std::copy(buf.begin(), buf.begin() + static_cast<size_t>(n_samp),
+        std::copy(buf.begin(), buf.begin() + std::clamp<int64_t>(n_samp, 0, out_samples),
                   matrix.begin() + static_cast<ptrdiff_t>(ki) * static_cast<ptrdiff_t>(out_samples));
     }
     if (progress) progress->setValue(n_out);
@@ -4135,7 +4136,8 @@ static bool exportTracesToNpz(
     const TrsHeader& h = src->header();
     int32_t n_req = std::min(count, h.num_traces - first_trace);
     if (n_req <= 0) { err_out = "No traces to export."; return false; }
-    if (window_len <= 0) window_len = h.num_samples;
+    if (window_len <= 0) window_len = h.num_samples - base_sample;
+    if (window_len <= 0) { err_out = "The export window is empty."; return false; }
     // Bounds a shifted read may legitimately touch. The default (0/0) means
     // "the output window itself", which is what a tiled export needs — a shift
     // must not pull in a neighbouring tile's samples. A *cropped* export
@@ -4171,8 +4173,8 @@ static bool exportTracesToNpz(
     int32_t n_out = static_cast<int32_t>(keep.size());
     if (n_written_out) *n_written_out = n_out;
 
-    int64_t out_samples = window_len;
-    for (const auto& t : pipeline) out_samples = t->transformedCount(out_samples);
+    const int64_t out_samples = processedCountForRaw(pipeline, window_len);
+    if (out_samples <= 0) { err_out = "The pipeline leaves no samples to export."; return false; }
 
     std::vector<float> traces(static_cast<size_t>(n_out) * static_cast<size_t>(out_samples));
     // buf must hold both the raw read (window_len) AND the post-pipeline output
@@ -4194,7 +4196,7 @@ static bool exportTracesToNpz(
         for (const auto& t : pipeline) t->reset();
         int64_t n_samp = window_len;
         for (const auto& t : pipeline) n_samp = t->apply(buf.data(), n_samp, 0);
-        std::copy(buf.begin(), buf.begin() + static_cast<size_t>(n_samp),
+        std::copy(buf.begin(), buf.begin() + std::clamp<int64_t>(n_samp, 0, out_samples),
                   traces.begin() + static_cast<ptrdiff_t>(ki) * static_cast<ptrdiff_t>(out_samples));
     }
     if (progress) progress->setValue(n_out);
@@ -4885,8 +4887,8 @@ std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
     const TransformInfo* info = TransformRegistry::instance().find(id);
     if (!info) return nullptr;
 
-    if (info->legacy_index >= 0 && info->describe) {
-        auto tx = createTransform(info->legacy_index);
+    if (info->editor_index >= 0 && info->describe) {
+        auto tx = createTransform(info->editor_index);
         if (tx && params_out) *params_out = info->describe(*tx);
         return tx;
     }
@@ -6506,7 +6508,7 @@ void MainWindow::onExportDataset() {
     prog.setWindowModality(Qt::WindowModal);
     prog.setMinimumDuration(400);
 
-    std::vector<float> trace_buf(static_cast<size_t>(std::max(raw_ns, eff_ns)));
+    std::vector<float> trace_buf(static_cast<size_t>(peakCountForRaw(ds_pipeline, raw_ns)));
     int32_t written = 0;
 
     for (int32_t ti = 0; ti < count; ti++) {
@@ -6538,7 +6540,7 @@ void MainWindow::onExportDataset() {
             n_out = t->apply(trace_buf.data(), n_out, 0);
 
         float* row = traces_flat.data() + static_cast<size_t>(ti) * static_cast<size_t>(eff_ns);
-        std::copy(trace_buf.begin(), trace_buf.begin() + n_out, row);
+        std::copy(trace_buf.begin(), trace_buf.begin() + std::clamp<int64_t>(n_out, 0, eff_ns), row);
         written++;
     }
     prog.setValue(count);

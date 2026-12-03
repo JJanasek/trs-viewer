@@ -135,6 +135,11 @@ void TTestAccumulator::computeWelchDf(std::vector<double>& df_out) const {
     df_out.resize(num_samples_);
     double n0 = static_cast<double>(N_[0]);
     double n1 = static_cast<double>(N_[1]);
+    // A group of fewer than two traces has no variance: no Welch estimate.
+    if (n0 < 2.0 || n1 < 2.0) {
+        std::fill(df_out.begin(), df_out.end(), std::max(0.0, n0 + n1 - 2.0));
+        return;
+    }
     for (int32_t s = 0; s < num_samples_; s++) {
         double mean0 = sum_[0][s] / n0;
         double mean1 = sum_[1][s] / n1;

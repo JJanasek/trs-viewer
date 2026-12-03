@@ -654,7 +654,9 @@ void runXCorr(Workspace& ws) {
             int64_t abs_sample = result_ptr->tm_search_first_sample
                                + static_cast<int64_t>(s2) * result_ptr->tm_lag_stride;
             lbl_hover->setText(
-                QString("Trace %1  lag %2 (sample %3)  NCC = %4").arg(s1).arg(s2).arg(abs_sample)
+                QString("Trace %1  lag %2 (sample %3)  NCC = %4")
+                    .arg(tmRowTrace(*result_ptr, s1))
+                    .arg(s2).arg(abs_sample)
                     .arg(static_cast<double>(val), 0, 'g', 6));
         } else {
             lbl_hover->setText(
@@ -787,7 +789,7 @@ void runXCorr(Workspace& ws) {
         auto* pfl = new QFormLayout(&pick);
         auto* lbl_avail = new QLabel(is_tm
             ? QString("%1 traces available (trace %2..%3)")
-                  .arg(rows).arg(first_trace).arg(first_trace + rows - 1)
+                  .arg(rows).arg(tmRowTrace(*result_ptr, 0)).arg(tmRowTrace(*result_ptr, rows - 1))
             : QString("%1 rows available").arg(rows));
         pfl->addRow(lbl_avail);
         auto* sp_pick_first = new QSpinBox;
@@ -827,7 +829,7 @@ void runXCorr(Workspace& ws) {
                 mat + static_cast<ptrdiff_t>(i) * cols + cols);
             pw->addTrace(std::move(trace),
                          themeTraceColor(i - sel_first),
-                         is_tm ? QString("Trace %1").arg(first_trace + i)
+                         is_tm ? QString("Trace %1").arg(tmRowTrace(*result_ptr, i))
                                : QString("C[%1,:]").arg(i));
         }
         pw->resetView();

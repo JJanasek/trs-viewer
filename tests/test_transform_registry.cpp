@@ -12,17 +12,14 @@
 
 TEST(TransformRegistry, BuiltinsComeFirstInTheirOriginalOrder) {
     // The first fifteen entries are the drop-down as it always was, and their
-    // legacy_index is their position: old chain files depend on it.
+    // editor_index is their position (MainWindow::createTransform's switch).
     const auto& all = TransformRegistry::instance().all();
     ASSERT_GE(all.size(), 15u);
     for (int i = 0; i < 15; i++) {
-        EXPECT_EQ(all[static_cast<size_t>(i)].legacy_index, i) << all[static_cast<size_t>(i)].id.toStdString();
-        EXPECT_EQ(TransformRegistry::instance().findLegacy(i), &all[static_cast<size_t>(i)]);
+        EXPECT_EQ(all[static_cast<size_t>(i)].editor_index, i) << all[static_cast<size_t>(i)].id.toStdString();
     }
     EXPECT_EQ(all[0].id, "abs");
     EXPECT_EQ(all[14].id, "demodulate");
-    EXPECT_EQ(TransformRegistry::instance().findLegacy(15), nullptr);
-    EXPECT_EQ(TransformRegistry::instance().findLegacy(-1), nullptr);
 }
 
 TEST(TransformRegistry, EveryEntryIsComplete) {
@@ -39,8 +36,10 @@ TEST(TransformRegistry, EveryEntryIsComplete) {
         if (t.params.empty()) {
             EXPECT_TRUE(static_cast<bool>(t.describe)) << id;
         }
-        // An old chain file's number needs the reader for its fields.
-        EXPECT_EQ(t.legacy_index >= 0, static_cast<bool>(t.from_legacy)) << id;
+        // A built-in GUI editor returns the stage, so it needs describe().
+        if (t.editor_index >= 0) {
+            EXPECT_TRUE(static_cast<bool>(t.describe)) << id;
+        }
 
         QSet<QString> keys;
         for (const ParamSpec& p : t.params) {
@@ -161,7 +160,7 @@ TEST(Params, NormalizedFillsDefaultsAndClamps) {
 TEST(ClipModule, IsRegisteredAfterTheBuiltins) {
     const TransformInfo* t = TransformRegistry::instance().find("clip");
     ASSERT_NE(t, nullptr) << "modules/ is not linked into this test";
-    EXPECT_EQ(t->legacy_index, -1);
+    EXPECT_EQ(t->editor_index, -1);
     EXPECT_GE(t - TransformRegistry::instance().all().data(), 15);
 }
 

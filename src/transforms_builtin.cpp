@@ -1,20 +1,16 @@
 // The built-in pipeline stages (processing.h), as registry entries.
 //
-// Their order is the order of the pipeline drop-down. legacy_index is the
-// number chain files stored before stages had ids, and from_legacy reads the
-// fixed fields those files used: both must stay exactly as they are, or old
-// chain files stop loading as what they were saved as.
+// Their order is the order of the pipeline drop-down.
 //
-// None of them lists params: each has its own editor in the GUI
-// (MainWindow::createTransform), which returns the stage itself; describe()
-// reads its parameters back.
+// None of them lists params: each has its own editor in the GUI, picked by
+// editor_index (MainWindow::createTransform), which returns the stage itself;
+// describe() reads its parameters back.
 
 #include "transform_registry.h"
 
 namespace {
 
 Params noParams(const ITransform&) { return {}; }
-Params noLegacyParams(const QJsonObject&) { return {}; }
 
 template <class T>
 const T& as(const ITransform& tx) {
@@ -43,8 +39,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.make = [](const Params&) { return std::make_shared<AbsTransform>(); };
         t.describe = noParams;
         t.detail = [](const Params&) { return QString(); };
-        t.legacy_index = 0;
-        t.from_legacy = noLegacyParams;
+        t.editor_index = 0;
         r.add(std::move(t));
     }
     // ---- 1: Negate ----
@@ -59,8 +54,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.make = [](const Params&) { return std::make_shared<NegateTransform>(); };
         t.describe = noParams;
         t.detail = [](const Params&) { return QString(); };
-        t.legacy_index = 1;
-        t.from_legacy = noLegacyParams;
+        t.editor_index = 1;
         r.add(std::move(t));
     }
     // ---- 2: Moving Average ----
@@ -82,10 +76,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"window", as<MovingAverageTransform>(tx).windowSize()}};
         };
         t.detail = [](const Params& p) { return QString("window=%1").arg(paramInt(p, "window")); };
-        t.legacy_index = 2;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"window", o.value("i_window").toInt()}};
-        };
+        t.editor_index = 2;
         r.add(std::move(t));
     }
     // ---- 3: Window Resample ----
@@ -113,11 +104,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return QString("window=%1, overlap=%2")
                 .arg(paramInt(p, "window")).arg(paramReal(p, "overlap"), 0, 'f', 2);
         };
-        t.legacy_index = 3;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"window", o.value("i_window").toInt()},
-                          {"overlap", o.value("d_overlap").toDouble()}};
-        };
+        t.editor_index = 3;
         r.add(std::move(t));
     }
     // ---- 4: Stride Resample ----
@@ -139,10 +126,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"stride", as<StrideResampleTransform>(tx).stride()}};
         };
         t.detail = [](const Params& p) { return QString("stride=%1").arg(paramInt(p, "stride")); };
-        t.legacy_index = 4;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"stride", o.value("i_stride").toInt()}};
-        };
+        t.editor_index = 4;
         r.add(std::move(t));
     }
     // ---- 5: Offset ----
@@ -162,10 +146,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"value", as<OffsetTransform>(tx).offset()}};
         };
         t.detail = [](const Params& p) { return QString("+%1").arg(paramReal(p, "value")); };
-        t.legacy_index = 5;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"value", o.value("d_value").toDouble()}};
-        };
+        t.editor_index = 5;
         r.add(std::move(t));
     }
     // ---- 6: Scale ----
@@ -186,10 +167,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"factor", as<ScaleTransform>(tx).scale()}};
         };
         t.detail = [](const Params& p) { return QString("×%1").arg(paramReal(p, "factor")); };
-        t.legacy_index = 6;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"factor", o.value("d_value").toDouble()}};
-        };
+        t.editor_index = 6;
         r.add(std::move(t));
     }
     // ---- 7: FFT Magnitude ----
@@ -213,10 +191,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.detail = [](const Params& p) {
             return QString("window fn #%1").arg(paramInt(p, "window_fn"));
         };
-        t.legacy_index = 7;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"window_fn", o.value("i_choice").toInt()}};
-        };
+        t.editor_index = 7;
         r.add(std::move(t));
     }
     // ---- 8: STFT Magnitude ----
@@ -246,12 +221,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.detail = [](const Params& p) {
             return QString("window=%1, hop=%2").arg(paramInt(p, "window")).arg(paramInt(p, "hop"));
         };
-        t.legacy_index = 8;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"window", o.value("i_window").toInt()},
-                          {"hop", o.value("i_hop").toInt()},
-                          {"window_fn", o.value("i_choice").toInt()}};
-        };
+        t.editor_index = 8;
         r.add(std::move(t));
     }
     // ---- 9: Gaussian Noise ----
@@ -270,10 +240,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"std", as<GaussianNoiseTransform>(tx).noiseStd()}};
         };
         t.detail = [](const Params& p) { return QString("σ=%1").arg(paramReal(p, "std")); };
-        t.legacy_index = 9;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"std", o.value("d_value").toDouble()}};
-        };
+        t.editor_index = 9;
         r.add(std::move(t));
     }
     // ---- 10: Filter ----
@@ -311,13 +278,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         };
         // The stage is called "<Type> Filter (…)".
         t.matches = [](const QString& n) { return n.contains(" Filter ("); };
-        t.legacy_index = 10;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"type", o.value("i_choice").toInt()},
-                          {"cutoff", o.value("d_cutoff").toDouble()},
-                          {"q", o.value("d_q").toDouble()},
-                          {"zero_phase", o.value("zero_phase").toBool(false)}};
-        };
+        t.editor_index = 10;
         r.add(std::move(t));
     }
     // ---- 11: Harmonic Notch ----
@@ -351,14 +312,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 .arg(paramBool(p, "odd_only") ? " odd" : "").arg(paramReal(p, "q"))
                 .arg(paramBool(p, "zero_phase") ? "zero-phase" : "causal");
         };
-        t.legacy_index = 11;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"f0", o.value("d_cutoff").toDouble()},
-                          {"harmonics", o.value("n_harmonics").toInt(1)},
-                          {"q", o.value("d_q").toDouble()},
-                          {"odd_only", o.value("odd_only").toBool(false)},
-                          {"zero_phase", o.value("zero_phase").toBool(false)}};
-        };
+        t.editor_index = 11;
         r.add(std::move(t));
     }
     // ---- 12: Spectral Excise ----
@@ -398,11 +352,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 .arg(b.size()).arg(b.size() == 1 ? "" : "s")
                 .arg(paramInt(p, "phase") == 1 ? "random" : "keep");
         };
-        t.legacy_index = 12;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"bands", o.value("bands").toString()},
-                          {"phase", o.value("phase_mode").toInt(0)}};
-        };
+        t.editor_index = 12;
         r.add(std::move(t));
     }
     // ---- 13: Periodic Subtract ----
@@ -437,13 +387,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 : QString("auto T in [%1, %2]")
                       .arg(paramInt(p, "period_min", 8)).arg(paramInt(p, "period_max", 100000));
         };
-        t.legacy_index = 13;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"period", o.value("d_period").toDouble(0.0)},
-                          {"period_min", o.value("period_min").toDouble(8)},
-                          {"period_max", o.value("period_max").toDouble(100000)},
-                          {"min_corr", o.value("d_period_corr").toDouble(0.3)}};
-        };
+        t.editor_index = 13;
         r.add(std::move(t));
     }
     // ---- 14: Demodulate ----
@@ -479,12 +423,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 .arg(paramReal(p, "center")).arg(paramReal(p, "bandwidth"))
                 .arg(paramInt(p, "output") == 1 ? "baseband" : "envelope");
         };
-        t.legacy_index = 14;
-        t.from_legacy = [](const QJsonObject& o) {
-            return Params{{"center", o.value("d_cutoff").toDouble()},
-                          {"bandwidth", o.value("d_bandwidth").toDouble(0.0)},
-                          {"output", o.value("i_choice").toInt()}};
-        };
+        t.editor_index = 14;
         r.add(std::move(t));
     }
 }

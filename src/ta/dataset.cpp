@@ -126,14 +126,7 @@ bool readSplitFile(const std::string& path, int32_t n_traces, std::vector<int32_
     }
     out.clear();
     for (int64_t i = 0; i < a.shape[0]; i++) {
-        int64_t v = 0;
-        const uint8_t* p = a.payload.data() + i * a.elem_size;
-        switch (a.elem_size) {
-        case 1: v = static_cast<int8_t>(p[0]); break;
-        case 2: { int16_t x; std::memcpy(&x, p, 2); v = x; break; }
-        case 4: { int32_t x; std::memcpy(&x, p, 4); v = x; break; }
-        default: { int64_t x; std::memcpy(&x, p, 8); v = x; break; }
-        }
+        const int64_t v = npyElementAsInt64(a, i);
         if (v < 0 || v >= n_traces) { err = path + ": trace number " + std::to_string(v) + " out of range"; return false; }
         out.push_back(static_cast<int32_t>(v));
     }

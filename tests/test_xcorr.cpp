@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "xcorr.h"
+#include "align.h"
 #include "trs_file.h"
 #include "processing.h"
 
@@ -458,4 +459,25 @@ TEST(ComputeTemplateMatch, LagStrideReducesColumnCount) {
     ASSERT_TRUE(ok) << err;
     EXPECT_EQ(res.cols, 19);
     EXPECT_EQ(res.tm_lag_stride, 5);
+}
+
+// A trace the alignment discarded gets no row, as in the other methods; the
+// rows say which trace each one is.
+TEST(ComputeTemplateMatch, DiscardedTracesGetNoRow) {
+    const int NT = 4, NS = 100;
+    TrsFile f;
+    std::vector<float> mem;
+    makeRampDataset(f, mem, NT, NS);
+    XCorrResult res;
+    std::string err;
+    const std::vector<int32_t> shifts = {0, kAlignDiscardShift, 0, 0};
+    ASSERT_TRUE(computeTemplateMatch(&f, 0, 30, 10, 0, NT, 0, NS, 1, {}, shifts, res, noProgress(), err)) << err;
+    EXPECT_EQ(res.rows, NT - 1);
+    EXPECT_EQ(res.n_traces, NT - 1);
+    EXPECT_EQ(res.tm_traces, (std::vector<int32_t>{0, 2, 3}));
+    for (int r = 0; r < res.rows; r++)
+        EXPECT_NEAR(res.matrix[static_cast<size_t>(r) * res.cols + 30], 1.0f, 1e-3f) << r;
+
+    const std::vector<int32_t> all_out(NT, kAlignDiscardShift);
+    EXPECT_FALSE(computeTemplateMatch(&f, 0, 30, 10, 0, NT, 0, NS, 1, {}, all_out, res, noProgress(), err));
 }
