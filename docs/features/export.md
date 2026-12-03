@@ -14,7 +14,14 @@ selected trace range to a new file.
   selected aligned traces can fill. Tiled alignment exports one selected
   tile. The dialog shows the edge handling and skipped trace count.
 - **Export TRS** preserves the source sample coding. Integer samples are
-  rounded and clamped to range. NPY and NPZ export samples as `float32`.
+  rounded and clamped to range, and the export says how many were clamped.
+  NPY and NPZ export samples as `float32`.
+- TRS and NPY are written one trace at a time, so they need memory for one
+  trace only. NPZ builds the archive in memory and asks first when it is
+  large.
+- Every format (these and the ones modules add, such as CSV) goes through
+  the same export. A cancelled or failed export leaves no file behind, and
+  an existing file of that name stays as it was.
 
 **Dataset (NPZ)** applies the pipeline to unshifted samples and can add
 named label arrays. See [Dataset export](export-dataset.md).

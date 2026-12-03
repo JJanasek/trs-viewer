@@ -731,15 +731,15 @@ struct GuiTestAccess {
         const QString out = capture_dir + "/exported.trs";
         useCaptureTab();
         drv.then([out]() { QFile::remove(out); });
-        drv.onDialog("Export TRS — select range", [](QDialog* d) { return clickOk(d); });
-        drv.onDialog("Export processed TRS", [out](QDialog* d) {
+        drv.onDialog("Export as TRS — configuration", [](QDialog* d) { return clickOk(d); });
+        drv.onDialog("Export traces as TRS", [out](QDialog* d) {
             auto* fd = qobject_cast<QFileDialog*>(d);
             if (!fd) return false;
             if (auto* name = fd->findChild<QLineEdit*>("fileNameEdit")) name->setText(out);
             QMetaObject::invokeMethod(fd, "accept", Qt::QueuedConnection);
             return true;
         });
-        drv.onDialog("Export complete", [](QDialog* d) { return clickOk(d); });
+        drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
         drv.then([this]() { w.onExportTrs(); });
         drv.step([this]() { return drv.dialogsAnswered(); });
         drv.then([this, out]() {
@@ -1232,7 +1232,7 @@ struct GuiTestAccess {
             spins[1]->setValue(5);     // count
             return clickOk(d);
         });
-        drv.onDialog("Export as CSV (one trace per row)", [out](QDialog* d) {
+        drv.onDialog("Export traces as CSV (one trace per row)", [out](QDialog* d) {
             auto* fd = qobject_cast<QFileDialog*>(d);
             if (!fd) return false;
             if (auto* name = fd->findChild<QLineEdit*>("fileNameEdit")) name->setText(out);

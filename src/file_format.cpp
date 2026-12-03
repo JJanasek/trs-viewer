@@ -61,7 +61,7 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
                       const TraceExportRange& range,
                       const std::vector<std::shared_ptr<ITransform>>& pipeline,
                       const std::function<bool(int32_t, int32_t)>& progress,
-                      QString& err, int32_t* n_written)
+                      QString& err, int32_t* n_written, QString* note)
 {
     if (!format.create) { err = QString("%1 cannot be written.").arg(format.name); return false; }
     const TrsHeader& h = src->header();
@@ -93,6 +93,8 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
     shape.num_samples = out_samples;
     shape.data_length = h.data_length;
     shape.source      = &h;
+    shape.keeps_sample_positions = keepsSamplePositions(pipeline);
+    shape.processed   = !pipeline.empty();
     std::unique_ptr<TraceWriter> writer = format.create(path, shape, err);
     if (!writer) {
         if (err.isEmpty()) err = "Cannot write " + path;
@@ -116,7 +118,10 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
         if (n < out_samples) std::fill(buf.begin() + n, buf.begin() + out_samples, 0.0f);
 
         std::vector<uint8_t> data;
-        if (shape.data_length > 0) data = src->readData(trace);
+        if (shape.data_length > 0) {
+            data = src->readData(trace);
+            data.resize(static_cast<size_t>(shape.data_length), 0);   // writers take exactly this many
+        }
         if (!writer->write(buf.data(), data.empty() ? nullptr : data.data(), err)) {
             if (err.isEmpty()) err = "Writing " + path + " failed.";
             return false;
@@ -128,5 +133,6 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
         return false;
     }
     if (n_written) *n_written = shape.num_traces;
+    if (note) *note = writer->note();
     return true;
 }

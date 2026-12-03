@@ -2493,266 +2493,6 @@ ResolvedAlignment resolveAlignmentTile(const Dataset& ds, int32_t tile_idx) {
                                ds.align_first_sample, ds.align_n_samples);
 }
 
-// Convert `n` float samples to the file's native sample coding and write
-// them, rounding to nearest and clamping to the representable range for
-// integer codings. *clipped is incremented for every value that had to be
-// clamped, so callers can warn the user. FLOAT32 writes are exact.
-static void writeSamplesAs(FILE* fp, SampleType type, const float* data, int64_t n,
-                            int64_t* clipped)
-{
-    switch (type) {
-    case SampleType::FLOAT32:
-        std::fwrite(data, sizeof(float), static_cast<size_t>(n), fp);
-        return;
-    case SampleType::INT8: {
-        std::vector<int8_t> tmp(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; i++) {
-            long v = std::lround(data[i]);
-            long c = std::clamp<long>(v, -128, 127);
-            if (c != v) (*clipped)++;
-            tmp[static_cast<size_t>(i)] = static_cast<int8_t>(c);
-        }
-        std::fwrite(tmp.data(), 1, tmp.size(), fp);
-        return;
-    }
-    case SampleType::INT16: {
-        std::vector<int16_t> tmp(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; i++) {
-            long v = std::lround(data[i]);
-            long c = std::clamp<long>(v, -32768, 32767);
-            if (c != v) (*clipped)++;
-            tmp[static_cast<size_t>(i)] = static_cast<int16_t>(c);
-        }
-        std::fwrite(tmp.data(), 2, tmp.size(), fp);
-        return;
-    }
-    case SampleType::INT32: {
-        std::vector<int32_t> tmp(static_cast<size_t>(n));
-        for (int64_t i = 0; i < n; i++) {
-            long long v = std::llround(data[i]);
-            long long c = std::clamp<long long>(v, INT32_MIN, INT32_MAX);
-            if (c != v) (*clipped)++;
-            tmp[static_cast<size_t>(i)] = static_cast<int32_t>(c);
-        }
-        std::fwrite(tmp.data(), 4, tmp.size(), fp);
-        return;
-    }
-    }
-}
-
-// Write a TRS file, preserving the source file's sample coding (int8/16/32/
-// float32) instead of forcing float32, and applying a shift to each trace
-// the same way the t-test accumulator does — shift is looked up by the
-// trace's *absolute* index (first_trace + i) against shifts_first_trace, not
-// by its position within [first_trace, first_trace+count), so first_trace
-// doesn't need to equal the alignment's own starting trace: exporting a
-// subset of the aligned range (or a range that only partly overlaps it)
-// works correctly. A trace whose absolute index falls outside
-// [shifts_first_trace, shifts_first_trace+shifts.size()), or whose shift is
-// kAlignDiscardShift, is dropped from the output entirely — never exported
-// unshifted. base_sample/window_len (default 0/0, meaning "the whole
-// trace") select a raw sample window to export instead of the whole trace —
-// a tile's own bounds, from resolveAlignmentTile(), when exporting one tile
-// of a tiled alignment; reads clamp to that window rather than the whole
-// file, so a shift can't pull in a neighboring tile's samples. Streams in
-// 256 K-sample chunks to keep RAM usage low. Returns false and sets err_out
-// on failure. On success, *n_written_out (if non-null) receives the actual
-// number of traces written, which can be less than `count` when shifts
-// marks some traces discarded or out of its own range.
-static bool exportTracesToTrs(
-    const QString& out_path,
-    TrsFile* src,
-    int32_t first_trace, int32_t count,
-    const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
-    const std::vector<std::shared_ptr<ITransform>>& pipeline,
-    QProgressDialog* progress,
-    QString& err_out,
-    int32_t* n_written_out = nullptr,
-    int64_t base_sample = 0, int64_t window_len = 0,
-    int64_t read_lo = 0, int64_t read_hi = 0)
-{
-    const TrsHeader& h = src->header();
-    int32_t n_req  = std::min(count, h.num_traces - first_trace);
-    if (n_req <= 0) { err_out = "No traces to export."; return false; }
-    if (window_len <= 0) window_len = h.num_samples - base_sample;
-    if (window_len <= 0) { err_out = "The export window is empty."; return false; }
-    // Bounds a shifted read may legitimately touch. The default (0/0) means
-    // "the output window itself", which is what a tiled export needs — a shift
-    // must not pull in a neighbouring tile's samples. A *cropped* export
-    // passes the whole file instead: there the output window is deliberately
-    // narrower than the range each trace reads from, which is precisely what
-    // removes the zero-padded edges.
-    if (read_hi <= read_lo) { read_lo = base_sample; read_hi = base_sample + window_len; }
-    int64_t n_samples = window_len;   // this window's own raw sample count
-
-    // Drop discarded/out-of-alignment-range traces up front so NUMBER_TRACES
-    // is correct in the header, which is written before the trace loop below.
-    auto lookupShift = [&](int32_t src_idx, int32_t& shift_out) -> bool {
-        if (shifts.empty()) { shift_out = 0; return true; }
-        int64_t shift_idx = static_cast<int64_t>(src_idx) - shifts_first_trace;
-        if (shift_idx < 0 || shift_idx >= static_cast<int64_t>(shifts.size())) return false;
-        int32_t s = shifts[static_cast<size_t>(shift_idx)];
-        if (s == kAlignDiscardShift) return false;
-        shift_out = s;
-        return true;
-    };
-    std::vector<int32_t> keep;
-    keep.reserve(static_cast<size_t>(n_req));
-    for (int32_t i = 0; i < n_req; i++) {
-        int32_t unused_shift;
-        if (!lookupShift(first_trace + i, unused_shift)) continue;
-        keep.push_back(i);
-    }
-    int32_t n_traces = static_cast<int32_t>(keep.size());
-    if (n_traces <= 0) {
-        err_out = "No traces to export (all discarded by alignment, or outside its range).";
-        return false;
-    }
-    if (n_written_out) *n_written_out = n_traces;
-
-    // Compute effective output sample count after pipeline transforms.
-    const int64_t out_samples = processedCountForRaw(pipeline, n_samples);
-    if (out_samples <= 0) { err_out = "The pipeline leaves no samples to export."; return false; }
-
-    FILE* fp = std::fopen(out_path.toLocal8Bit().constData(), "wb");
-    if (!fp) { err_out = "Cannot create file:\n" + out_path; return false; }
-
-    // Helper lambdas -------------------------------------------------------
-    auto write_le16 = [&](int16_t v) {
-        uint8_t b[2] = { uint8_t(v & 0xFF), uint8_t((v >> 8) & 0xFF) };
-        std::fwrite(b, 1, 2, fp);
-    };
-    auto write_le32 = [&](int32_t v) {
-        uint8_t b[4] = { uint8_t(v), uint8_t(v>>8), uint8_t(v>>16), uint8_t(v>>24) };
-        std::fwrite(b, 1, 4, fp);
-    };
-    auto write_tlv_hdr = [&](uint8_t tag, uint8_t len) {
-        std::fputc(tag, fp);
-        std::fputc(len, fp);
-    };
-
-    // SAMPLE_CODING byte: lower nibble = bytes/sample, bit 4 = float flag.
-    // Preserve the source coding rather than always forcing float32 so a
-    // plain int16 file re-exported after light processing round-trips as
-    // int16 instead of silently doubling in size and changing type.
-    uint8_t coding_byte = 0x14; // default FLOAT32
-    switch (h.sample_type) {
-    case SampleType::INT8:    coding_byte = 0x01; break;
-    case SampleType::INT16:   coding_byte = 0x02; break;
-    case SampleType::INT32:   coding_byte = 0x04; break;
-    case SampleType::FLOAT32: coding_byte = 0x14; break;
-    }
-
-    // A tag of any length (lengths over 127 take the long form: 0x80 | n
-    // followed by n little-endian length bytes).
-    auto write_tlv = [&](uint8_t tag, const void* v, size_t len) {
-        std::fputc(tag, fp);
-        if (len < 0x80) {
-            std::fputc(static_cast<int>(len), fp);
-        } else {
-            std::fputc(0x84, fp);
-            write_le32(static_cast<int32_t>(len));
-        }
-        if (len) std::fwrite(v, 1, len, fp);
-    };
-    auto write_str = [&](uint8_t tag, const std::string& s) { if (!s.empty()) write_tlv(tag, s.data(), s.size()); };
-    auto write_f32 = [&](uint8_t tag, float f) { write_tlv(tag, &f, 4); };
-
-    // TRS header TLVs -------------------------------------------------------
-    write_tlv_hdr(0x41, 4); write_le32(n_traces);                         // NUMBER_TRACES
-    write_tlv_hdr(0x42, 4); write_le32(static_cast<int32_t>(out_samples)); // NUMBER_SAMPLES
-    write_tlv_hdr(0x43, 1); std::fputc(coding_byte, fp);                  // SAMPLE_CODING
-    if (h.data_length > 0) {
-        write_tlv_hdr(0x44, 2); write_le16(h.data_length); // DATA_LENGTH
-    }
-    // What the source says about itself. The data bytes are copied as they
-    // are, so the per-trace field definitions still fit them; the time axis
-    // only if the pipeline keeps sample positions, the value axis only if
-    // there is no pipeline at all.
-    if (!h.raw_param_defs.empty() || !h.raw_set_params.empty()) {
-        const uint8_t v2 = 2;
-        write_tlv(0x4F, &v2, 1);                                           // TRS_VERSION
-    }
-    write_str(0x47, h.description);                                       // DESCRIPTION
-    if (keepsSamplePositions(pipeline)) {
-        write_str(0x49, h.label_x);                                       // LABEL_X
-        if (h.scale_x != 1.0f) write_f32(0x4B, h.scale_x);                // SCALE_X
-    }
-    if (pipeline.empty()) {
-        write_str(0x4A, h.label_y);                                       // LABEL_Y
-        if (h.scale_y != 1.0f) write_f32(0x4C, h.scale_y);                // SCALE_Y
-    }
-    if (!h.raw_set_params.empty())                                        // TRACE_SET_PARAMETERS
-        write_tlv(0x76, h.raw_set_params.data(), h.raw_set_params.size());
-    if (!h.raw_param_defs.empty() && h.data_length > 0)                   // TRACE_PARAMETER_DEFINITIONS
-        write_tlv(0x77, h.raw_param_defs.data(), h.raw_param_defs.size());
-    std::fputc(0x5F, fp); std::fputc(0x00, fp);      // TRACE_BLOCK
-
-    // Trace data -------------------------------------------------------------
-    // Normally written 256K samples at a time so a multi-gigabyte trace set
-    // never needs a trace-sized buffer. A pipeline holding a whole-trace stage
-    // (zero-phase filter, spectral excision, periodic-interference
-    // subtraction) can't be fed in pieces without seams at every chunk
-    // boundary, so in that case one "chunk" becomes the whole window — see
-    // ITransform::requiresWholeTrace().
-    const bool whole_trace = pipelineRequiresWholeTrace(pipeline);
-    const int64_t CHUNK = whole_trace ? std::max<int64_t>(1, n_samples)
-                                      : 256 * 1024;
-    // The pipeline works in place and a stage can put out more than it gets
-    // (STFT): room for the longest intermediate length, not just the read.
-    int64_t buf_len = CHUNK, stage_len = CHUNK;
-    for (const auto& t : pipeline) buf_len = std::max(buf_len, stage_len = t->transformedCount(stage_len));
-    std::vector<float> buf(static_cast<size_t>(buf_len));
-    int64_t clipped = 0;
-
-    for (int32_t ki = 0; ki < n_traces; ki++) {
-        if (progress) {
-            if (progress->wasCanceled()) {
-                std::fclose(fp);
-                QFile::remove(out_path);
-                err_out = "Export cancelled.";
-                return false;
-            }
-            progress->setValue(ki);
-            QApplication::processEvents();
-        }
-
-        int32_t i       = keep[static_cast<size_t>(ki)];
-        int32_t src_idx = first_trace + i;
-        int32_t shift   = 0;
-        lookupShift(src_idx, shift);   // already validated in the keep pass above
-
-        // Auxiliary data bytes (plaintext / key)
-        if (h.data_length > 0) {
-            auto data = src->readData(src_idx);
-            std::fwrite(data.data(), 1, data.size(), fp);
-        }
-
-        // Reset transforms for each new trace
-        for (auto& t : pipeline) t->reset();
-
-        int64_t written = 0;
-        while (written < n_samples) {
-            int64_t chunk = std::min(CHUNK, n_samples - written);
-            readShiftedWindow(src, src_idx, base_sample + written + shift, chunk, read_lo, read_hi, buf.data());
-            int64_t out_count = chunk;
-            for (auto& t : pipeline) out_count = t->apply(buf.data(), out_count, written);
-            writeSamplesAs(fp, h.sample_type, buf.data(), out_count, &clipped);
-            written += chunk;
-        }
-    }
-
-    std::fclose(fp);
-    if (clipped > 0) {
-        err_out = QString("%1 sample value(s) were clamped to fit the original %2-bit format.")
-                      .arg(clipped).arg(h.sample_size * 8);
-        // Not a failure — err_out is repurposed as a non-fatal warning the
-        // caller may surface alongside the success message.
-    }
-    return true;
-}
-
-
 // Common valid range for a set of shifts: the output window every kept trace
 // can fill entirely with real samples, given each is read at its own offset.
 // Exporting that window instead of the whole trace is what makes an aligned
@@ -2793,7 +2533,7 @@ static bool cropRangeForShifts(const std::vector<int32_t>& shifts, int32_t shift
 // the last computed alignment's range as a convenient starting point — not a
 // lock: they stay editable so the shifts can be applied to only a subset of
 // the aligned traces (or a range that starts somewhere else entirely)
-// instead of forcing the full aligned range. exportTracesToTrs/Npy/Npz all
+// instead of forcing the full aligned range. The exports (exportTracesWith)
 // look up each trace's shift by its absolute index against
 // shifts_first_trace, so any subset works correctly; a trace outside the
 // alignment's own range is simply excluded from the export, never exported
@@ -2896,7 +2636,47 @@ struct TraceExportOptions {
     int64_t sample_count = 0;
     int64_t output_samples = 0;
     int64_t read_end = 0;
+
+    TraceExportRange range() const {
+        TraceExportRange r;
+        r.first_trace        = first;
+        r.count              = count;
+        r.shifts             = alignment.shifts;
+        r.shifts_first_trace = alignment_first;
+        r.first_sample       = sample_first;
+        r.num_samples        = sample_count;
+        r.read_lo            = 0;
+        r.read_hi            = read_end;
+        return r;
+    }
 };
+
+// Runs an export (file_format.h) behind a progress dialog. Reaching the
+// maximum resets a QProgressDialog, which clears a Cancel pressed during the
+// last trace, so the cancel is kept in a flag. err is "Export cancelled." when
+// the user cancelled.
+static bool runExport(QWidget* parent, const QString& label, const FileFormatInfo& fmt,
+                      const QString& path, TrsFile* src, const TraceExportRange& range,
+                      const std::vector<std::shared_ptr<ITransform>>& pipeline,
+                      QString& err, int32_t& n_written, QString& note)
+{
+    QProgressDialog prog(label, "Cancel", 0, std::max(1, range.count), parent);
+    prog.setWindowModality(Qt::WindowModal);
+    prog.setMinimumDuration(400);
+    prog.setAutoReset(false);
+    bool cancelled = false;
+    const bool ok = exportTracesWith(fmt, path, src, range, pipeline,
+                                     [&prog, &cancelled](int32_t done, int32_t total) {
+                                         prog.setMaximum(std::max(1, total));
+                                         prog.setValue(done);
+                                         QApplication::processEvents();
+                                         cancelled |= prog.wasCanceled();
+                                         return !cancelled;
+                                     },
+                                     err, &n_written, &note);
+    prog.close();
+    return ok;
+}
 
 static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
     QFormLayout* form, const Dataset& ds, QSpinBox* first, QSpinBox* count, QPushButton* export_button)
@@ -2989,71 +2769,80 @@ static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
     return output;
 }
 
-void MainWindow::onExportTrs() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Export TRS", "No file loaded.");
-        return;
-    }
+void MainWindow::onExportTrs() { exportTraces(*builtinTraceFormat("trs")); }
+void MainWindow::onExportNpy() { exportTraces(*builtinTraceFormat("npy")); }
+void MainWindow::onExportNpz() { exportTraces(*builtinTraceFormat("npz")); }
 
-    // Ask which traces to export (default: all).
+void MainWindow::onExportFormat(const QString& format_id) {
+    const FileFormatInfo* fmt = FileFormatRegistry::instance().find(format_id);
+    if (fmt && fmt->create) exportTraces(*fmt);
+}
+
+// The active tab's traces in `fmt`: a range, the pipeline, the alignment, the
+// output window — the same choices for every format.
+void MainWindow::exportTraces(const FileFormatInfo& fmt) {
+    const QString title = QString("Export as %1").arg(fmt.name);
+    if (!hasActiveDs() || activeDs().is_result) {
+        QMessageBox::information(this, title, "No file loaded."); return;
+    }
     // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
     const std::shared_ptr<TrsFile> run_file = activeDs().file;
     const TrsHeader& h = run_file->header();
-    int n = h.num_traces;
+    const bool npz = fmt.id == "npz";
 
-    QDialog range_dlg(this);
-    range_dlg.setWindowTitle("Export TRS — select range");
-    auto* fl       = new QFormLayout(&range_dlg);
-    auto* sp_first = new QSpinBox;
-    auto* sp_count = new QSpinBox;
-    sp_first->setRange(0, std::max(0, n - 1));
-    sp_first->setValue(0);
-    sp_count->setRange(1, n);
-    sp_count->setValue(n);
+    QDialog cfg(this);
+    cfg.setWindowTitle(title + " — configuration");
+    auto* fl     = new QFormLayout(&cfg);
+    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
+    auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces); sp_count->setValue(h.num_traces);
     fl->addRow("First trace:", sp_first);
     fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n);
+    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
 
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     auto* export_button = bb->button(QDialogButtonBox::Ok);
     export_button->setText("Export");
     const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
+    if (npz && h.data_length > 0)
+        fl->addRow(new QLabel(QString("<i>Will also export data.npy (%1 bytes/trace)</i>")
+                                  .arg(h.data_length)));
     fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &range_dlg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &range_dlg, &QDialog::reject);
+    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
-    if (execMovable(range_dlg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    QString path = pickSaveFile(
-        this, "Export processed TRS", recentDir("trs"), "TRS files (*.trs)");
+    // An archive is built in memory: the traces, and its bytes.
+    if (npz && !confirmMemory(this, 2 * static_cast<int64_t>(output->written) * output->output_samples
+                                        * static_cast<int64_t>(sizeof(float)), "The export"))
+        return;
+
+    const QString dir_key = fmt.id == "trs" ? "trs" : fmt.id == "npy" || npz ? "npy" : "export_" + fmt.id;
+    QStringList patterns;
+    for (const QString& e : fmt.extensions) patterns << "*." + e;
+    QString path = pickSaveFile(this, QString("Export traces as %1").arg(fmt.name), recentDir(dir_key),
+                                QString("%1 (%2)").arg(fmt.name, patterns.join(' ')));
     if (path.isEmpty()) return;
-    updateRecentDir("trs", path);
+    if (QFileInfo(path).suffix().isEmpty()) path += "." + fmt.extensions.front();
+    updateRecentDir(dir_key, path);
 
-    QProgressDialog progress("Exporting traces…", "Cancel",
-                             0, output->count, this);
-    progress.setWindowModality(Qt::WindowModal);
-    progress.setMinimumDuration(500);
-
-    QString err;
+    QString err, note;
     int32_t n_written = 0;
-    bool ok = exportTracesToTrs(path, run_file.get(), output->first, output->count,
-                                output->alignment.shifts, output->alignment_first, output->pipeline,
-                                &progress, err, &n_written, output->sample_first,
-                                output->sample_count, 0, output->read_end);
-    progress.setValue(output->count);
-
-    if (!ok)
-        QMessageBox::critical(this, "Export failed", err);
-    else
-        QMessageBox::information(this, "Export complete",
-            QString("Saved %1 trace(s) to:\n%2%3").arg(n_written).arg(path)
-                .arg(err.isEmpty() ? QString() : "\n\n" + err));
+    const bool ok = runExport(this, "Exporting…", fmt, path, run_file.get(), output->range(),
+                              output->pipeline, err, n_written, note);
+    if (!ok) {
+        if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
+    } else {
+        QMessageBox::information(this, "Exported",
+            QString("Saved %1 traces of %2 samples to:\n%3%4").arg(n_written).arg(output->output_samples)
+                .arg(path).arg(note.isEmpty() ? QString() : "\n\n" + note));
+    }
 }
 
 // Picks a trace range out of a (possibly huge) source TRS file and opens
 // only that range as a brand-new dataset, without ever making the full
-// source file the active dataset. Reuses exportTracesToTrs() — the same
+// source file the active dataset. Writes it with the TRS export — the same
 // raw-copy path "Export TRS" uses (no alignment/pipeline applied, since a
 // subset should be exactly the source's own samples) — to write the range
 // out, then opens the result through the normal openFile() flow. The source
@@ -3105,21 +2894,18 @@ void MainWindow::onImportTraceSubset() {
     if (out_path.isEmpty()) return;
     updateRecentDir("trs", out_path);
 
-    QProgressDialog progress("Writing subset…", "Cancel", 0, count, this);
-    progress.setWindowModality(Qt::WindowModal);
-    progress.setMinimumDuration(500);
-
-    QString err;
+    TraceExportRange range;
+    range.first_trace = first;
+    range.count       = count;
+    QString err, note;
     int32_t n_written = 0;
-    bool ok = exportTracesToTrs(out_path, &src, first, count, {}, 0, {}, &progress, err, &n_written);
-    progress.setValue(count);
-
-    if (!ok) {
-        QMessageBox::critical(this, "Import failed", err);
+    if (!runExport(this, "Writing subset…", *builtinTraceFormat("trs"), out_path, &src, range, {},
+                   err, n_written, note)) {
+        if (err != "Export cancelled.") QMessageBox::critical(this, "Import failed", err);
         return;
     }
-    if (!err.isEmpty())   // non-fatal clipping warning from exportTracesToTrs
-        QMessageBox::information(this, "Import Trace Subset", err);
+    if (!note.isEmpty())
+        QMessageBox::information(this, "Import Trace Subset", note);
 
     openFile(out_path);
 }
@@ -3259,18 +3045,6 @@ static bool parseNpyBytesFloat64(const std::vector<uint8_t>& bytes,
 // 2-D NPY helpers (n_rows × n_cols float32 or uint8, C-order / row-major)
 // ---------------------------------------------------------------------------
 
-
-static bool saveNpy2D(const QString& path, const float* data,
-                       int64_t n_rows, int64_t n_cols, QString& err)
-{
-    auto bytes = buildNpyBytes("<f4", n_rows, n_cols, data,
-                                static_cast<size_t>(n_rows * n_cols) * sizeof(float));
-    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-    if (!fp) { err = "Cannot create: " + path; return false; }
-    std::fwrite(bytes.data(), 1, bytes.size(), fp);
-    std::fclose(fp);
-    return true;
-}
 
 // Best-effort scalar read from a raw NPY entry — used for optional metadata
 // (sample rate, window length, ...) that a spectrum/analysis NPZ often
@@ -3949,405 +3723,6 @@ void MainWindow::openNpyTraces(const QString& path) {
         if (!note.isEmpty()) statusBar()->showMessage(note, 15000);
         if (!problem.isEmpty())
             QMessageBox::warning(this, "Labels not loaded", problem + "\nThe traces open without labels.");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Export traces → 2-D NPY matrix (n_traces × n_samples, pipeline + alignment
-// shifts applied, traces marked kAlignDiscardShift dropped). Non-interactive
-// core shared by onExportNpy()'s dialog and the Chain "Export" step.
-// Returns false and sets err_out on failure. *n_written_out (if non-null)
-// receives the actual number of traces written on success.
-// ---------------------------------------------------------------------------
-static bool exportTracesToNpy(
-    const QString& out_path,
-    TrsFile* src,
-    int32_t first_trace, int32_t count,
-    const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
-    const std::vector<std::shared_ptr<ITransform>>& pipeline,
-    QWidget* msg_parent,
-    QProgressDialog* progress,
-    QString& err_out,
-    int32_t* n_written_out = nullptr,
-    int64_t base_sample = 0, int64_t window_len = 0,
-    int64_t read_lo = 0, int64_t read_hi = 0)
-{
-    const TrsHeader& h = src->header();
-    int32_t n_req = std::min(count, h.num_traces - first_trace);
-    if (n_req <= 0) { err_out = "No traces to export."; return false; }
-    if (window_len <= 0) window_len = h.num_samples - base_sample;
-    if (window_len <= 0) { err_out = "The export window is empty."; return false; }
-    // Bounds a shifted read may legitimately touch. The default (0/0) means
-    // "the output window itself", which is what a tiled export needs — a shift
-    // must not pull in a neighbouring tile's samples. A *cropped* export
-    // passes the whole file instead: there the output window is deliberately
-    // narrower than the range each trace reads from, which is precisely what
-    // removes the zero-padded edges.
-    if (read_hi <= read_lo) { read_lo = base_sample; read_hi = base_sample + window_len; }
-
-    // See exportTracesToTrs()'s comment: shift is looked up by absolute
-    // trace index against shifts_first_trace, not by position within
-    // [first_trace, first_trace+count), so first_trace need not equal the
-    // alignment's own starting trace.
-    auto lookupShift = [&](int32_t src_idx, int32_t& shift_out) -> bool {
-        if (shifts.empty()) { shift_out = 0; return true; }
-        int64_t shift_idx = static_cast<int64_t>(src_idx) - shifts_first_trace;
-        if (shift_idx < 0 || shift_idx >= static_cast<int64_t>(shifts.size())) return false;
-        int32_t s = shifts[static_cast<size_t>(shift_idx)];
-        if (s == kAlignDiscardShift) return false;
-        shift_out = s;
-        return true;
-    };
-    std::vector<int32_t> keep;
-    keep.reserve(static_cast<size_t>(n_req));
-    for (int32_t i = 0; i < n_req; i++) {
-        int32_t unused_shift;
-        if (!lookupShift(first_trace + i, unused_shift)) continue;
-        keep.push_back(i);
-    }
-    if (keep.empty()) {
-        err_out = "No traces to export (all discarded by alignment, or outside its range).";
-        return false;
-    }
-    int32_t n_out = static_cast<int32_t>(keep.size());
-    if (n_written_out) *n_written_out = n_out;
-
-    const int64_t out_samples = processedCountForRaw(pipeline, window_len);
-    if (out_samples <= 0) { err_out = "The pipeline leaves no samples to export."; return false; }
-
-    // Allocate full matrix (may be large)
-    const size_t total = static_cast<size_t>(n_out) * static_cast<size_t>(out_samples);
-    // The matrix, and its .npy bytes built from it before writing.
-    if (!confirmMemory(msg_parent, static_cast<int64_t>(2 * total * sizeof(float)), "The export")) {
-        err_out = "Export cancelled.";
-        return false;
-    }
-
-    std::vector<float> matrix(total);
-    // buf must hold both the raw read (window_len) AND the post-pipeline output
-    // (out_samples); expanding transforms like STFT can produce more samples than input.
-    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window_len)));
-
-    for (int32_t ki = 0; ki < n_out; ki++) {
-        if (progress) {
-            if (progress->wasCanceled()) { err_out = "Export cancelled."; return false; }
-            progress->setValue(ki);
-            QApplication::processEvents();
-        }
-        int32_t i     = keep[static_cast<size_t>(ki)];
-        int32_t src_idx = first_trace + i;
-        int32_t shift = 0;
-        lookupShift(src_idx, shift);   // already validated in the keep pass above
-        readShiftedWindow(src, src_idx, base_sample + shift, window_len, read_lo, read_hi, buf.data());
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_samp = window_len;
-        for (const auto& t : pipeline) n_samp = t->apply(buf.data(), n_samp, 0);
-        std::copy(buf.begin(), buf.begin() + std::clamp<int64_t>(n_samp, 0, out_samples),
-                  matrix.begin() + static_cast<ptrdiff_t>(ki) * static_cast<ptrdiff_t>(out_samples));
-    }
-    if (progress) progress->setValue(n_out);
-
-    return saveNpy2D(out_path, matrix.data(), n_out, out_samples, err_out);
-}
-
-// ---------------------------------------------------------------------------
-// Export traces → NPZ (traces.npy + data.npy if the source has data bytes),
-// same shift/discard handling as exportTracesToNpy(). Non-interactive core
-// shared by onExportNpz()'s dialog and the Chain "Export" step.
-// ---------------------------------------------------------------------------
-static bool exportTracesToNpz(
-    const QString& out_path,
-    TrsFile* src,
-    int32_t first_trace, int32_t count,
-    const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
-    const std::vector<std::shared_ptr<ITransform>>& pipeline,
-    QProgressDialog* progress,
-    QString& err_out,
-    int32_t* n_written_out = nullptr,
-    int64_t base_sample = 0, int64_t window_len = 0,
-    int64_t read_lo = 0, int64_t read_hi = 0)
-{
-    const TrsHeader& h = src->header();
-    int32_t n_req = std::min(count, h.num_traces - first_trace);
-    if (n_req <= 0) { err_out = "No traces to export."; return false; }
-    if (window_len <= 0) window_len = h.num_samples - base_sample;
-    if (window_len <= 0) { err_out = "The export window is empty."; return false; }
-    // Bounds a shifted read may legitimately touch. The default (0/0) means
-    // "the output window itself", which is what a tiled export needs — a shift
-    // must not pull in a neighbouring tile's samples. A *cropped* export
-    // passes the whole file instead: there the output window is deliberately
-    // narrower than the range each trace reads from, which is precisely what
-    // removes the zero-padded edges.
-    if (read_hi <= read_lo) { read_lo = base_sample; read_hi = base_sample + window_len; }
-
-    // See exportTracesToTrs()'s comment: shift is looked up by absolute
-    // trace index against shifts_first_trace, not by position within
-    // [first_trace, first_trace+count), so first_trace need not equal the
-    // alignment's own starting trace.
-    auto lookupShift = [&](int32_t src_idx, int32_t& shift_out) -> bool {
-        if (shifts.empty()) { shift_out = 0; return true; }
-        int64_t shift_idx = static_cast<int64_t>(src_idx) - shifts_first_trace;
-        if (shift_idx < 0 || shift_idx >= static_cast<int64_t>(shifts.size())) return false;
-        int32_t s = shifts[static_cast<size_t>(shift_idx)];
-        if (s == kAlignDiscardShift) return false;
-        shift_out = s;
-        return true;
-    };
-    std::vector<int32_t> keep;
-    keep.reserve(static_cast<size_t>(n_req));
-    for (int32_t i = 0; i < n_req; i++) {
-        int32_t unused_shift;
-        if (!lookupShift(first_trace + i, unused_shift)) continue;
-        keep.push_back(i);
-    }
-    if (keep.empty()) {
-        err_out = "No traces to export (all discarded by alignment, or outside its range).";
-        return false;
-    }
-    int32_t n_out = static_cast<int32_t>(keep.size());
-    if (n_written_out) *n_written_out = n_out;
-
-    const int64_t out_samples = processedCountForRaw(pipeline, window_len);
-    if (out_samples <= 0) { err_out = "The pipeline leaves no samples to export."; return false; }
-
-    std::vector<float> traces(static_cast<size_t>(n_out) * static_cast<size_t>(out_samples));
-    // buf must hold both the raw read (window_len) AND the post-pipeline output
-    // (out_samples); expanding transforms like STFT can produce more samples than input.
-    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window_len)));
-
-    for (int32_t ki = 0; ki < n_out; ki++) {
-        if (progress) {
-            if (progress->wasCanceled()) { err_out = "Export cancelled."; return false; }
-            progress->setValue(ki);
-            QApplication::processEvents();
-        }
-        int32_t i     = keep[static_cast<size_t>(ki)];
-        int32_t src_idx = first_trace + i;
-        int32_t shift = 0;
-        lookupShift(src_idx, shift);   // already validated in the keep pass above
-        readShiftedWindow(src, src_idx, base_sample + shift, window_len, read_lo, read_hi, buf.data());
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_samp = window_len;
-        for (const auto& t : pipeline) n_samp = t->apply(buf.data(), n_samp, 0);
-        std::copy(buf.begin(), buf.begin() + std::clamp<int64_t>(n_samp, 0, out_samples),
-                  traces.begin() + static_cast<ptrdiff_t>(ki) * static_cast<ptrdiff_t>(out_samples));
-    }
-    if (progress) progress->setValue(n_out);
-
-    std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
-    entries.push_back({"traces.npy",
-        buildNpyBytes("<f4", n_out, out_samples, traces.data(),
-                      static_cast<size_t>(n_out) * static_cast<size_t>(out_samples) * sizeof(float))});
-
-    if (h.data_length > 0) {
-        // Build data matrix (n_traces × data_length, uint8)
-        std::vector<uint8_t> data_mat(static_cast<size_t>(n_out) * static_cast<size_t>(h.data_length));
-        for (int32_t ki = 0; ki < n_out; ki++) {
-            auto db = src->readData(first_trace + keep[static_cast<size_t>(ki)]);
-            size_t copy_n = std::min(static_cast<size_t>(h.data_length), db.size());
-            std::copy(db.begin(), db.begin() + static_cast<ptrdiff_t>(copy_n),
-                      data_mat.begin() + static_cast<ptrdiff_t>(ki) * h.data_length);
-        }
-        entries.push_back({"data.npy",
-            buildNpyBytes("|u1", n_out, h.data_length, data_mat.data(), data_mat.size())});
-    }
-
-    return saveNpz(out_path, entries, err_out);
-}
-
-// ---------------------------------------------------------------------------
-// Export traces → 2-D NPY (n_traces × n_samples, pipeline applied)
-// ---------------------------------------------------------------------------
-void MainWindow::onExportNpy() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Export NPY", "No file loaded."); return;
-    }
-    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    const TrsHeader& h = run_file->header();
-
-    // Config dialog: same range picker as TRS export
-    QDialog cfg(this);
-    cfg.setWindowTitle("Export as NPY — configuration");
-    auto* fl     = new QFormLayout(&cfg);
-    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
-    auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces); sp_count->setValue(h.num_traces);
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
-
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    auto* export_button = bb->button(QDialogButtonBox::Ok);
-    export_button->setText("Export");
-    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
-
-    QString path = pickSaveFile(
-        this, "Export traces as NPY", recentDir("npy"), "NumPy files (*.npy)");
-    if (path.isEmpty()) return;
-    updateRecentDir("npy", path);
-
-    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
-
-    QString err;
-    int32_t n_written = 0;
-    bool ok = exportTracesToNpy(path, run_file.get(), output->first, output->count,
-                                output->alignment.shifts, output->alignment_first, output->pipeline,
-                                this, &prog, err, &n_written, output->sample_first,
-                                output->sample_count, 0, output->read_end);
-    if (!ok) {
-        if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
-    } else {
-        QMessageBox::information(this, "Exported",
-            QString("Saved %1 × %2 matrix to:\n%3").arg(n_written).arg(output->output_samples).arg(path));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Export traces in a format a module registered (file_format.h): the same
-// range and processing choices as the exports above, written by the format.
-// ---------------------------------------------------------------------------
-void MainWindow::onExportFormat(const QString& format_id) {
-    const FileFormatInfo* fmt = FileFormatRegistry::instance().find(format_id);
-    if (!fmt || !fmt->create) return;
-    const QString title = QString("Export as %1").arg(fmt->name);
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, title, "No file loaded."); return;
-    }
-    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    const TrsHeader& h = run_file->header();
-
-    QDialog cfg(this);
-    cfg.setWindowTitle(title + " — configuration");
-    auto* fl     = new QFormLayout(&cfg);
-    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
-    auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces); sp_count->setValue(h.num_traces);
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
-
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    auto* export_button = bb->button(QDialogButtonBox::Ok);
-    export_button->setText("Export");
-    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
-
-    QStringList patterns;
-    for (const QString& e : fmt->extensions) patterns << "*." + e;
-    QString path = pickSaveFile(this, title, recentDir("export_" + fmt->id),
-                                QString("%1 (%2)").arg(fmt->name, patterns.join(' ')));
-    if (path.isEmpty()) return;
-    if (QFileInfo(path).suffix().isEmpty()) path += "." + fmt->extensions.front();
-    updateRecentDir("export_" + fmt->id, path);
-
-    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
-
-    TraceExportRange range;
-    range.first_trace        = output->first;
-    range.count              = output->count;
-    range.shifts             = output->alignment.shifts;
-    range.shifts_first_trace = output->alignment_first;
-    range.first_sample       = output->sample_first;
-    range.num_samples        = output->sample_count;
-    range.read_lo            = 0;
-    range.read_hi            = output->read_end;
-    QString err;
-    int32_t n_written = 0;
-    // Reaching the maximum resets a QProgressDialog, which clears a Cancel
-    // pressed during the last trace: keep it in a flag.
-    prog.setAutoReset(false);
-    bool cancelled = false;
-    const bool ok = exportTracesWith(*fmt, path, run_file.get(), range, output->pipeline,
-                                     [&prog, &cancelled](int32_t done, int32_t total) {
-                                         prog.setMaximum(total);
-                                         prog.setValue(done);
-                                         QApplication::processEvents();
-                                         cancelled |= prog.wasCanceled();
-                                         return !cancelled;
-                                     },
-                                     err, &n_written);
-    prog.close();
-    if (!ok) {
-        if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
-    } else {
-        QMessageBox::information(this, "Exported",
-            QString("Saved %1 traces of %2 samples to:\n%3").arg(n_written).arg(output->output_samples).arg(path));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Export traces → NPZ (traces.npy + data.npy if TRS has data bytes)
-// ---------------------------------------------------------------------------
-void MainWindow::onExportNpz() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Export NPZ", "No file loaded."); return;
-    }
-    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    const TrsHeader& h = run_file->header();
-
-    QDialog cfg(this);
-    cfg.setWindowTitle("Export as NPZ — configuration");
-    auto* fl       = new QFormLayout(&cfg);
-    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
-    auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces); sp_count->setValue(h.num_traces);
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
-
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    auto* export_button = bb->button(QDialogButtonBox::Ok);
-    export_button->setText("Export");
-    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
-    if (h.data_length > 0)
-        fl->addRow(new QLabel(QString("<i>Will also export data.npy (%1 bytes/trace)</i>")
-                                  .arg(h.data_length)));
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
-
-    const int64_t bytes = 2 * static_cast<int64_t>(output->written) * output->output_samples * sizeof(float);
-    if (!confirmMemory(this, bytes, "The export")) return;
-
-    QString path = pickSaveFile(
-        this, "Export traces as NPZ", recentDir("npy"), "NumPy archives (*.npz)");
-    if (path.isEmpty()) return;
-    updateRecentDir("npy", path);
-
-    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
-
-    QString err;
-    int32_t n_written = 0;
-    bool ok = exportTracesToNpz(path, run_file.get(), output->first, output->count,
-                                output->alignment.shifts, output->alignment_first, output->pipeline,
-                                &prog, err, &n_written, output->sample_first,
-                                output->sample_count, 0, output->read_end);
-    if (!ok) {
-        if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
-    } else {
-        QMessageBox::information(this, "Exported",
-            QString("Saved %1 × %2 traces%3 to:\n%4")
-                .arg(n_written).arg(output->output_samples)
-                .arg(h.data_length > 0 ? " + data" : "")
-                .arg(path));
     }
 }
 
@@ -5562,41 +4937,34 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
                 read_hi = total;
             }
         }
-        // Looked up by absolute trace index against align_first_trace, not
-        // by position within [exp_first, exp_first+exp_count) — see
-        // exportTracesToTrs()'s comment — so exp_first need not equal the
-        // alignment's own starting trace either.
-        const int32_t shifts_first_trace = activeDs().align_first_trace;
-        int32_t n_written = 0;
-        // Progress, so a long export doesn't freeze the window — and since
-        // that runs the event loop, the file and pipeline as they are now.
+        // Shifts are looked up by absolute trace index against
+        // align_first_trace, so exp_first need not be the alignment's own
+        // first trace.
+        TraceExportRange range;
+        range.first_trace        = step.exp_first;
+        range.count              = step.exp_count;
+        range.shifts             = shifts;
+        range.shifts_first_trace = activeDs().align_first_trace;
+        range.first_sample       = base_sample;
+        range.num_samples        = window_len;
+        range.read_lo            = read_lo;
+        range.read_hi            = read_hi;
+        // The progress dialog runs the event loop: the file and pipeline as they are now.
         const std::shared_ptr<TrsFile> exp_file = activeDs().file;
         const auto exp_pipeline = clonePipeline(activeDs().pipeline);
-        QProgressDialog prog("Chain: exporting traces…", "Cancel", 0, step.exp_count, msg_parent);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(400);
-        bool ok;
-        switch (step.export_format) {
-        case 0:
-            ok = exportTracesToTrs(path, exp_file.get(), step.exp_first, step.exp_count,
-                                    shifts, shifts_first_trace, exp_pipeline, &prog, err,
-                                    &n_written, base_sample, window_len, read_lo, read_hi);
-            // exportTracesToTrs repurposes a non-empty err as a non-fatal
-            // clipped-sample-count note on success, not a failure.
-            if (ok) err.clear();
-            break;
-        case 1:
-            ok = exportTracesToNpy(path, exp_file.get(), step.exp_first, step.exp_count,
-                                    shifts, shifts_first_trace, exp_pipeline, msg_parent,
-                                    &prog, err, &n_written, base_sample, window_len, read_lo, read_hi);
-            break;
-        default:
-            ok = exportTracesToNpz(path, exp_file.get(), step.exp_first, step.exp_count,
-                                    shifts, shifts_first_trace, exp_pipeline, &prog, err,
-                                    &n_written, base_sample, window_len, read_lo, read_hi);
-            break;
+        const char* ids[] = {"trs", "npy", "npz"};
+        const FileFormatInfo& fmt = *builtinTraceFormat(ids[std::clamp(step.export_format, 0, 2)]);
+        if (fmt.id == "npz") {
+            // An archive is built in memory: the traces, and its bytes.
+            const int64_t ns = window_len > 0 ? window_len : exp_file->header().num_samples - base_sample;
+            const int64_t bytes = 2 * static_cast<int64_t>(step.exp_count)
+                                * processedCountForRaw(exp_pipeline, ns) * static_cast<int64_t>(sizeof(float));
+            if (!confirmMemory(msg_parent, bytes, "The export")) { err = "Export cancelled."; return false; }
         }
-        return ok;
+        int32_t n_written = 0;
+        QString note;   // a clamped-values note isn't a failure
+        return runExport(msg_parent, "Chain: exporting traces…", fmt, path, exp_file.get(), range,
+                         exp_pipeline, err, n_written, note);
     }
 
     case ChainStep::Kind::ExportShifts: {

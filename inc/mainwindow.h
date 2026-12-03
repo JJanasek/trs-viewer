@@ -122,6 +122,8 @@ ResolvedAlignment resolveAlignmentTile(const Dataset& ds, int32_t tile_idx);
 struct CpaResult;
 struct BitScanResult;
 
+struct FileFormatInfo;
+
 class MainWindow : public QMainWindow, public Workspace {
     Q_OBJECT
     // The GUI soak test (tests/gui_soak.cpp) drives the private slots and
@@ -240,6 +242,8 @@ private:
     // The built-in stages' own editors, by their original number
     // (TransformInfo::editor_index).
     std::shared_ptr<ITransform> createTransform(int editor_index);
+    // File › Export in `fmt`, for every format (file_format.h).
+    void exportTraces(const FileFormatInfo& fmt);
     // Split out of createTransform()'s switch because, unlike the other
     // stages, these two are configured in real frequency units and so need
     // the sample-rate plumbing (and, for excision, a band table) that would

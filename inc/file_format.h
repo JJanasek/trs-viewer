@@ -37,6 +37,8 @@ struct TraceSetShape {
     int64_t num_samples = 0;    // samples per trace, after the pipeline
     int16_t data_length = 0;    // data bytes per trace (0: none)
     const TrsHeader* source = nullptr;   // the file the traces come from: scale, names of the data fields
+    bool keeps_sample_positions = true;  // sample i is still raw sample first + i (time axis holds)
+    bool processed = false;              // a pipeline changed the values (value axis no longer holds)
 };
 
 // Receives an export's traces one at a time, in order.
@@ -49,6 +51,9 @@ public:
     // After the last trace: flush and close. Not called after a failure or a
     // cancelled export; the destructor then leaves or removes what was written.
     virtual bool finish(QString& err) = 0;
+    // After a successful finish(): something the user should know that isn't
+    // a failure (values clamped to the file's sample coding, say).
+    virtual QString note() const { return {}; }
 };
 
 struct FileFormatInfo {
@@ -110,13 +115,27 @@ struct TraceExportRange {
     int64_t read_lo = 0, read_hi = 0;
 };
 
+// The built-in export formats, by id: "trs" (the source file's sample coding
+// and header fields), "npy" (a float32 matrix, one row per trace) and "npz"
+// (traces.npy, and data.npy with the data bytes). They are not in the
+// registry, which is for the formats modules add; nullptr for another id.
+const FileFormatInfo* builtinTraceFormat(const QString& id);
+
+// A TRS header for n_traces traces of n_samples samples in `source`'s sample
+// coding, with its description, data field definitions and set parameters;
+// its time axis (label, scale) only when keep_x_axis, its value axis only
+// when keep_y_axis. Ends with the TRACE_BLOCK tag.
+std::vector<uint8_t> buildTrsHeader(const TrsHeader& source, int32_t n_traces, int64_t n_samples,
+                                    int16_t data_length, bool keep_x_axis, bool keep_y_axis);
+
 // Writes the traces of `src` in `range`, through `pipeline` (each trace from a
 // reset pipeline), with `format`. progress(done, total) → false cancels.
-// False with err set on failure ("Export cancelled." when cancelled).
+// False with err set on failure ("Export cancelled." when cancelled); a
+// cancelled or failed export leaves no file behind for the built-in formats.
 // n_written: traces written (fewer than range.count when the alignment leaves
-// some out).
+// some out). note: the writer's note() after success (empty: nothing to say).
 bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile* src,
                       const TraceExportRange& range,
                       const std::vector<std::shared_ptr<ITransform>>& pipeline,
                       const std::function<bool(int32_t done, int32_t total)>& progress,
-                      QString& err, int32_t* n_written = nullptr);
+                      QString& err, int32_t* n_written = nullptr, QString* note = nullptr);

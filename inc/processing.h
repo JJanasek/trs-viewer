@@ -95,6 +95,12 @@ inline int64_t processedCountForRaw(
     return n;
 }
 
+// True if the pipeline keeps sample positions (so result index i is raw
+// sample first + i and time can be derived).
+inline bool keepsSamplePositions(const std::vector<std::shared_ptr<ITransform>>& pl) {
+    return processedCountForRaw(pl, 1'000'000) == 1'000'000;
+}
+
 // The buffer a trace needs while the pipeline runs on it in place: the raw
 // count or any stage's output, whichever is largest. A stage can expand
 // (STFT) and a later one shrink again, so the final count isn't enough.

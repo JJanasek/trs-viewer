@@ -4,6 +4,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QSaveFile>
 
 #include <zlib.h>
 
@@ -54,8 +55,13 @@ bool saveNpz(const QString& path,
         return false;
     }
 
-    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-    if (!fp) { err = "Cannot create: " + path; return false; }
+    // Written beside the target and renamed over it at the end, so a failure
+    // leaves an existing file as it was.
+    QSaveFile fp(path);
+    if (!fp.open(QIODevice::WriteOnly)) { err = "Cannot create: " + path; return false; }
+    auto put = [&fp](const void* p, size_t n) {
+        return fp.write(static_cast<const char*>(p), static_cast<qint64>(n)) == static_cast<qint64>(n);
+    };
 
     struct CDEntry {
         std::string name;
@@ -85,8 +91,7 @@ bool saveNpz(const QString& path,
         zip_write_u16(buf, static_cast<uint16_t>(name.size()));
         zip_write_u16(buf, 0);           // extra field length
         buf.insert(buf.end(), name.begin(), name.end());
-        ok = ok && std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size()
-                && std::fwrite(data.data(), 1, data.size(), fp) == data.size();
+        ok = ok && put(buf.data(), buf.size()) && put(data.data(), data.size());
         off += static_cast<uint32_t>(buf.size() + data.size());
     }
 
@@ -121,10 +126,9 @@ bool saveNpz(const QString& path,
     zip_write_u32(buf, cd_offset);
     zip_write_u16(buf, 0);  // comment length
 
-    ok = ok && std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size();
-    ok = (std::fclose(fp) == 0) && ok;
+    ok = ok && put(buf.data(), buf.size());
+    ok = ok && fp.commit();
     if (!ok) {
-        QFile::remove(path);
         err = "Writing " + path + " failed (disk full?).";
         return false;
     }

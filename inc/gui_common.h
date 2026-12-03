@@ -350,11 +350,6 @@ inline std::vector<std::shared_ptr<ITransform>> clonePipeline(
     return out;
 }
 
-// True if the pipeline keeps sample positions (so result index i is raw
-// sample first + i and time can be derived).
-inline bool keepsSamplePositions(const std::vector<std::shared_ptr<ITransform>>& pl) {
-    return processedCountForRaw(pl, 1'000'000) == 1'000'000;
-}
 
 // Adds a small "Select All Traces" button after First trace/Count in `fl`,
 // wired to set sp_first to 0 and sp_count to n_total in one click — so

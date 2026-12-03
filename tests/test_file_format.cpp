@@ -2,6 +2,7 @@
 #include "align.h"
 #include "file_format.h"
 #include "npz.h"
+#include "processing.h"
 #include "transform_registry.h"
 
 #include <QDir>
@@ -192,4 +193,127 @@ TEST(FileFormat, CsvReadsOtherSeparatorsAndAHeaderAndRejectsRaggedRows) {
     EXPECT_FALSE(openTraceFile(words, write("words.csv", "1,2\n3,x\n"), err));
     TrsFile empty;
     EXPECT_FALSE(openTraceFile(empty, write("empty.csv", "\n"), err));
+}
+
+// ---------------------------------------------------------------------------
+// The built-in formats as writers: TRS, NPY and NPZ through the same export.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 4 traces of 6 samples (10 t + s) with 2 data bytes each (t, 2 t).
+void makeSetWithData(TrsFile& f, std::vector<float>& m, std::vector<uint8_t>& d) {
+    m.clear();
+    d.clear();
+    for (int t = 0; t < 4; t++) {
+        for (int s = 0; s < 6; s++) m.push_back(static_cast<float>(10 * t + s));
+        d.push_back(static_cast<uint8_t>(t));
+        d.push_back(static_cast<uint8_t>(2 * t));
+    }
+    ASSERT_TRUE(f.openFromArray(m.data(), 4, 6, "with data", d.data(), 2));
+}
+
+bool exportAs(const char* id, const QString& path, TrsFile& src, const TraceExportRange& range,
+              const std::vector<std::shared_ptr<ITransform>>& pl, QString& err, QString* note = nullptr,
+              const std::function<bool(int32_t, int32_t)>& progress = nullptr) {
+    int32_t n = 0;
+    return exportTracesWith(*builtinTraceFormat(id), path, &src, range, pl, progress, err, &n, note);
+}
+
+}  // namespace
+
+TEST(BuiltinFormats, EachWritesWhatOpensAgain) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    TrsFile src;
+    std::vector<float> m;
+    std::vector<uint8_t> d;
+    makeSetWithData(src, m, d);
+    TraceExportRange range;
+    range.first_trace = 1;
+    range.count = 3;
+    range.first_sample = 2;
+    range.num_samples = 3;
+    for (const char* id : {"trs", "npy", "npz"}) {
+        const QString path = dir.filePath(QString("out.%1").arg(id));
+        QString err;
+        ASSERT_TRUE(exportAs(id, path, src, range, {}, err)) << id << ": " << err.toStdString();
+        TrsFile back;
+        std::string oerr;
+        ASSERT_TRUE(openTraceFile(back, path.toStdString(), oerr)) << id << ": " << oerr;
+        ASSERT_EQ(back.header().num_traces, 3) << id;
+        ASSERT_EQ(back.header().num_samples, 3) << id;
+        for (int t = 0; t < 3; t++) {
+            const auto r = row(back, t);
+            for (int s = 0; s < 3; s++) EXPECT_EQ(r[s], 10.0f * (t + 1) + 2 + s) << id << " " << t;
+            if (std::string(id) != "npy") {
+                const auto db = back.readData(t);
+                ASSERT_GE(db.size(), 2u) << id;
+                EXPECT_EQ(db[0], t + 1) << id;
+                EXPECT_EQ(db[1], 2 * (t + 1)) << id;
+            }
+        }
+    }
+}
+
+// A TRS export keeps the source's sample coding: values that don't fit are
+// clamped, and the export says how many.
+TEST(BuiltinFormats, TrsKeepsAnIntegerCodingAndSaysWhatWasClamped) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    // An int16 TRS file written by hand: 2 traces of 4 samples.
+    TrsHeader h;
+    h.sample_type = SampleType::INT16;
+    const auto hdr = buildTrsHeader(h, 2, 4, 0, true, true);
+    const int16_t samples[8] = {1, -2, 300, 30000, 5, 6, -7, 8};
+    const QString in_path = dir.filePath("in.trs");
+    {
+        QFile f(in_path);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<qint64>(hdr.size()));
+        f.write(reinterpret_cast<const char*>(samples), sizeof samples);
+    }
+    TrsFile src;
+    std::string oerr;
+    ASSERT_TRUE(openTraceFile(src, in_path.toStdString(), oerr)) << oerr;
+    ASSERT_EQ(src.header().sample_type, SampleType::INT16);
+
+    TraceExportRange range;
+    range.count = 2;
+    QString err, note;
+    std::vector<std::shared_ptr<ITransform>> times2 = {std::make_shared<ScaleTransform>(2.0f)};
+    const QString out_path = dir.filePath("out.trs");
+    ASSERT_TRUE(exportAs("trs", out_path, src, range, times2, err, &note)) << err.toStdString();
+    EXPECT_TRUE(note.contains("1 sample")) << note.toStdString();   // 30000 × 2 doesn't fit
+    TrsFile back;
+    ASSERT_TRUE(openTraceFile(back, out_path.toStdString(), oerr)) << oerr;
+    EXPECT_EQ(back.header().sample_type, SampleType::INT16);
+    const auto r = row(back, 0);
+    EXPECT_EQ(r[2], 600.0f);
+    EXPECT_EQ(r[3], 32767.0f);
+}
+
+// Cancelled (at the first or last trace) or failing: no file is left behind.
+TEST(BuiltinFormats, ACancelledExportLeavesNoFile) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    TrsFile src;
+    makeSet(src);
+    TraceExportRange range;
+    range.count = 4;
+    for (const char* id : {"trs", "npy", "npz"})
+        for (const int32_t stop_at : {1, 4}) {
+            const QString path = dir.filePath(QString("c%1.%2").arg(stop_at).arg(id));
+            QString err;
+            EXPECT_FALSE(exportAs(id, path, src, range, {}, err, nullptr,
+                                  [stop_at](int32_t done, int32_t) { return done < stop_at; }));
+            EXPECT_EQ(err, "Export cancelled.") << id;
+            EXPECT_FALSE(QFile::exists(path)) << id << " " << stop_at;
+        }
+    // A pipeline that leaves nothing: refused before anything is written.
+    QString err;
+    range.num_samples = 1;
+    std::vector<std::shared_ptr<ITransform>> shrink = {std::make_shared<WindowResampleTransform>(8)};
+    EXPECT_FALSE(exportAs("npy", dir.filePath("empty.npy"), src, range, shrink, err));
+    EXPECT_FALSE(QFile::exists(dir.filePath("empty.npy")));
 }
