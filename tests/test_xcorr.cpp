@@ -238,10 +238,10 @@ TEST(ComputeXCorr, DiscardedTraceExcludedFromStats) {
 }
 
 // ---------------------------------------------------------------------------
-// Naive vs Baseline: results should match
+// Baseline against Pearson's r computed directly
 // ---------------------------------------------------------------------------
 
-TEST(ComputeXCorr, NaiveMatchesBaseline) {
+TEST(ComputeXCorr, BaselineMatchesPearson) {
     const int NT = 15, NS = 8;
     std::vector<float> scales(NT);
     for (int t = 0; t < NT; ++t) scales[static_cast<size_t>(t)] = 0.5f + 0.3f * (t % 5);
@@ -249,16 +249,27 @@ TEST(ComputeXCorr, NaiveMatchesBaseline) {
     std::vector<float> mem;
     makePropDataset(f, mem, NT, NS, scales);
 
-    XCorrResult res_baseline, res_naive;
+    XCorrResult res_baseline;
     std::string err;
     ASSERT_TRUE(computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
                               {}, {}, res_baseline, noProgress(), err)) << err;
-    ASSERT_TRUE(computeXCorrNaive(&f, 0, NT, 0, 0, 1,
-                                  {}, {}, res_naive, noProgress(), err)) << err;
 
-    ASSERT_EQ(res_baseline.matrix.size(), res_naive.matrix.size());
-    for (size_t i = 0; i < res_baseline.matrix.size(); ++i)
-        EXPECT_NEAR(res_baseline.matrix[i], res_naive.matrix[i], 0.02f) << " index " << i;
+    // Pearson r of sample columns a and b over the traces, directly.
+    auto pearson = [&](int a, int b) {
+        double ma = 0, mb = 0;
+        for (int t = 0; t < NT; ++t) { ma += mem[t * NS + a]; mb += mem[t * NS + b]; }
+        ma /= NT; mb /= NT;
+        double sab = 0, saa = 0, sbb = 0;
+        for (int t = 0; t < NT; ++t) {
+            const double da = mem[t * NS + a] - ma, db = mem[t * NS + b] - mb;
+            sab += da * db; saa += da * da; sbb += db * db;
+        }
+        return saa > 0 && sbb > 0 ? sab / std::sqrt(saa * sbb) : 0.0;
+    };
+    ASSERT_EQ(res_baseline.matrix.size(), static_cast<size_t>(NS * NS));
+    for (int a = 0; a < NS; ++a)
+        for (int b = 0; b < NS; ++b)
+            EXPECT_NEAR(res_baseline.matrix[static_cast<size_t>(a * NS + b)], pearson(a, b), 0.02) << a << "," << b;
 }
 
 // ---------------------------------------------------------------------------

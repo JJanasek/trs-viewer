@@ -31,11 +31,9 @@ int computeThreads() {
 #endif
 }
 
+// Whether trace src_idx has a usable shift in window w (always, without shifts).
 bool usable(const BivariateWindow& w, int32_t src_idx) {
-    if (w.shifts.empty()) return true;
-    const int64_t i = static_cast<int64_t>(src_idx) - w.shifts_first_trace;
-    return i >= 0 && i < static_cast<int64_t>(w.shifts.size())
-        && w.shifts[static_cast<size_t>(i)] != kAlignDiscardShift;
+    return shiftOf(w.shifts, w.shifts_first_trace, src_idx).has_value();
 }
 
 // The traces of the run that take part in window w, with their classes.
@@ -143,7 +141,7 @@ bool computeDcorCurve(TrsFile* file,
     const Classes c = classify(file, first_trace, trace_count, groups, sanity_split, range);
     if (!enoughTraces(c, QString(), err)) return false;
     const int64_t n = static_cast<int64_t>(c.traces.size());
-    const int64_t L = processedLength(pipeline, range.raw_len);
+    const int64_t L = processedCountForRaw(pipeline, range.raw_len);
     if (L <= 0) { err = "The sample range is empty."; return false; }
 
     // Blocks of samples whose values for every trace fit the memory budget.
@@ -245,7 +243,7 @@ bool computeWindowDcor(TrsFile* file,
         const Classes c = classify(file, first_trace, trace_count, groups, sanity_split, w);
         if (!enoughTraces(c, w.name, err)) return false;
         const int64_t n = static_cast<int64_t>(c.traces.size());
-        const int64_t len = processedLength(pipeline, w.raw_len);
+        const int64_t len = processedCountForRaw(pipeline, w.raw_len);
         if (len <= 0) { err = QString("Window %1 is empty.").arg(w.name); return false; }
         if (len > maxDcorWindow(n)) {
             err = QString("Window %1: %2 traces × %3 samples don't fit in memory (at most %4 samples "

@@ -52,7 +52,7 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
         ? h.num_samples - first_sample
         : std::min<int64_t>(n_samples_req, h.num_samples - first_sample);
     if (raw_ns <= 0) { error = "The sample range is empty."; return false; }
-    const int64_t L = processedLength(pipeline, raw_ns);
+    const int64_t L = processedCountForRaw(pipeline, raw_ns);
     if (L <= 0) { error = "No samples after pipeline"; return false; }
     const int64_t N = static_cast<int64_t>(traces.size());
     if (N < 4) { error = "Need at least 4 traces after excluding discarded ones."; return false; }

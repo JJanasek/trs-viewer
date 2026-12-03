@@ -17,7 +17,6 @@
 #include "npz.h"
 #include "plot_widget.h"
 #include "theme.h"
-#include "ttest_bivariate.h"   // processedLength
 
 #include <QHeaderView>
 #include <QPointer>
@@ -191,7 +190,7 @@ void runCpa(Workspace& ws, const CpaRun& run) {
     const int64_t raw_ns = eff_n_samples == 0
         ? run.file->header().num_samples - eff_first_sample
         : std::min<int64_t>(eff_n_samples, run.file->header().num_samples - eff_first_sample);
-    const int64_t ns_out = processedLength(run.pipeline, raw_ns);
+    const int64_t ns_out = processedCountForRaw(run.pipeline, raw_ns);
     const int64_t n_tr   = static_cast<int64_t>(traces.size());
     // All curves: CPA's own, plus the heatmap's copy and its display matrix.
     const int64_t all_bytes = estimateCpaBytes(n_tr, n_hypotheses, ns_out, n_hypotheses)

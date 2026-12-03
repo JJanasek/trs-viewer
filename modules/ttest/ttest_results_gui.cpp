@@ -181,8 +181,6 @@ std::shared_ptr<LiveTTestView> createLiveTTestTab(Workspace& ws, const QString& 
 
 void applyLiveTTestSnapshot(Workspace& ws, LiveTTestView& v,
                                          const std::shared_ptr<const LiveTTestSnapshot>& snap) {
-    Workspace* const wsp = &ws;
-    QWidget* const win = ws.window();
     if (!v.holder) return;   // tab was closed; the job just runs to completion
     const LiveTTestSnapshot& s = *snap;
     const QLocale l;
@@ -291,7 +289,6 @@ void showPatternTTestResult(Workspace& ws, const std::vector<Pattern>& pats,
                                         const QString& run_kind, bool show_first)
 {
     Workspace* const wsp = &ws;
-    QWidget* const win = ws.window();
     std::vector<float>  joined, joined1;
     std::vector<double> df_joined;
     std::vector<PlotWidget::PatternBand> bands;
@@ -330,7 +327,6 @@ void showBivariateResult(Workspace& ws, const BivariateResult& r, const Bivariat
                                      const std::vector<std::shared_ptr<ITransform>>& pipeline,
                                      const QString& file_name, bool sanity)
 {
-    Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
     // Raw start of each processed sample, per window.
     auto rawPositions = [&](const BivariateWindow& w, int32_t n) {

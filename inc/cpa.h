@@ -50,8 +50,8 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
                      const std::function<bool(int64_t)>& progress,
                      std::vector<RowStatus>* row_ok = nullptr);
 
-// The traces of [0, n_traces) to use: all but those whose shift is
-// kAlignDiscardShift (e.g. below the alignment's correlation threshold).
+// The traces of [0, n_traces) to use, shifts[i] being trace i's: all of them
+// without shifts, otherwise those keptTraces() keeps (trace_window.h).
 std::vector<int32_t> cpaTraces(int32_t n_traces, const std::vector<int32_t>& shifts);
 
 // The model's leakage for every hypothesis and every trace in `traces`

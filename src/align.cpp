@@ -1,4 +1,5 @@
 #include "align.h"
+#include "trace_window.h"
 #include "dsp.h"
 
 #include <algorithm>
@@ -13,28 +14,6 @@
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-// Load `count` raw samples from trace_idx starting at first_sample into a
-// buffer allocated for at least `alloc_size` floats (>= count — scratch
-// space for pipeline stages that expand the sample count, e.g. an
-// overlapping STFT). Zero-pads the tail if fewer samples are available, and
-// zero-fills the region beyond `count` up to `alloc_size`.
-static std::vector<float> loadRaw(
-    TrsFile* file, int32_t trace_idx,
-    int64_t first_sample, int64_t count, int64_t alloc_size)
-{
-    std::vector<float> buf(static_cast<size_t>(std::max(count, alloc_size)), 0.0f);
-    const TrsHeader& h = file->header();
-    if (first_sample < 0 || first_sample >= h.num_samples || count <= 0)
-        return buf;
-    int64_t avail = h.num_samples - first_sample;
-    int64_t n     = std::min(count, avail);
-    int64_t got   = file->readSamples(trace_idx, first_sample, n, buf.data());
-    if (got < n)
-        std::fill(buf.begin() + static_cast<size_t>(got),
-                  buf.begin() + static_cast<size_t>(n), 0.0f);
-    return buf;
-}
-
 // Loads a raw window and runs it through the processing pipeline (reset +
 // apply, offset 0), mirroring the t-test accumulation path so alignment sees
 // the same samples the user sees on the plot. The pipeline may shorten OR
@@ -48,11 +27,9 @@ static std::vector<float> loadProcessed(
     int32_t trace_idx, int64_t first_sample, int64_t count)
 {
     // room for the largest stage of the in-place pipeline
-    std::vector<float> buf = loadRaw(file, trace_idx, first_sample, count, peakCountForRaw(pipeline, count));
-    for (const auto& t : pipeline) t->reset();
-    int64_t n_out = count;
-    for (const auto& t : pipeline)
-        n_out = t->apply(buf.data(), n_out, 0);
+    std::vector<float> buf(static_cast<size_t>(std::max<int64_t>(0, peakCountForRaw(pipeline, count))), 0.0f);
+    readShiftedWindow(file, trace_idx, first_sample, count, 0, 0, buf.data());
+    const int64_t n_out = applyPipeline(pipeline, buf.data(), count);
     buf.resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
     return buf;
 }

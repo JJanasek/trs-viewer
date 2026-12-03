@@ -1,4 +1,5 @@
 #include "pattern_align.h"
+#include "trace_window.h"
 #include "dsp.h"
 
 #include <algorithm>
@@ -33,23 +34,6 @@ std::vector<std::shared_ptr<ITransform>> countPreservingStages(
     return out;
 }
 
-namespace {
-
-// Raw window [start, start+len) of a trace, zero-padded outside the trace.
-void readWindow(TrsFile* f, int32_t trace, int64_t start, int64_t len, float* out) {
-    std::fill(out, out + len, 0.0f);
-    const int64_t ns = f->header().num_samples;
-    const int64_t s0 = std::max<int64_t>(0, start);
-    const int64_t s1 = std::min<int64_t>(ns, start + len);
-    if (s1 > s0) f->readSamples(trace, s0, s1 - s0, out + (s0 - start));
-}
-
-void applyStages(std::vector<std::shared_ptr<ITransform>>& stages, float* buf, int64_t n) {
-    for (auto& t : stages) t->reset();
-    for (auto& t : stages) n = t->apply(buf, n, 0);
-}
-
-}  // namespace
 
 bool alignPattern(TrsFile* file,
                   const std::vector<std::shared_ptr<ITransform>>& pipeline,
@@ -146,8 +130,8 @@ bool alignPattern(TrsFile* file,
                     const int32_t ti = def.ref_offset + k;
                     const int32_t sh = out.shifts[static_cast<size_t>(ti)];
                     if (sh == kAlignDiscardShift) continue;
-                    readWindow(file, first_trace + ti, start + sh, L, buf.data());
-                    applyStages(stages, buf.data(), L);
+                    readShiftedWindow(file, first_trace + ti, start + sh, L, 0, 0, buf.data());
+                    applyPipeline(stages, buf.data(), L);
                     decimate(buf.data(), L, dec, small.data());
                     for (int64_t q = 0; q < Ld; q++) tmpl[static_cast<size_t>(q)] += small[static_cast<size_t>(q)];
                     used++;
@@ -180,8 +164,8 @@ bool alignPattern(TrsFile* file,
                     const int32_t sh = out.shifts[static_cast<size_t>(ti)];
                     if (sh == kAlignDiscardShift) continue;
                     float* w = bufs[tid].data();
-                    readWindow(file, first_trace + ti, start + sh - r * dec, wlen, w);
-                    applyStages(stages[tid], w, wlen);
+                    readShiftedWindow(file, first_trace + ti, start + sh - r * dec, wlen, 0, 0, w);
+                    applyPipeline(stages[tid], w, wlen);
                     const float* x = w;
                     if (dec > 1) { decimate(w, wlen, dec, smalls[tid].data()); x = smalls[tid].data(); }
                     std::vector<float> rr(static_cast<size_t>(2 * r + 1));

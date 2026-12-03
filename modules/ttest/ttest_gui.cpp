@@ -367,11 +367,11 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         else if (!aligned_patterns.empty()) win_b.src->setCurrentIndex(1);
     }
     auto pairShape = [=](int64_t& rows, int64_t& cols) {
-        rows = processedLength(at_open.pipeline, win_a.len->value());
-        cols = processedLength(at_open.pipeline, win_b.len->value());
+        rows = processedCountForRaw(at_open.pipeline, win_a.len->value());
+        cols = processedCountForRaw(at_open.pipeline, win_b.len->value());
     };
     auto lagShape = [=](int64_t& len, std::vector<int32_t>& lags) {
-        len  = processedLength(at_open.pipeline, win_a.len->value());
+        len  = processedCountForRaw(at_open.pipeline, win_a.len->value());
         lags = bivariateLags(sp_lag_lo->value(), sp_lag_hi->value(), sp_lag_step->value());
     };
     auto updatePairs = [=]() {
@@ -471,7 +471,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                                                        : std::min<int64_t>(sp_s_count->value(), h.num_samples - start);
         const int64_t len = sp_mv_len->value(), step = sp_mv_step->value();
         const int64_t count = range >= len ? (range - len) / step + 1 : 0;
-        const int64_t plen = processedLength(at_open.pipeline, len);
+        const int64_t plen = processedCountForRaw(at_open.pipeline, len);
         if (count == 0) {
             lbl_mv->setStyleSheet(themeErrorStyle());
             lbl_mv->setText("The sample range is shorter than one window.");
@@ -708,7 +708,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                                               : std::min<int64_t>(n_samples, h.num_samples - first_sample);
         const int32_t first_byte = picker->scanFirstByte(), n_bytes = picker->scanBytes();
         const int64_t n_bits = int64_t(n_bytes) * 8;
-        const int64_t ns_out = processedLength(job_pipeline, raw_ns);
+        const int64_t ns_out = processedCountForRaw(job_pipeline, raw_ns);
         const int64_t base_bytes = estimateBitScanBytes(static_cast<int64_t>(traces.size()), n_bits, ns_out);
         // The curves, the heatmap's copy of them and its display matrix.
         const int64_t curve_bytes = 3 * n_bits * ns_out * 4;
@@ -1269,7 +1269,6 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
 // ---------------------------------------------------------------------------
 bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent, QString& err) {
     Workspace* const wsp = &ws;
-    QWidget* const win = ws.window();
     const TraceSource at_run = ws.activeTraces();
     const std::vector<Pattern> run_pats = ws.activePatterns();
     if (!at_run.file) { err = "No file loaded."; return false; }

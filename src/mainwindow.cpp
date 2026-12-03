@@ -2237,19 +2237,9 @@ void MainWindow::rebakeAlignedView() {
         auto data = std::make_shared<std::vector<float>>(
             static_cast<size_t>(buf_len), 0.0f);
 
-        int64_t raw_start = out_start + shift;
-        int64_t raw_end   = raw_start + out_len;
-        int64_t src_start = std::max<int64_t>(read_lo, raw_start);
-        int64_t src_end   = std::min<int64_t>(read_hi, raw_end);
-        int64_t dst_off   = src_start - raw_start;
-
-        if (src_start < src_end)
-            ds.file->readSamples(first_tr + i, src_start, src_end - src_start,
-                                  data->data() + static_cast<size_t>(dst_off));
-
-        for (const auto& t : ds.pipeline) t->reset();
-        int64_t n_out = out_len;
-        for (const auto& t : ds.pipeline) n_out = t->apply(data->data(), n_out, 0);
+        readShiftedWindow(ds.file.get(), first_tr + i, out_start + shift, out_len, read_lo, read_hi,
+                          data->data());
+        const int64_t n_out = applyPipeline(ds.pipeline, data->data(), out_len);
         data->resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
 
         plotWidget()->addTrace(std::move(data), themeTraceColor(shown),
@@ -2450,32 +2440,6 @@ void MainWindow::rebuildTransformList() {
 // ---------------------------------------------------------------------------
 // Export helpers
 // ---------------------------------------------------------------------------
-
-// Fill out[0..raw_ns) with samples of trace `trace_idx` starting at
-// `dst_base + shift`, zero-padding wherever that falls outside
-// [n_samples_lo, n_samples_hi) — the caller's own read bounds: the whole
-// file, [0, h.num_samples), when untiled; one tile's own
-// [tile_idx*tile_size, +tile_size) when tiled, so a shift that would
-// otherwise read past a tile's edge zero-pads there instead of silently
-// pulling in a neighboring tile's samples. This is the same windowed/
-// shifted read used by the t-test and cross-correlation accumulators to
-// make "aligned" traces actually line up on export instead of the raw,
-// un-shifted samples being read every time. shift == 0 degenerates to a
-// plain windowed read.
-static void readAlignedWindow(TrsFile* src, int32_t trace_idx, int64_t dst_base,
-                               int64_t raw_ns, int32_t shift,
-                               int64_t n_samples_lo, int64_t n_samples_hi,
-                               float* out)
-{
-    std::fill(out, out + raw_ns, 0.0f);
-    int64_t adj_start = dst_base + shift;
-    if (adj_start >= n_samples_hi || adj_start + raw_ns <= n_samples_lo) return;
-    int64_t src_start = std::max<int64_t>(n_samples_lo, adj_start);
-    int64_t src_end   = std::min<int64_t>(n_samples_hi, adj_start + raw_ns);
-    int64_t dst_off    = src_start - adj_start;
-    if (src_start < src_end)
-        src->readSamples(trace_idx, src_start, src_end - src_start, out + dst_off);
-}
 
 // ---------------------------------------------------------------------------
 // Tile-aware alignment resolution — see Dataset::align_tile_size in
@@ -2770,8 +2734,7 @@ static bool exportTracesToTrs(
         int64_t written = 0;
         while (written < n_samples) {
             int64_t chunk = std::min(CHUNK, n_samples - written);
-            readAlignedWindow(src, src_idx, base_sample + written, chunk, shift,
-                               read_lo, read_hi, buf.data());
+            readShiftedWindow(src, src_idx, base_sample + written + shift, chunk, read_lo, read_hi, buf.data());
             int64_t out_count = chunk;
             for (auto& t : pipeline) out_count = t->apply(buf.data(), out_count, written);
             writeSamplesAs(fp, h.sample_type, buf.data(), out_count, &clipped);
@@ -4075,8 +4038,7 @@ static bool exportTracesToNpy(
         int32_t src_idx = first_trace + i;
         int32_t shift = 0;
         lookupShift(src_idx, shift);   // already validated in the keep pass above
-        readAlignedWindow(src, src_idx, base_sample, window_len, shift,
-                           read_lo, read_hi, buf.data());
+        readShiftedWindow(src, src_idx, base_sample + shift, window_len, read_lo, read_hi, buf.data());
         for (const auto& t : pipeline) t->reset();
         int64_t n_samp = window_len;
         for (const auto& t : pipeline) n_samp = t->apply(buf.data(), n_samp, 0);
@@ -4163,8 +4125,7 @@ static bool exportTracesToNpz(
         int32_t src_idx = first_trace + i;
         int32_t shift = 0;
         lookupShift(src_idx, shift);   // already validated in the keep pass above
-        readAlignedWindow(src, src_idx, base_sample, window_len, shift,
-                           read_lo, read_hi, buf.data());
+        readShiftedWindow(src, src_idx, base_sample + shift, window_len, read_lo, read_hi, buf.data());
         for (const auto& t : pipeline) t->reset();
         int64_t n_samp = window_len;
         for (const auto& t : pipeline) n_samp = t->apply(buf.data(), n_samp, 0);
@@ -6498,18 +6459,8 @@ void MainWindow::onExportDataset() {
         }
 
         // Samples
-        std::fill(trace_buf.begin(), trace_buf.end(), 0.0f);
-        if (s_first < h.num_samples && s_first + raw_ns > 0) {
-            int64_t src_start = std::max<int64_t>(0, s_first);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, s_first + raw_ns);
-            int64_t dst_off   = src_start - s_first;
-            run_file->readSamples(src_idx, src_start, src_end - src_start,
-                                   trace_buf.data() + dst_off);
-        }
-        for (const auto& t : ds_pipeline) t->reset();
-        int64_t n_out = raw_ns;
-        for (const auto& t : ds_pipeline)
-            n_out = t->apply(trace_buf.data(), n_out, 0);
+        readShiftedWindow(run_file.get(), src_idx, s_first, raw_ns, 0, 0, trace_buf.data());
+        const int64_t n_out = applyPipeline(ds_pipeline, trace_buf.data(), raw_ns);
 
         float* row = traces_flat.data() + static_cast<size_t>(ti) * static_cast<size_t>(eff_ns);
         std::copy(trace_buf.begin(), trace_buf.begin() + std::clamp<int64_t>(n_out, 0, eff_ns), row);

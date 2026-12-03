@@ -12,12 +12,6 @@
 #include <omp.h>
 #endif
 
-int64_t processedLength(const std::vector<std::shared_ptr<ITransform>>& pipeline, int64_t raw_len) {
-    int64_t n = raw_len;
-    for (const auto& t : pipeline) n = t->transformedCount(n);
-    return n;
-}
-
 namespace {
 
 // Pass 2 holds this many centred traces at once (each cell's sums are then
@@ -40,10 +34,7 @@ int64_t passBytes(int64_t cells, int64_t raw_a, int64_t len_a, int64_t raw_b, in
 
 // Whether trace src_idx has a usable shift in window w (always, without shifts).
 bool usable(const BivariateWindow& w, int32_t src_idx) {
-    if (w.shifts.empty()) return true;
-    const int64_t i = static_cast<int64_t>(src_idx) - w.shifts_first_trace;
-    return i >= 0 && i < static_cast<int64_t>(w.shifts.size())
-        && w.shifts[static_cast<size_t>(i)] != kAlignDiscardShift;
+    return shiftOf(w.shifts, w.shifts_first_trace, src_idx).has_value();
 }
 
 bool sameWindow(const BivariateWindow& a, const BivariateWindow& b) {
@@ -80,8 +71,8 @@ bool centredProductPasses(TrsFile* file, const std::vector<std::shared_ptr<ITran
                           TTestAccumulator& acc, int& n_threads_out, int32_t& skipped_out,
                           QString& err)
 {
-    const int64_t rows = processedLength(pipeline, a.raw_len);
-    const int64_t cols = processedLength(pipeline, b.raw_len);
+    const int64_t rows = processedCountForRaw(pipeline, a.raw_len);
+    const int64_t cols = processedCountForRaw(pipeline, b.raw_len);
 
     // Progress: pass 1 over A (and B unless the same), then pass 2 (weighted 2×).
     const int64_t n_pass1 = sym ? 1 : 2;
@@ -214,8 +205,8 @@ bool computeBivariateTTest(TrsFile* file,
 {
     out = BivariateResult{};
     const bool sym = sameWindow(a, b);
-    const int64_t rows = processedLength(pipeline, a.raw_len);
-    const int64_t cols = processedLength(pipeline, b.raw_len);
+    const int64_t rows = processedCountForRaw(pipeline, a.raw_len);
+    const int64_t cols = processedCountForRaw(pipeline, b.raw_len);
     if (rows <= 0 || cols <= 0) { err = "A window is empty."; return false; }
     if (rows * cols > kBivariateMaxPairs) {
         err = QString("%1 × %2 = %3 pairs is too many (at most %4). Shorten the windows or "
@@ -280,13 +271,13 @@ std::vector<int32_t> bivariateLags(int32_t lag_lo, int32_t lag_hi, int32_t lag_s
 int64_t lagExtendedRawLength(const std::vector<std::shared_ptr<ITransform>>& pipeline,
                              int64_t raw_len, int32_t lag_hi, int64_t max_raw)
 {
-    const int64_t len  = processedLength(pipeline, raw_len);
+    const int64_t len  = processedCountForRaw(pipeline, raw_len);
     const int64_t want = len + lag_hi;
     int64_t raw = std::min(raw_len, max_raw);
     // Grow by the pipeline's ratio until the processed window covers the
     // largest offset (or the trace ends).
     for (int guard = 0; guard < 64 && raw < max_raw; guard++) {
-        const int64_t have = processedLength(pipeline, raw);
+        const int64_t have = processedCountForRaw(pipeline, raw);
         if (have >= want) break;
         const int64_t step = std::max<int64_t>(1, (want - have) * std::max<int64_t>(1, raw_len) / std::max<int64_t>(1, len));
         raw = std::min(max_raw, raw + step);
@@ -309,7 +300,7 @@ bool computeLagTTest(TrsFile* file,
                      LagResult& out, QString& warn, QString& err)
 {
     out = LagResult{};
-    const int64_t len = processedLength(pipeline, w.raw_len);
+    const int64_t len = processedCountForRaw(pipeline, w.raw_len);
     if (len <= 0) { err = "The window is empty."; return false; }
     if (lags.empty()) { err = "No offsets to test."; return false; }
     const int64_t n_lags = static_cast<int64_t>(lags.size());
@@ -325,7 +316,7 @@ bool computeLagTTest(TrsFile* file,
     BivariateWindow ext = w;
     ext.raw_len = lagExtendedRawLength(pipeline, w.raw_len, *std::max_element(lags.begin(), lags.end()),
                                        std::max<int64_t>(w.raw_len, read_hi - w.raw_start));
-    const int64_t ext_len = processedLength(pipeline, ext.raw_len);
+    const int64_t ext_len = processedCountForRaw(pipeline, ext.raw_len);
     const int32_t L = static_cast<int32_t>(len);
     const int64_t cells = len * n_lags;
 

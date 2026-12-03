@@ -1,0 +1,66 @@
+#pragma once
+// Reading one trace's window the way every analysis, export and preview does:
+// moved by the trace's alignment shift, zero where the shifted window runs
+// past the samples it may use, then put through the pipeline in place.
+//
+//   shiftOf            the shift of a trace, or none when the alignment
+//                      discards it or doesn't cover it;
+//   keptTraces         the traces of a range the alignment keeps;
+//   readShiftedWindow  raw samples of a window, zero-padded;
+//   applyPipeline      a pipeline over a buffer, in place;
+//   loadProcessedTrace all of it for one trace.
+//
+// Alignment convention: shifts[i] belongs to file trace shifts_first_trace + i.
+// Empty shifts means no alignment: every trace is kept with shift 0. A trace
+// outside [shifts_first_trace, shifts_first_trace + shifts.size()) or whose
+// shift is kAlignDiscardShift is left out everywhere.
+
+#include "processing.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
+
+class TrsFile;
+
+using Pipeline = std::vector<std::shared_ptr<ITransform>>;
+
+// An alignment as the reads take it: shifts[i] for file trace
+// shifts_first_trace + i (empty: none), and the samples a shifted read may
+// use, [read_lo, read_hi) (read_hi <= read_lo: the whole trace; one tile's own
+// window when the alignment is tiled, so a shift can't pull in the next tile).
+struct ShiftedReads {
+    std::vector<int32_t> shifts;
+    int32_t shifts_first_trace = 0;
+    int64_t read_lo = 0, read_hi = 0;
+};
+
+// The shift of file trace `trace`; nullopt when it is not used.
+std::optional<int32_t> shiftOf(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
+                               int32_t trace);
+
+// The file traces of [first_trace, first_trace + count) that shiftOf() keeps.
+std::vector<int32_t> keptTraces(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
+                                int32_t first_trace, int32_t count);
+
+// Raw samples [start, start + len) of `trace` into out[0, len), zero outside
+// [read_lo, read_hi) and outside the trace itself. read_hi <= read_lo means
+// the whole trace. start may be negative. False when the read fails.
+bool readShiftedWindow(TrsFile* file, int32_t trace, int64_t start, int64_t len,
+                       int64_t read_lo, int64_t read_hi, float* out);
+
+// Resets every stage and runs them over buf[0, n) in place: the output
+// length. buf must hold peakCountForRaw(pipeline, n) floats.
+int64_t applyPipeline(const Pipeline& pipeline, float* buf, int64_t n);
+
+// Raw samples [first_sample, first_sample + raw_ns) of trace src_idx, moved
+// by its shift, zero outside [read_lo, read_hi), through `pipeline` in buf
+// (grown to the pipeline's peak if needed). n_out: the processed length.
+// `pipeline` must belong to the calling thread (transforms keep state).
+enum class TraceLoad { Ok, Skipped /* read failed */, Discarded /* not kept by the alignment */ };
+TraceLoad loadProcessedTrace(TrsFile* file, const Pipeline& pipeline,
+                             int32_t src_idx, int64_t first_sample, int64_t raw_ns,
+                             const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
+                             int64_t read_lo, int64_t read_hi,
+                             std::vector<float>& buf, int64_t& n_out);

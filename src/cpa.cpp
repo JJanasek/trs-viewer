@@ -1,8 +1,8 @@
 #include "cpa.h"
 
 #include "pattern_align.h"     // rawStartForProcessedIndex
-#include "ttest_bivariate.h"   // processedLength
-#include "ttest_run.h"         // loadProcessedTrace
+#include "trace_window.h"
+#include "ttest_run.h"         // kTTestMaxThreads
 
 #include <Eigen/Dense>
 
@@ -110,13 +110,8 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
                 RowStatus st = ld == TraceLoad::Discarded ? RowStatus::Discarded
                              : ld == TraceLoad::Skipped ? RowStatus::ReadFailed : RowStatus::Ok;
                 if (st == RowStatus::Ok) {
-                    const int64_t ti = first_trace + traces[static_cast<size_t>(k)];
-                    int64_t sh = 0;
-                    if (!shifts.empty()) {
-                        const int64_t si = ti - first_trace;
-                        if (si >= 0 && si < static_cast<int64_t>(shifts.size())) sh = shifts[static_cast<size_t>(si)];
-                    }
-                    const int64_t a = first_sample + rs + sh;
+                    const int32_t ti = first_trace + traces[static_cast<size_t>(k)];
+                    const int64_t a = first_sample + rs + shiftOf(shifts, first_trace, ti).value_or(0);
                     if (a < 0 || a + (re - rs) > num_samples || m + len > n_out) st = RowStatus::Edge;
                 }
                 (*row_ok)[static_cast<size_t>(k)] = st;
@@ -128,13 +123,7 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
 }
 
 std::vector<int32_t> cpaTraces(int32_t n_traces, const std::vector<int32_t>& shifts) {
-    std::vector<int32_t> kept;
-    kept.reserve(static_cast<size_t>(std::max(0, n_traces)));
-    for (int32_t i = 0; i < n_traces; i++) {
-        const int32_t s = i < static_cast<int32_t>(shifts.size()) ? shifts[static_cast<size_t>(i)] : 0;
-        if (s != kAlignDiscardShift) kept.push_back(i);
-    }
-    return kept;
+    return keptTraces(shifts, 0, 0, n_traces);
 }
 
 bool evaluateCpaLeakages(TrsFile* file, int32_t first_trace, const std::vector<int32_t>& traces,
@@ -206,7 +195,7 @@ bool correlateCpa(TrsFile* file, int32_t first_trace, const std::vector<int32_t>
         ? (h.num_samples - first_sample)
         : std::min<int64_t>(n_samples_req, h.num_samples - first_sample);
     if (raw_ns <= 0) { error = "The sample range is empty."; return false; }
-    const int64_t L = processedLength(pipeline, raw_ns);
+    const int64_t L = processedCountForRaw(pipeline, raw_ns);
     if (L <= 0) { error = "No samples after pipeline"; return false; }
     const int64_t M = std::max(0, n_hypotheses);
     const int64_t N = static_cast<int64_t>(traces.size());

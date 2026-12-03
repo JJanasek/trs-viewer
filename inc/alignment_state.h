@@ -5,6 +5,7 @@
 
 #include "align.h"
 #include "processing.h"
+#include "trace_window.h"
 #include "trs_file.h"
 #include <cstdint>
 #include <vector>
@@ -59,6 +60,18 @@ struct TraceAlignment {
     // when the alignment is not tiled. num_samples: the file's samples per trace.
     ResolvedAlignment tile(int32_t tile_idx, int64_t num_samples) const {
         return sliceAlignmentTile(shifts, tile_size, num_samples, tile_idx, first_sample, n_samples);
+    }
+
+    // What an analysis reads with this alignment applied (use) or not: one
+    // tile's shifts, and when tiled, reads kept inside that tile.
+    ShiftedReads reads(bool use, int32_t tile_idx, int64_t num_samples) const {
+        ShiftedReads r;
+        if (!use || !present()) return r;
+        const ResolvedAlignment res = tile(tile_idx, num_samples);
+        r.shifts = res.shifts;
+        r.shifts_first_trace = first_trace;
+        if (tiled()) { r.read_lo = res.first_sample; r.read_hi = res.first_sample + res.n_samples; }
+        return r;
     }
 };
 

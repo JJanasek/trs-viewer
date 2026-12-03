@@ -4,6 +4,7 @@
 // "Run T-test" step. Kept free of widgets so it can be tested headlessly.
 
 #include "processing.h"
+#include "trace_window.h"
 #include "trs_file.h"
 #include "ttest.h"
 
@@ -77,19 +78,6 @@ struct TTestHooks {
     // stays empty, and no group needs 2 traces (e.g. for mean traces).
     bool accumulate_only = false;
 };
-
-// Reads raw samples [first_sample, first_sample + raw_ns) of trace src_idx,
-// moved by its shift (shifts empty = none; looked up at src_idx −
-// shifts_first_trace), zero outside [read_lo, read_hi), and runs `pipeline`
-// over them in buf (grown to raw_ns if needed). n_out: processed length.
-// `pipeline` must belong to the calling thread (transforms keep state).
-enum class TraceLoad { Ok, Skipped /* read failed */, Discarded /* no usable shift */ };
-TraceLoad loadProcessedTrace(TrsFile* file,
-                             const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                             int32_t src_idx, int64_t first_sample, int64_t raw_ns,
-                             const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
-                             int64_t read_lo, int64_t read_hi,
-                             std::vector<float>& buf, int64_t& n_out);
 
 // shifts empty => no alignment; shift == kAlignDiscardShift excludes that
 // trace. No groups (groups.byte < 0): every trace is in group 0. Returns

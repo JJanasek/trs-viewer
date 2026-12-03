@@ -1,5 +1,6 @@
 #include "xcorr.h"
 #include "dsp.h"
+#include "trace_window.h"
 
 #include <Eigen/Dense>
 
@@ -34,6 +35,36 @@ static double availableMemMB() {
 // Number of rows/columns processed per block when upcasting float→double for BLAS calls.
 // Controls the trade-off between peak memory and BLAS efficiency.
 static constexpr int XCORR_BLOCK = 512;
+
+// The traces of [first_trace, first_trace + num_traces) to correlate, shifts
+// being per trace of the run (shifts[i] is trace first_trace + i's), each
+// with its shift. Traces the alignment discards or doesn't cover are left out.
+struct KeptTrace { int32_t trace; int32_t shift; };
+static std::vector<KeptTrace> keptWithShifts(const std::vector<int32_t>& shifts,
+                                             int32_t first_trace, int32_t num_traces) {
+    std::vector<KeptTrace> kept;
+    for (int32_t t : keptTraces(shifts, first_trace, first_trace, num_traces))
+        kept.push_back({t, *shiftOf(shifts, first_trace, t)});
+    return kept;
+}
+
+// One trace's window [first_sample, first_sample + num_samples), moved by
+// its shift, through the pipeline in work (peak-sized), then every
+// stride-th sample into out[0, M_out). False (with error set) when the read fails.
+static bool loadStrided(TrsFile* file, const Pipeline& pipeline, const KeptTrace& kt,
+                        int64_t first_sample, int64_t num_samples, int32_t stride, int32_t M_out,
+                        std::vector<float>& work, float* out, std::string& error) {
+    if (!readShiftedWindow(file, kt.trace, first_sample + kt.shift, num_samples, 0, 0, work.data())) {
+        error = "Cannot read trace " + std::to_string(kt.trace) + ".";
+        return false;
+    }
+    const int64_t n_out = applyPipeline(pipeline, work.data(), num_samples);
+    for (int32_t j = 0; j < M_out; j++) {
+        const int64_t idx = static_cast<int64_t>(j) * stride;
+        out[j] = idx < n_out ? work[static_cast<size_t>(idx)] : 0.0f;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // Main entry point
@@ -76,14 +107,9 @@ bool computeXCorr(
     const int32_t M = static_cast<int32_t>((effective_n + stride - 1) / stride);
     if (M < 2) { error = "Stride too large, fewer than 2 output samples."; return false; }
 
-    // Traces marked kAlignDiscardShift are excluded entirely — not just
-    // zero-shifted — so a bad alignment match doesn't pollute the stats.
-    std::vector<int32_t> kept;
-    kept.reserve(static_cast<size_t>(num_traces));
-    for (int32_t ti = 0; ti < num_traces; ti++) {
-        int32_t s = (ti < static_cast<int32_t>(shifts.size())) ? shifts[ti] : 0;
-        if (s != kAlignDiscardShift) kept.push_back(ti);
-    }
+    // Traces the alignment discards are left out entirely, not zero-shifted,
+    // so a bad alignment match doesn't pollute the stats.
+    const std::vector<KeptTrace> kept = keptWithShifts(shifts, first_trace, num_traces);
     const int n = static_cast<int>(kept.size());
     if (n < 2) { error = "Need at least 2 traces after excluding discarded ones."; return false; }
 
@@ -130,26 +156,8 @@ bool computeXCorr(
     // -----------------------------------------------------------------------
     std::vector<float> raw_full(static_cast<size_t>(peakCountForRaw(pipeline, num_samples)));
     auto loadTrace = [&](int pos, float* out_m) {
-        int32_t ti    = kept[static_cast<size_t>(pos)];
-        int32_t src   = first_trace + ti;
-        int32_t shift = (ti < static_cast<int>(shifts.size())) ? shifts[ti] : 0;
-        const int64_t total_samples = h.num_samples;
-        const int64_t adj_start = first_sample + shift;
-        std::fill(raw_full.begin(), raw_full.end(), 0.0f);
-        if (adj_start < total_samples && adj_start + num_samples > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(total_samples, adj_start + num_samples);
-            int64_t dst_off   = src_start - adj_start;
-            file->readSamples(src, src_start, src_end - src_start, raw_full.data() + dst_off);
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = num_samples;
-        for (const auto& t : pipeline)
-            n_out = t->apply(raw_full.data(), n_out, 0);
-        for (int j = 0; j < M; j++) {
-            int64_t idx = static_cast<int64_t>(j) * stride;
-            out_m[j] = (idx < n_out) ? raw_full[static_cast<size_t>(idx)] : 0.0f;
-        }
+        return loadStrided(file, pipeline, kept[static_cast<size_t>(pos)], first_sample, num_samples,
+                           stride, M, raw_full, out_m, error);
     };
 
     const int total_phases = (method == XCorrMethod::Baseline) ? 2 : 4;
@@ -168,7 +176,7 @@ bool computeXCorr(
         if (progress && !progress(phase_done * n + ti, total_phases * n)) {
             error = "Cancelled."; return false;
         }
-        loadTrace(ti, raw.data());
+        if (!loadTrace(ti, raw.data())) return false;
         for (int j = 0; j < M; j++) {
             double x     = static_cast<double>(raw[static_cast<size_t>(j)]);
             double delta = x - wf_mean[static_cast<size_t>(j)];
@@ -197,7 +205,7 @@ bool computeXCorr(
                 if (progress && !progress(phase_done * n + ti, total_phases * n)) {
                     error = "Cancelled."; return false;
                 }
-                loadTrace(ti, raw.data());
+                if (!loadTrace(ti, raw.data())) return false;
                 Eigen::Map<Eigen::VectorXf> rv(raw.data(), M);
                 Eigen::VectorXd xn = (rv.cast<double>() - mean_v).cwiseProduct(inv_std_v);
                 C.selfadjointView<Eigen::Lower>().rankUpdate(xn, 1.0 / n);
@@ -235,7 +243,7 @@ bool computeXCorr(
         if (progress && !progress(phase_done * n + ti, total_phases * n)) {
             error = "Cancelled."; return false;
         }
-        loadTrace(ti, raw.data());
+        if (!loadTrace(ti, raw.data())) return false;
         Eigen::Map<Eigen::VectorXf> rv(raw.data(), M);
         A_eig.col(ti) = ((rv.cast<double>() - mean_v).cwiseProduct(inv_std_v)).cast<float>();
     }
@@ -338,209 +346,10 @@ bool computeXCorr(
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Naive scalar MxM Pearson correlation — reference / debug implementation.
-// No Eigen, no BLAS, no OpenMP, no Welford.
-// Phase 1: load all traces into a plain double matrix (M rows × n cols).
-// Phase 2: compute per-sample sum1/sum2 → mean/inv_std via E[X²]-E[X]².
-// Phase 3: normalise in-place (subtract mean, multiply inv_std).
-// Phase 4: explicit i/j double loop: C[i,j] = dot(A[i,:], A[j,:]) / n.
-// ---------------------------------------------------------------------------
-bool computeXCorrNaive(
-    TrsFile*       file,
-    int32_t        first_trace,
-    int32_t        num_traces,
-    int64_t        first_sample,
-    int64_t        num_samples,
-    int32_t        stride,
-    const std::vector<std::shared_ptr<ITransform>>& pipeline,
-    const std::vector<int32_t>& shifts,
-    XCorrResult&   out,
-    XCorrProgress  progress,
-    std::string&   error)
-{
-    out = XCorrResult{};
-    const TrsHeader& h = file->header();
-
-    if (first_trace + num_traces > h.num_traces)
-        num_traces = h.num_traces - first_trace;
-    if (num_traces < 2) { error = "Need at least 2 traces."; return false; }
-
-    if (num_samples <= 0 || first_sample + num_samples > h.num_samples)
-        num_samples = h.num_samples - first_sample;
-    if (num_samples <= 0) { error = "No samples in range."; return false; }
-
-    if (stride < 1) stride = 1;
-
-    // Effective sample count after pipeline
-    int64_t effective_n = num_samples;
-    for (const auto& t : pipeline)
-        effective_n = t->transformedCount(effective_n);
-    if (effective_n <= 0) { error = "Pipeline produces 0 samples."; return false; }
-
-    const int32_t M = static_cast<int32_t>((effective_n + stride - 1) / stride);
-    if (M < 2) { error = "Stride too large, fewer than 2 output samples."; return false; }
-
-    // Traces marked kAlignDiscardShift are excluded entirely — not just
-    // zero-shifted — so a bad alignment match doesn't pollute the stats.
-    std::vector<int32_t> kept;
-    kept.reserve(static_cast<size_t>(num_traces));
-    for (int32_t ti = 0; ti < num_traces; ti++) {
-        int32_t s = (ti < static_cast<int32_t>(shifts.size())) ? shifts[ti] : 0;
-        if (s != kAlignDiscardShift) kept.push_back(ti);
-    }
-    const int n = static_cast<int>(kept.size());
-    if (n < 2) { error = "Need at least 2 traces after excluding discarded ones."; return false; }
-
-    // Memory guard: A (M×n floats) + C (M×M doubles) + output (M×M floats)
-    double mem_mb = (static_cast<double>(M) * n  * 4.0
-                   + static_cast<double>(M) * M  * 8.0
-                   + static_cast<double>(M) * M  * 4.0) / (1024.0 * 1024.0);
-    if (mem_mb > 4096.0) {
-        error = "Estimated working memory " + std::to_string(static_cast<int>(mem_mb))
-              + " MB exceeds 4 GB. Reduce trace count or increase stride.";
-        return false;
-    }
-
-    // Reuse the same loadTrace lambda pattern (local raw buffer)
-    std::vector<float> raw_full(static_cast<size_t>(peakCountForRaw(pipeline, num_samples)));
-    std::vector<float> raw(static_cast<size_t>(M));
-
-    auto loadTrace = [&](int pos, float* out_m) {
-        int32_t ti    = kept[static_cast<size_t>(pos)];
-        int32_t src   = first_trace + ti;
-        int32_t shift = (ti < static_cast<int>(shifts.size())) ? shifts[ti] : 0;
-        const int64_t total_samples = h.num_samples;
-        const int64_t adj_start = first_sample + shift;
-        std::fill(raw_full.begin(), raw_full.end(), 0.0f);
-        if (adj_start < total_samples && adj_start + num_samples > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(total_samples, adj_start + num_samples);
-            int64_t dst_off   = src_start - adj_start;
-            file->readSamples(src, src_start, src_end - src_start, raw_full.data() + dst_off);
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = num_samples;
-        for (const auto& t : pipeline)
-            n_out = t->apply(raw_full.data(), n_out, 0);
-        for (int j = 0; j < M; j++) {
-            int64_t idx = static_cast<int64_t>(j) * stride;
-            out_m[j] = (idx < n_out) ? raw_full[static_cast<size_t>(idx)] : 0.0f;
-        }
-    };
-
-    // -----------------------------------------------------------------------
-    // Phase 1: load all traces into A[j * n + ti]  (row j = sample j, col ti = trace ti)
-    // Stored as float; double precision used only during normalization and dot products.
-    // -----------------------------------------------------------------------
-    std::vector<float> A(static_cast<size_t>(M) * static_cast<size_t>(n), 0.0f);
-
-    for (int ti = 0; ti < n; ti++) {
-        if (progress && !progress(ti, 4 * n)) { error = "Cancelled."; return false; }
-        loadTrace(ti, raw.data());
-        for (int j = 0; j < M; j++)
-            A[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(ti)]
-                = raw[static_cast<size_t>(j)];
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase 2: per-sample mean and variance via naive sum1/sum2 (E[X²]-E[X]²)
-    // -----------------------------------------------------------------------
-    std::vector<double> mean_v(static_cast<size_t>(M), 0.0);
-    std::vector<double> inv_std(static_cast<size_t>(M), 0.0);
-
-    for (int j = 0; j < M; j++) {
-        if (progress && !progress(n + j * n / M, 4 * n)) { error = "Cancelled."; return false; }
-        double sum1 = 0.0, sum2 = 0.0;
-        for (int ti = 0; ti < n; ti++) {
-            double v = static_cast<double>(
-                A[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(ti)]);
-            sum1 += v;
-            sum2 += v * v;
-        }
-        double mean = sum1 / n;
-        double var  = sum2 / n - mean * mean;
-        mean_v[static_cast<size_t>(j)] = mean;
-        inv_std[static_cast<size_t>(j)] = (var > 1e-30) ? 1.0 / std::sqrt(var) : 0.0;
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase 3: normalise A in-place: A[j][ti] = (A[j][ti] - mean[j]) * inv_std[j]
-    // -----------------------------------------------------------------------
-    for (int j = 0; j < M; j++) {
-        double mu = mean_v[static_cast<size_t>(j)];
-        double is = inv_std[static_cast<size_t>(j)];
-        for (int ti = 0; ti < n; ti++) {
-            size_t idx = static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(ti);
-            A[idx] = static_cast<float>((static_cast<double>(A[idx]) - mu) * is);
-        }
-    }
-
-    if (progress && !progress(2 * n, 4 * n)) { error = "Cancelled."; return false; }
-
-    // -----------------------------------------------------------------------
-    // Phase 4: C[i,j] = (1/n) * sum_t A[i][t] * A[j][t]   (explicit scalar loop)
-    // Only lower triangle computed; mirrored manually.
-    // -----------------------------------------------------------------------
-    std::vector<double> C(static_cast<size_t>(M) * static_cast<size_t>(M), 0.0);
-
-    for (int i = 0; i < M; i++) {
-        if (progress && !progress(2 * n + i * n / M, 4 * n)) { error = "Cancelled."; return false; }
-        for (int j = 0; j <= i; j++) {
-            double dot = 0.0;
-            const float* row_i = A.data() + static_cast<size_t>(i) * static_cast<size_t>(n);
-            const float* row_j = A.data() + static_cast<size_t>(j) * static_cast<size_t>(n);
-            for (int ti = 0; ti < n; ti++)
-                dot += static_cast<double>(row_i[ti]) * static_cast<double>(row_j[ti]);
-            double val = dot / n;
-            C[static_cast<size_t>(i) * static_cast<size_t>(M) + static_cast<size_t>(j)] = val;
-            C[static_cast<size_t>(j) * static_cast<size_t>(M) + static_cast<size_t>(i)] = val;
-        }
-    }
-
-    if (progress && !progress(4 * n - 1, 4 * n)) { error = "Cancelled."; return false; }
-
-    out.matrix.resize(static_cast<size_t>(M) * static_cast<size_t>(M));
-    for (size_t k = 0; k < out.matrix.size(); k++)
-        out.matrix[k] = static_cast<float>(C[k]);
-    out.M        = M;
-    out.rows     = M;
-    out.cols     = M;
-    out.n_traces = n;
-    out.method   = XCorrMethod::Baseline;
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // Two-window normalised cross-correlation: C (M_search × M_ref)
 // ---------------------------------------------------------------------------
-
-// Load one window from a trace, apply pipeline, sub-sample at stride.
-static void loadWindow(TrsFile* file, int32_t first_trace,
-                       const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                       int ti, int64_t first_sample, int64_t num_samples,
-                       int32_t stride, int32_t M_out,
-                       float* work_buf, float* out_buf,
-                       int32_t shift = 0)
-{
-    const int64_t total_samples = file->header().num_samples;
-    int32_t src = first_trace + ti;
-    const int64_t adj_start = first_sample + shift;
-    std::fill(work_buf, work_buf + num_samples, 0.0f);
-    if (adj_start < total_samples && adj_start + num_samples > 0) {
-        int64_t src_start = std::max<int64_t>(0, adj_start);
-        int64_t src_end   = std::min<int64_t>(total_samples, adj_start + num_samples);
-        int64_t dst_off   = src_start - adj_start;
-        file->readSamples(src, src_start, src_end - src_start, work_buf + dst_off);
-    }
-    for (const auto& t : pipeline) t->reset();
-    int64_t n_out = num_samples;
-    for (const auto& t : pipeline) n_out = t->apply(work_buf, n_out, 0);
-    for (int j = 0; j < M_out; j++) {
-        int64_t idx = static_cast<int64_t>(j) * stride;
-        out_buf[j] = (idx < n_out) ? work_buf[static_cast<size_t>(idx)] : 0.0f;
-    }
-}
 
 bool computeTwoWindowCorr(
     TrsFile*       file,
@@ -580,14 +389,9 @@ bool computeTwoWindowCorr(
     const int32_t M_ref    = static_cast<int32_t>((ref_eff    + stride - 1) / stride);
     const int32_t M_search = static_cast<int32_t>((search_eff + stride - 1) / stride);
 
-    // Traces marked kAlignDiscardShift are excluded entirely — not just
-    // zero-shifted — so a bad alignment match doesn't pollute the stats.
-    std::vector<int32_t> kept;
-    kept.reserve(static_cast<size_t>(num_traces));
-    for (int32_t ti = 0; ti < num_traces; ti++) {
-        int32_t s = (ti < static_cast<int32_t>(shifts.size())) ? shifts[ti] : 0;
-        if (s != kAlignDiscardShift) kept.push_back(ti);
-    }
+    // Traces the alignment discards are left out entirely, not zero-shifted,
+    // so a bad alignment match doesn't pollute the stats.
+    const std::vector<KeptTrace> kept = keptWithShifts(shifts, first_trace, num_traces);
     const int n = static_cast<int>(kept.size());
     if (n < 2) { error = "Need at least 2 traces after excluding discarded ones."; return false; }
 
@@ -621,11 +425,10 @@ bool computeTwoWindowCorr(
     for (int pos = 0; pos < n; pos++) {
         if (progress && !progress(pos, 3 * n)) { error = "Cancelled."; return false; }
 
-        int32_t ti    = kept[static_cast<size_t>(pos)];
-        int32_t shift = (ti < static_cast<int>(shifts.size())) ? shifts[ti] : 0;
-        loadWindow(file, first_trace, pipeline, ti,
-                   ref_first_sample, ref_num_samples, stride, M_ref,
-                   work_r.data(), raw_r.data(), shift);
+        const KeptTrace& kt = kept[static_cast<size_t>(pos)];
+        if (!loadStrided(file, pipeline, kt, ref_first_sample, ref_num_samples, stride,
+                         M_ref, work_r, raw_r.data(), error))
+            return false;
         for (int j = 0; j < M_ref; j++) {
             double x     = static_cast<double>(raw_r[j]);
             double delta = x - ref_wf_mean[j];
@@ -633,9 +436,9 @@ bool computeTwoWindowCorr(
             ref_wf_M2  [j] += delta * (x - ref_wf_mean[j]);
         }
 
-        loadWindow(file, first_trace, pipeline, ti,
-                   search_first_sample, search_num_samples, stride, M_search,
-                   work_s.data(), raw_s.data(), shift);
+        if (!loadStrided(file, pipeline, kt, search_first_sample, search_num_samples, stride,
+                         M_search, work_s, raw_s.data(), error))
+            return false;
         for (int j = 0; j < M_search; j++) {
             double x     = static_cast<double>(raw_s[j]);
             double delta = x - sea_wf_mean[j];
@@ -665,17 +468,16 @@ bool computeTwoWindowCorr(
     for (int pos = 0; pos < n; pos++) {
         if (progress && !progress(n + pos, 3 * n)) { error = "Cancelled."; return false; }
 
-        int32_t ti    = kept[static_cast<size_t>(pos)];
-        int32_t shift = (ti < static_cast<int>(shifts.size())) ? shifts[ti] : 0;
-        loadWindow(file, first_trace, pipeline, ti,
-                   ref_first_sample, ref_num_samples, stride, M_ref,
-                   work_r.data(), raw_r.data(), shift);
+        const KeptTrace& kt = kept[static_cast<size_t>(pos)];
+        if (!loadStrided(file, pipeline, kt, ref_first_sample, ref_num_samples, stride,
+                         M_ref, work_r, raw_r.data(), error))
+            return false;
         Eigen::Map<Eigen::VectorXf> vr(raw_r.data(), M_ref);
         A_ref.col(pos) = ((vr.cast<double>() - ref_mean).cwiseProduct(ref_inv_std)).cast<float>();
 
-        loadWindow(file, first_trace, pipeline, ti,
-                   search_first_sample, search_num_samples, stride, M_search,
-                   work_s.data(), raw_s.data(), shift);
+        if (!loadStrided(file, pipeline, kt, search_first_sample, search_num_samples, stride,
+                         M_search, work_s, raw_s.data(), error))
+            return false;
         Eigen::Map<Eigen::VectorXf> vs(raw_s.data(), M_search);
         A_search.col(pos) = ((vs.cast<double>() - sea_mean).cwiseProduct(sea_inv_std)).cast<float>();
     }
@@ -761,13 +563,8 @@ bool computeTemplateMatch(
     const int64_t n_lags = (search_eff - template_eff) / lag_stride + 1;
     if (n_lags < 1) { error = "No valid lag positions."; return false; }
 
-    // Traces marked kAlignDiscardShift get no row, as in the other methods.
-    std::vector<int32_t> kept;
-    kept.reserve(static_cast<size_t>(num_traces));
-    for (int32_t ti = 0; ti < num_traces; ti++) {
-        const int32_t s = ti < static_cast<int32_t>(shifts.size()) ? shifts[static_cast<size_t>(ti)] : 0;
-        if (s != kAlignDiscardShift) kept.push_back(ti);
-    }
+    // Traces the alignment leaves out get no row, as in the other methods.
+    const std::vector<KeptTrace> kept = keptWithShifts(shifts, first_trace, num_traces);
     const int n = static_cast<int>(kept.size());
     if (n < 1) { error = "Every trace in the range is discarded by the alignment."; return false; }
 
@@ -785,16 +582,11 @@ bool computeTemplateMatch(
 
     // ---- Build the normalised (mean-centred) template ----
     std::vector<float> tmpl_raw(static_cast<size_t>(peakCountForRaw(pipeline, template_num_samples)), 0.0f);
-    {
-        int64_t avail = h.num_samples - template_first_sample;
-        int64_t got_n = std::min(template_num_samples, avail);
-        if (got_n > 0)
-            file->readSamples(template_trace, template_first_sample, got_n, tmpl_raw.data());
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = template_num_samples;
-        for (const auto& t : pipeline) n_out = t->apply(tmpl_raw.data(), n_out, 0);
-        (void)n_out; // == template_eff
+    if (!readShiftedWindow(file, template_trace, template_first_sample, template_num_samples, 0, 0,
+                           tmpl_raw.data())) {
+        error = "Cannot read the template trace."; return false;
     }
+    applyPipeline(pipeline, tmpl_raw.data(), template_num_samples);   // template_eff samples
     // The same NCC as Align Traces and Patterns (dsp.h).
     const NccTemplate tmpl(tmpl_raw.data(), template_eff);
     if (tmpl.flat()) { error = "Template has zero variance."; return false; }
@@ -806,21 +598,13 @@ bool computeTemplateMatch(
     for (int row_i = 0; row_i < n; row_i++) {
         if (progress && !progress(row_i, n)) { error = "Cancelled."; return false; }
 
-        const int32_t ti    = kept[static_cast<size_t>(row_i)];
-        const int32_t shift = ti < static_cast<int32_t>(shifts.size()) ? shifts[static_cast<size_t>(ti)] : 0;
-        const int32_t src   = first_trace + ti;
-        const int64_t adj_start = search_first_sample + shift;
-
-        std::fill(raw_full.begin(), raw_full.end(), 0.0f);
-        if (adj_start < h.num_samples && adj_start + search_num_samples > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, adj_start + search_num_samples);
-            int64_t dst_off   = src_start - adj_start;
-            file->readSamples(src, src_start, src_end - src_start, raw_full.data() + dst_off);
+        const KeptTrace& kt = kept[static_cast<size_t>(row_i)];
+        if (!readShiftedWindow(file, kt.trace, search_first_sample + kt.shift, search_num_samples, 0, 0,
+                               raw_full.data())) {
+            error = "Cannot read trace " + std::to_string(kt.trace) + ".";
+            return false;
         }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = search_num_samples;
-        for (const auto& t : pipeline) n_out = t->apply(raw_full.data(), n_out, 0);
+        const int64_t n_out = applyPipeline(pipeline, raw_full.data(), search_num_samples);
 
         float* row = out.matrix.data() + static_cast<size_t>(row_i) * static_cast<size_t>(n_lags);
         // Lags whose placement fits in what the pipeline returned; the rest stay 0.
@@ -843,6 +627,6 @@ bool computeTemplateMatch(
     out.tm_search_first_sample = search_first_sample;
     out.tm_lag_stride          = lag_stride;
     out.tm_traces.reserve(kept.size());
-    for (int32_t ti : kept) out.tm_traces.push_back(first_trace + ti);
+    for (const KeptTrace& kt : kept) out.tm_traces.push_back(kt.trace);
     return true;
 }

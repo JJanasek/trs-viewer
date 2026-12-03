@@ -1,4 +1,5 @@
 #pragma once
+#include "trace_window.h"
 #include "processing.h"
 #include "trs_file.h"
 
@@ -49,7 +50,8 @@ private:
 // SNR over classes taken from data byte byte_idx: its value, or (use_sbox) the
 // AES S-box of it xor key_byte, and (use_hw) the Hamming weight of that.
 // n_classes is 9 with use_hw, else 256. skipped_out counts traces without
-// that byte or without samples.
+// that byte or whose samples can't be read. With an alignment (reads), every
+// trace is read moved by its shift, and traces it leaves out are not used.
 bool computeSNR(TrsFile* file,
                 const std::vector<std::shared_ptr<ITransform>>& pipeline,
                 int32_t first, int32_t count,
@@ -59,7 +61,8 @@ bool computeSNR(TrsFile* file,
                 uint8_t key_byte, int32_t n_classes,
                 const std::function<bool(int64_t, int64_t)>& progress,
                 std::vector<float>& snr_out, int64_t& total_out,
-                int32_t& skipped_out, std::string& err);
+                int32_t& skipped_out, std::string& err,
+                const ShiftedReads& reads = {});
 
 // |mean / standard deviation| per sample over the traces: the same operation
 // repeated, so the deviation is noise alone.
@@ -70,4 +73,4 @@ bool computeStaticSNR(TrsFile* file,
                       int64_t effective_samples,
                       const std::function<bool(int64_t, int64_t)>& progress,
                       std::vector<float>& snr_out, int64_t& total_out,
-                      std::string& err);
+                      std::string& err, const ShiftedReads& reads = {});

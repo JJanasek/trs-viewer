@@ -160,6 +160,7 @@ add_library(trs-core STATIC
     src/snr.cpp
     src/ttest.cpp
     src/ttest_run.cpp
+    src/trace_window.cpp
     src/ttest_bivariate.cpp
     src/dcor.cpp
     src/ttest_dcor.cpp

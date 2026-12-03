@@ -57,46 +57,6 @@ int64_t estimateTTestBytes(int64_t raw_ns, int64_t effective_ns, int order, int 
     return bytes;
 }
 
-TraceLoad loadProcessedTrace(TrsFile* file,
-                             const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                             int32_t src_idx, int64_t first_sample, int64_t raw_ns,
-                             const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
-                             int64_t read_lo, int64_t read_hi,
-                             std::vector<float>& buf, int64_t& n_out)
-{
-    // Looked up by src_idx's position in the *alignment's own* range — the
-    // run may start anywhere (a subset of the aligned traces).
-    int32_t shift = 0;
-    if (!shifts.empty()) {
-        const int64_t shift_idx = static_cast<int64_t>(src_idx) - shifts_first_trace;
-        if (shift_idx < 0 || shift_idx >= static_cast<int64_t>(shifts.size()))
-            return TraceLoad::Discarded;   // outside the alignment's coverage
-        shift = shifts[static_cast<size_t>(shift_idx)];
-        if (shift == kAlignDiscardShift) return TraceLoad::Discarded;
-    }
-    // The pipeline works in place, and a stage can put out more than it gets
-    // (STFT): room for the longest of the intermediate lengths.
-    int64_t need = raw_ns, len = raw_ns;
-    for (const auto& t : pipeline) need = std::max(need, len = t->transformedCount(len));
-    if (static_cast<int64_t>(buf.size()) < need) buf.resize(static_cast<size_t>(need));
-    const int64_t adj_start = first_sample + shift;
-    std::fill(buf.begin(), buf.end(), 0.0f);
-    // Clamp to read_lo/read_hi (the whole file untiled, one tile's own
-    // bounds when tiled) rather than [0, num_samples) so a shift can't pull
-    // in a neighboring tile's samples. Out of bounds reads as zero.
-    if (adj_start < read_hi && adj_start + raw_ns > read_lo) {
-        const int64_t src_start = std::max<int64_t>(read_lo, adj_start);
-        const int64_t src_end   = std::min<int64_t>(read_hi, adj_start + raw_ns);
-        const int64_t got = file->readSamples(src_idx, src_start, src_end - src_start,
-                                              buf.data() + (src_start - adj_start));
-        if (got <= 0) return TraceLoad::Skipped;
-    }
-    for (const auto& t : pipeline) t->reset();
-    n_out = raw_ns;
-    for (const auto& t : pipeline) n_out = t->apply(buf.data(), n_out, 0);
-    return TraceLoad::Ok;
-}
-
 bool computeTTestCore(TrsFile* file,
                       const std::vector<std::shared_ptr<ITransform>>& pipeline,
                       int32_t eff_first, int32_t eff_count,

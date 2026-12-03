@@ -52,9 +52,6 @@ struct BivariateResult {
 // At most this many pairs (4096 × 4096).
 constexpr int64_t kBivariateMaxPairs = int64_t(1) << 24;
 
-// Processed length of a window after `pipeline`.
-int64_t processedLength(const std::vector<std::shared_ptr<ITransform>>& pipeline, int64_t raw_len);
-
 // Peak memory: the accumulator (4 doubles per pair), a batch of centred
 // windows and a read buffer per worker thread (capped as in the 1st-order run).
 int64_t estimateBivariateBytes(int64_t rows, int64_t cols, int threads);

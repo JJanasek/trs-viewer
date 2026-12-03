@@ -1,4 +1,5 @@
 #include "spectral_leakage.h"
+#include "trace_window.h"
 
 #include "align.h"
 
@@ -17,14 +18,10 @@ bool computeSpectralLeakageCore(
     const std::function<bool(int64_t, int64_t)>& progress,
     SpectralLeakageOut& out)
 {
-    const TrsHeader& h = file->header();
-    if (read_hi <= read_lo) { read_lo = 0; read_hi = h.num_samples; }
-
     // Geometry is fixed up front from the *processed* sample count, so every
     // trace contributes the same shape and the flat accumulator can be folded
     // back into a plane at the end.
-    int64_t processed = raw_ns;
-    for (const auto& t : pipeline) processed = t->transformedCount(processed);
+    const int64_t processed = processedCountForRaw(pipeline, raw_ns);
 
     STFTMagnitudeTransform stft(stft_window, stft_hop,
                                  static_cast<STFTMagnitudeTransform::Window>(win_fn));
@@ -38,7 +35,8 @@ bool computeSpectralLeakageCore(
     }
 
     TTestAccumulator acc(static_cast<int32_t>(total));
-    std::vector<float> buf(static_cast<size_t>(std::max<int64_t>(raw_ns, total)));
+    // Room for the raw read, every pipeline stage and the STFT's output.
+    std::vector<float> buf(static_cast<size_t>(std::max(peakCountForRaw(pipeline, raw_ns), total)));
 
     for (int32_t ti = 0; ti < count; ++ti) {
         if (progress && !progress(ti, count)) { out.err = "Cancelled."; return false; }
@@ -48,36 +46,16 @@ bool computeSpectralLeakageCore(
         const int group = group_by.groupOf(data_bytes);
         if (group < 0) { out.skipped++; continue; }
 
-        // Per-trace alignment shift, looked up by the trace's position in the
-        // *alignment's own* range rather than by ti — `first` may start
-        // anywhere inside it. Same contract as the t-test: a trace outside
-        // that range, or one the aligner marked discarded, is excluded
-        // entirely rather than used unshifted.
-        int32_t shift = 0;
-        if (!shifts.empty()) {
-            const int64_t si = static_cast<int64_t>(src_idx) - shifts_first_trace;
-            if (si < 0 || si >= static_cast<int64_t>(shifts.size())) {
-                out.discarded++; continue;
-            }
-            shift = shifts[static_cast<size_t>(si)];
-            if (shift == kAlignDiscardShift) { out.discarded++; continue; }
-        }
-        out.shift_seen.push_back(shift);
+        // Same contract as the t-test: a trace outside the alignment, or one
+        // it discarded, is left out rather than used unshifted.
+        const auto shift = shiftOf(shifts, shifts_first_trace, src_idx);
+        if (!shift) { out.discarded++; continue; }
+        out.shift_seen.push_back(*shift);
 
-        const int64_t adj_start = eff_first_sample + shift;
-        std::fill(buf.begin(), buf.end(), 0.0f);
-        if (adj_start < read_hi && adj_start + raw_ns > read_lo) {
-            const int64_t s0  = std::max<int64_t>(read_lo, adj_start);
-            const int64_t s1  = std::min<int64_t>(read_hi, adj_start + raw_ns);
-            const int64_t off = s0 - adj_start;
-            if (file->readSamples(src_idx, s0, s1 - s0, buf.data() + off) <= 0) {
-                out.skipped++; continue;
-            }
+        if (!readShiftedWindow(file, src_idx, eff_first_sample + *shift, raw_ns, read_lo, read_hi, buf.data())) {
+            out.skipped++; continue;
         }
-
-        for (const auto& t : pipeline) t->reset();
-        int64_t n = raw_ns;
-        for (const auto& t : pipeline) n = t->apply(buf.data(), n, 0);
+        int64_t n = applyPipeline(pipeline, buf.data(), raw_ns);
 
         stft.reset();
         n = stft.apply(buf.data(), n, 0);

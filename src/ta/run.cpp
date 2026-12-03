@@ -417,7 +417,7 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
     Dataset ds;
     if (!openDataset(spec, ds, err)) return false;
     if (!modelPipeline(mm, ds.pipeline, err)) return false;
-    ds.L = processedLength(ds.pipeline, ds.raw_ns);
+    ds.L = processedCountForRaw(ds.pipeline, ds.raw_ns);
     if (ds.first_sample != m_first || ds.raw_ns != m_raw || ds.L != m_L) {
         err = "the window " + std::to_string(ds.first_sample) + ":" + std::to_string(ds.first_sample + ds.raw_ns)
             + " isn't the model's " + std::to_string(m_first) + ":" + std::to_string(m_first + m_raw)

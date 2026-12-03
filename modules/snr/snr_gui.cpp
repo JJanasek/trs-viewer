@@ -13,6 +13,7 @@
 #include "snr.h"
 #include "theme.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -65,6 +66,8 @@ void runSnr(Workspace& ws) {
     addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
     fl->addRow("First sample:",           sp_s_first);
     fl->addRow("Sample count (0=all):",   sp_s_count);
+    QSpinBox* sp_tile = nullptr;
+    QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count, &sp_tile);
 
     auto* picker = new GroupPicker(file, false);
     picker->setToolTip("Data byte used to derive the class label.");
@@ -102,8 +105,10 @@ void runSnr(Workspace& ws) {
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
     if (cfg.exec() != QDialog::Accepted || !ws.returnToFile(file, win)) return;
-    src = ws.activeTraces();   // the pipeline as it is now
+    src = ws.activeTraces();   // the pipeline and alignment as they are now
     mem.save();
+    const ShiftedReads reads = src.alignment.reads(chk_align->isChecked(), sp_tile ? sp_tile->value() : 0,
+                                                   h.num_samples);
 
     const int32_t first    = sp_first->value();
     const int32_t count    = sp_count->value();
@@ -157,7 +162,7 @@ void runSnr(Workspace& ws) {
                                        ctx.setProgress(done, total);
                                        return !ctx.cancelled();
                                    },
-                                   out->snr, out->total, out->skipped, out->err);
+                                   out->snr, out->total, out->skipped, out->err, reads);
         },
         [=, &ws](bool ok) {
             if (!ok) {
@@ -167,7 +172,7 @@ void runSnr(Workspace& ws) {
             }
             if (out->skipped > 0)
                 QMessageBox::warning(win, "SNR",
-                    QString("%1 traces skipped (data byte out of range).").arg(out->skipped));
+                    QString("%1 traces skipped (data byte out of range, or samples unreadable).").arg(out->skipped));
 
             // --- Result tab ---
             auto snr_ptr = std::make_shared<std::vector<float>>(std::move(out->snr));
@@ -246,6 +251,8 @@ void runStaticSnr(Workspace& ws) {
     addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
     fl->addRow("First sample:",         sp_s_first);
     fl->addRow("Sample count (0=all):", sp_s_count);
+    QSpinBox* sp_tile = nullptr;
+    QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count, &sp_tile);
 
     auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     cfg_bb->button(QDialogButtonBox::Ok)->setText("Run Static SNR");
@@ -255,7 +262,9 @@ void runStaticSnr(Workspace& ws) {
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
     if (cfg.exec() != QDialog::Accepted || !ws.returnToFile(file, win)) return;
-    src = ws.activeTraces();   // the pipeline as it is now
+    src = ws.activeTraces();   // the pipeline and alignment as they are now
+    const ShiftedReads reads = src.alignment.reads(chk_align->isChecked(), sp_tile ? sp_tile->value() : 0,
+                                                   h.num_samples);
 
     const int32_t first = sp_first->value();
     const int32_t count = sp_count->value();
@@ -289,7 +298,7 @@ void runStaticSnr(Workspace& ws) {
                                              ctx.setProgress(done, total);
                                              return !ctx.cancelled();
                                          },
-                                         out->snr, out->total, out->err);
+                                         out->snr, out->total, out->err, reads);
         },
         [=, &ws](bool ok) {
             if (!ok) {
@@ -299,6 +308,7 @@ void runStaticSnr(Workspace& ws) {
             }
 
             // --- Result window ---
+            if (out->snr.empty()) return;
             float snr_min = *std::min_element(out->snr.begin(), out->snr.end());
             float snr_max = *std::max_element(out->snr.begin(), out->snr.end());
             double snr_sum = std::accumulate(out->snr.begin(), out->snr.end(), 0.0);

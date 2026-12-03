@@ -98,13 +98,13 @@ bool computeSNR(TrsFile* file,
                             uint8_t key_byte, int32_t n_classes,
                             const std::function<bool(int64_t, int64_t)>& progress,
                             std::vector<float>& snr_out, int64_t& total_out,
-                            int32_t& skipped_out, std::string& err)
+                            int32_t& skipped_out, std::string& err,
+                            const ShiftedReads& reads)
 {
     if (effective_samples <= 0) {
         err = "No samples are left after the pipeline: widen the sample range or change the pipeline.";
         return false;
     }
-    const TrsHeader& h = file->header();
     SNRAccumulator acc(static_cast<int32_t>(effective_samples), n_classes);
     std::vector<float> trace_buf(static_cast<size_t>(peakCountForRaw(pipeline, raw_ns)));
     int32_t skipped = 0;
@@ -149,19 +149,12 @@ bool computeSNR(TrsFile* file,
         if (use_sbox) bval = AES_SBOX[bval ^ key_byte];
         int32_t  label   = use_hw ? HW_TABLE[bval] : static_cast<int32_t>(bval);
 
-        const int64_t adj_start = eff_first_sample;
-        std::fill(trace_buf.begin(), trace_buf.end(), 0.0f);
-        if (adj_start < h.num_samples && adj_start + raw_ns > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, adj_start + raw_ns);
-            int64_t dst_off   = src_start - adj_start;
-            int64_t got = file->readSamples(src_idx, src_start, src_end - src_start,
-                                             trace_buf.data() + dst_off);
-            if (got <= 0) { skipped++; continue; }
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = raw_ns;
-        for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
+        int64_t n_out = 0;
+        const TraceLoad ld = loadProcessedTrace(file, pipeline, src_idx, eff_first_sample, raw_ns,
+                                                reads.shifts, reads.shifts_first_trace,
+                                                reads.read_lo, reads.read_hi, trace_buf, n_out);
+        if (ld == TraceLoad::Discarded) continue;
+        if (ld == TraceLoad::Skipped) { skipped++; continue; }
         if (n_out != effective_samples) {
             err = "The pipeline gave " + std::to_string(n_out) + " samples instead of "
                 + std::to_string(effective_samples) + ": widen the sample range or change the pipeline.";
@@ -184,13 +177,12 @@ bool computeStaticSNR(TrsFile* file,
                                   int64_t effective_samples,
                                   const std::function<bool(int64_t, int64_t)>& progress,
                                   std::vector<float>& snr_out, int64_t& total_out,
-                                  std::string& err)
+                                  std::string& err, const ShiftedReads& reads)
 {
     if (effective_samples <= 0) {
         err = "No samples are left after the pipeline: widen the sample range or change the pipeline.";
         return false;
     }
-    const TrsHeader& h = file->header();
     std::vector<double> sum(static_cast<size_t>(effective_samples), 0.0);
     std::vector<double> sum2(static_cast<size_t>(effective_samples), 0.0);
     int64_t N = 0;
@@ -200,20 +192,11 @@ bool computeStaticSNR(TrsFile* file,
     for (int32_t ti = 0; ti < count; ti++) {
         if (progress && !progress(ti, count)) { err = "Cancelled."; return false; }
 
-        int32_t src_idx = first + ti;
-        std::fill(trace_buf.begin(), trace_buf.end(), 0.0f);
-        const int64_t adj_start = eff_first_sample;
-        if (adj_start < h.num_samples && adj_start + raw_ns > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, adj_start + raw_ns);
-            int64_t dst_off   = src_start - adj_start;
-            int64_t got = file->readSamples(src_idx, src_start, src_end - src_start,
-                                             trace_buf.data() + dst_off);
-            if (got <= 0) continue;
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = raw_ns;
-        for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
+        int64_t n_out = 0;
+        if (loadProcessedTrace(file, pipeline, first + ti, eff_first_sample, raw_ns,
+                               reads.shifts, reads.shifts_first_trace, reads.read_lo, reads.read_hi,
+                               trace_buf, n_out) != TraceLoad::Ok)
+            continue;
         if (n_out != effective_samples) {
             err = "The pipeline gave " + std::to_string(n_out) + " samples instead of "
                 + std::to_string(effective_samples) + ": widen the sample range or change the pipeline.";

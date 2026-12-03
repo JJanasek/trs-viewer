@@ -198,7 +198,7 @@ bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err) {
     }
     ds.first_sample = w_lo;
     ds.raw_ns = w_hi - w_lo;
-    ds.L = processedLength(ds.pipeline, ds.raw_ns);
+    ds.L = processedCountForRaw(ds.pipeline, ds.raw_ns);
     if (ds.L <= 0) { err = "No samples after the pipeline."; return false; }
 
     // Which traces: chosen on the trace numbers themselves, before any filter,

@@ -1,4 +1,5 @@
 #include "file_format.h"
+#include "trace_window.h"
 
 #include "align.h"
 
@@ -72,27 +73,15 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
     int64_t read_lo = range.read_lo, read_hi = range.read_hi;
     if (read_hi <= read_lo) { read_lo = first_sample; read_hi = first_sample + window; }
 
-    // The traces the alignment keeps, with their shifts.
-    std::vector<std::pair<int32_t, int32_t>> keep;   // (trace, shift)
-    keep.reserve(static_cast<size_t>(n_req));
-    for (int32_t i = 0; i < n_req; i++) {
-        const int32_t trace = range.first_trace + i;
-        int32_t shift = 0;
-        if (!range.shifts.empty()) {
-            const int64_t si = static_cast<int64_t>(trace) - range.shifts_first_trace;
-            if (si < 0 || si >= static_cast<int64_t>(range.shifts.size())) continue;
-            shift = range.shifts[static_cast<size_t>(si)];
-            if (shift == kAlignDiscardShift) continue;
-        }
-        keep.push_back({trace, shift});
-    }
+    // The traces the alignment keeps.
+    const std::vector<int32_t> keep = keptTraces(range.shifts, range.shifts_first_trace,
+                                                 range.first_trace, n_req);
     if (keep.empty()) {
         err = "No traces to export (all discarded by alignment, or outside its range).";
         return false;
     }
 
-    int64_t out_samples = window;
-    for (const auto& t : pipeline) out_samples = t->transformedCount(out_samples);
+    const int64_t out_samples = processedCountForRaw(pipeline, window);
 
     if (out_samples <= 0) {
         err = "No samples are left after the pipeline: widen the sample range or change the pipeline.";
@@ -115,16 +104,15 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
     std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window)));
     for (int32_t k = 0; k < shape.num_traces; k++) {
         if (progress && !progress(k, shape.num_traces)) { err = "Export cancelled."; return false; }
-        const auto [trace, shift] = keep[static_cast<size_t>(k)];
+        const int32_t trace = keep[static_cast<size_t>(k)];
         // The window, moved by the trace's shift; zero where that leaves the
         // samples it may read.
-        std::fill(buf.begin(), buf.end(), 0.0f);
-        const int64_t start = first_sample + shift;
-        const int64_t lo = std::max(read_lo, start), hi = std::min(read_hi, start + window);
-        if (lo < hi) src->readSamples(trace, lo, hi - lo, buf.data() + (lo - start));
-        for (const auto& t : pipeline) t->reset();
-        int64_t n = window;
-        for (const auto& t : pipeline) n = t->apply(buf.data(), n, 0);
+        const int64_t start = first_sample + *shiftOf(range.shifts, range.shifts_first_trace, trace);
+        if (!readShiftedWindow(src, trace, start, window, read_lo, read_hi, buf.data())) {
+            err = QString("Cannot read trace %1.").arg(trace);
+            return false;
+        }
+        const int64_t n = applyPipeline(pipeline, buf.data(), window);
         if (n < out_samples) std::fill(buf.begin() + n, buf.begin() + out_samples, 0.0f);
 
         std::vector<uint8_t> data;
