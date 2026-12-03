@@ -163,8 +163,8 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
             }
         }
         const std::string mn = poiMethodName(m);
-        out.push_back({"score_" + mn + ".npy", buildNpyBytesND("<f4", {static_cast<int64_t>(V), ds.L}, scores.data(), scores.size() * 4)});
-        out.push_back({"pois_" + mn + ".npy", buildNpyBytesND("<i4", {static_cast<int64_t>(V), step.k}, pois.data(), pois.size() * 4)});
+        out.push_back({"score_" + mn + ".npy", buildNpy("<f4", {static_cast<int64_t>(V), ds.L}, scores.data(), scores.size() * 4)});
+        out.push_back({"pois_" + mn + ".npy", buildNpy("<i4", {static_cast<int64_t>(V), step.k}, pois.data(), pois.size() * 4)});
         // A short summary: the strongest variables.
         std::vector<size_t> order(V);
         for (size_t v = 0; v < V; v++) order[v] = v;

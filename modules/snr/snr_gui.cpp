@@ -199,7 +199,7 @@ void runSnr(Workspace& ws) {
                 if (path.isEmpty()) return;
                 updateRecentDir("npy", path);
                 QString e;
-                if (!saveNpy(path, snr_ptr->data(), static_cast<int64_t>(snr_ptr->size()), e))
+                if (!saveNpy(path, *snr_ptr, e))
                     QMessageBox::critical(win, "Export failed", e);
                 else
                     QMessageBox::information(win, "Export complete", "Saved: " + path);
@@ -337,7 +337,7 @@ void runStaticSnr(Workspace& ws) {
                 if (path.isEmpty()) return;
                 updateRecentDir("npy", path);
                 QString e;
-                if (!saveNpy(path, snr_ptr->data(), static_cast<int64_t>(snr_ptr->size()), e))
+                if (!saveNpy(path, *snr_ptr, e))
                     QMessageBox::critical(win, "Export failed", e);
                 else
                     QMessageBox::information(win, "Export complete", "Saved: " + path);

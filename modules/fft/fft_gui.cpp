@@ -826,7 +826,7 @@ void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info) {
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
         QString e;
-        if (!saveNpy(path, spec->data(), static_cast<int64_t>(spec->size()), e))
+        if (!saveNpy(path, *spec, e))
             QMessageBox::critical(win, "Export failed", e);
         else
             QMessageBox::information(win, "Export complete", "Saved: " + path);

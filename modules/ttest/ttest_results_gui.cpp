@@ -535,12 +535,8 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
         std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
-        entries.push_back({"tstat.npy", buildNpy1DBytes("<f4", current_ptr->data(),
-                                                         static_cast<int64_t>(current_ptr->size()),
-                                                         sizeof(float))});
-        entries.push_back({"df.npy", buildNpy1DBytes("<f8", current_df->data(),
-                                                      static_cast<int64_t>(current_df->size()),
-                                                      sizeof(double))});
+        entries.push_back({"tstat.npy", buildNpy("<f4", {static_cast<int64_t>(current_ptr->size())}, current_ptr->data(), current_ptr->size() * sizeof(float))});
+        entries.push_back({"df.npy", buildNpy("<f8", {static_cast<int64_t>(current_df->size())}, current_df->data(), current_df->size() * sizeof(double))});
         QString err;
         if (!saveNpz(path, entries, err))
             QMessageBox::critical(win, "Export failed", err);
@@ -926,15 +922,15 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
         const int64_t first_sample = col0;
         std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
         if (r->hasCurves())
-            entries.push_back({"t.npy", buildNpyBytes("<f4", M, NS, r->t.data(), r->t.size() * sizeof(float))});
-        entries.push_back({"byte.npy", buildNpy1DBytes("<i4", bytes.data(), M, 4)});
-        entries.push_back({"bit.npy", buildNpy1DBytes("<i4", bits.data(), M, 4)});
-        entries.push_back({"peak_t.npy", buildNpy1DBytes("<f4", r->peak_t.data(), M, 4)});
-        entries.push_back({"peak_sample.npy", buildNpy1DBytes("<i4", peak_at.data(), M, 4)});
-        entries.push_back({"n_over.npy", buildNpy1DBytes("<i8", r->n_over.data(), M, 8)});
-        entries.push_back({"n0.npy", buildNpy1DBytes("<i8", r->n0.data(), M, 8)});
-        entries.push_back({"n1.npy", buildNpy1DBytes("<i8", r->n1.data(), M, 8)});
-        entries.push_back({"first_sample.npy", buildNpy1DBytes("<i8", &first_sample, 1, 8)});
+            entries.push_back({"t.npy", buildNpy("<f4", {M, NS}, r->t.data(), r->t.size() * sizeof(float))});
+        entries.push_back({"byte.npy", buildNpy("<i4", {M}, bytes.data(), static_cast<size_t>(M) * 4)});
+        entries.push_back({"bit.npy", buildNpy("<i4", {M}, bits.data(), static_cast<size_t>(M) * 4)});
+        entries.push_back({"peak_t.npy", buildNpy("<f4", {M}, r->peak_t.data(), static_cast<size_t>(M) * 4)});
+        entries.push_back({"peak_sample.npy", buildNpy("<i4", {M}, peak_at.data(), static_cast<size_t>(M) * 4)});
+        entries.push_back({"n_over.npy", buildNpy("<i8", {M}, r->n_over.data(), static_cast<size_t>(M) * 8)});
+        entries.push_back({"n0.npy", buildNpy("<i8", {M}, r->n0.data(), static_cast<size_t>(M) * 8)});
+        entries.push_back({"n1.npy", buildNpy("<i8", {M}, r->n1.data(), static_cast<size_t>(M) * 8)});
+        entries.push_back({"first_sample.npy", buildNpy("<i8", {1}, &first_sample, static_cast<size_t>(1) * 8)});
         QString err;
         if (!saveNpz(path, entries, err)) QMessageBox::critical(dlg, "Save failed", err);
         else wsp->showStatus("Saved " + path, 8000);

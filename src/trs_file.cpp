@@ -1,4 +1,5 @@
 #include "trs_file.h"
+#include "npy.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -363,61 +364,26 @@ bool TrsFile::openNpy(const std::string& path, std::string& error) {
     const auto* base = static_cast<const uint8_t*>(mmap_ptr_);
     madvise(mmap_ptr_, mmap_size_, MADV_SEQUENTIAL);
 
-    if (base[0] != 0x93 || base[1] != 'N' || base[2] != 'U' ||
-        base[3] != 'M'  || base[4] != 'P' || base[5] != 'Y') {
-        error = "Not a NumPy (.npy) file.";
-        close();
-        return false;
-    }
-
-    uint8_t major = base[6];
-    size_t  data_start;
-    uint32_t header_len;
-    if (major == 1) {
-        if (mmap_size_ < 10) { error = "Truncated NPY header."; close(); return false; }
-        header_len = static_cast<uint32_t>(base[8]) | (static_cast<uint32_t>(base[9]) << 8);
-        data_start = 10;
-    } else {
-        if (mmap_size_ < 12) { error = "Truncated NPY header."; close(); return false; }
-        header_len = static_cast<uint32_t>(base[8])
-                   | (static_cast<uint32_t>(base[9])  <<  8)
-                   | (static_cast<uint32_t>(base[10]) << 16)
-                   | (static_cast<uint32_t>(base[11]) << 24);
-        data_start = 12;
-    }
-    if (data_start + header_len > mmap_size_) {
-        error = "Truncated NPY header."; close(); return false;
-    }
-
-    std::string hdr(reinterpret_cast<const char*>(base + data_start), header_len);
-    data_start += header_len;
-
-    // Reject Fortran-ordered (column-major) arrays explicitly — the read
-    // path below assumes C order (row-major, one trace per row); silently
-    // reading a transposed file would produce garbage instead of an error.
-    if (hdr.find("'fortran_order': True") != std::string::npos ||
-        hdr.find("\"fortran_order\": true") != std::string::npos ||
-        hdr.find("\"fortran_order\": True") != std::string::npos) {
+    NpyHeader npy;
+    if (!parseNpyHeader(base, mmap_size_, npy, error)) { close(); return false; }
+    const size_t data_start = npy.data_offset;
+    // The read path assumes C order (row-major, one trace per row); a
+    // transposed file would read as garbage instead of failing.
+    if (npy.fortran_order) {
         error = "Fortran-ordered (column-major) NPY arrays are not supported — "
                 "save with the default C order (fortran_order=False).";
         close();
         return false;
     }
-
-    // dtype — same sample codings TRS itself supports (signed int8/16/32,
-    // float32), little-endian only. readSamples() below already handles all
-    // four via header_.sample_type, shared with the TRS read path.
-    auto hasDtype = [&](const char* tok) {
-        return hdr.find(std::string("'") + tok + "'") != std::string::npos ||
-               hdr.find(std::string("\"") + tok + "\"") != std::string::npos;
-    };
-    if (hasDtype("<f4")) {
+    // The sample codings TRS itself has (signed int8/16/32, float32), so
+    // readSamples() serves both.
+    if (npy.descr == "<f4") {
         header_.sample_type = SampleType::FLOAT32; header_.sample_size = 4;
-    } else if (hasDtype("<i2")) {
+    } else if (npy.descr == "<i2") {
         header_.sample_type = SampleType::INT16; header_.sample_size = 2;
-    } else if (hasDtype("<i4")) {
+    } else if (npy.descr == "<i4") {
         header_.sample_type = SampleType::INT32; header_.sample_size = 4;
-    } else if (hasDtype("<i1") || hasDtype("|i1")) {
+    } else if (npy.descr == "<i1" || npy.descr == "|i1" || npy.descr == "i1") {
         header_.sample_type = SampleType::INT8; header_.sample_size = 1;
     } else {
         error = "Unsupported dtype — expected little-endian int8 ('<i1'/'|i1'), "
@@ -425,34 +391,14 @@ bool TrsFile::openNpy(const std::string& path, std::string& error) {
         close();
         return false;
     }
-
-    auto sp = hdr.find("'shape'");
-    if (sp == std::string::npos) sp = hdr.find("\"shape\"");
-    auto lp = sp == std::string::npos ? std::string::npos : hdr.find('(', sp);
-    auto rp = lp == std::string::npos ? std::string::npos : hdr.find(')', lp);
-    if (sp == std::string::npos || lp == std::string::npos || rp == std::string::npos) {
-        error = "Cannot parse shape."; close(); return false;
-    }
-    std::string shape_str = hdr.substr(lp + 1, rp - lp - 1);
-    std::vector<int64_t> shape;
-    size_t pos = 0;
-    while (pos < shape_str.size()) {
-        while (pos < shape_str.size() &&
-               (shape_str[pos] == ' ' || shape_str[pos] == ',')) pos++;
-        if (pos >= shape_str.size()) break;
-        if (!std::isdigit(static_cast<unsigned char>(shape_str[pos]))) break;
-        size_t end = pos;
-        while (end < shape_str.size() &&
-               std::isdigit(static_cast<unsigned char>(shape_str[end]))) end++;
-        shape.push_back(static_cast<int64_t>(std::stoll(shape_str.substr(pos, end - pos))));
-        pos = end;
-    }
+    const std::vector<int64_t>& shape = npy.shape;
     if (shape.size() != 2) {
         error = "Expected a 2-D array (n_traces x n_samples), got " +
                 std::to_string(shape.size()) + "-D.";
         close();
         return false;
     }
+    if (shape[0] > INT32_MAX || shape[1] > INT32_MAX) { error = "The array is too large."; close(); return false; }
 
     header_.num_traces  = static_cast<int32_t>(shape[0]);
     header_.num_samples = static_cast<int32_t>(shape[1]);

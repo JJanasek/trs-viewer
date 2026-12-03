@@ -8,6 +8,7 @@
 // ---------------------------------------------------------------------------
 
 #include "alignment_state.h"
+#include "npz.h"
 #include "processing.h"
 #include "trs_file.h"
 #include "ttest.h"
@@ -367,31 +368,6 @@ inline void addSelectAllTracesButton(QFormLayout* fl, QSpinBox* sp_first,
             sp_count->setValue(n_total);
         });
     fl->addRow(btn_all);
-}
-
-// A 1-D float32 curve as a .npy file.
-inline bool saveNpy(const QString& path, const float* data, int64_t n, QString& err) {
-    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-    if (!fp) { err = "Cannot create: " + path; return false; }
-
-    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00};
-    std::fwrite(magic, 1, 8, fp);
-
-    std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                       std::to_string(static_cast<uint64_t>(n)) + ",), }";
-    // Pad header to multiple of 64 bytes total (10-byte prefix + header)
-    size_t content_len = dict.size() + 1;  // +1 for '\n'
-    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-    dict.resize(header_len - 1, ' ');
-    dict += '\n';
-
-    uint16_t hl = static_cast<uint16_t>(header_len);
-    uint8_t hl_bytes[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-    std::fwrite(hl_bytes, 1, 2, fp);
-    std::fwrite(dict.c_str(), 1, dict.size(), fp);
-    std::fwrite(data, sizeof(float), static_cast<size_t>(n), fp);
-    std::fclose(fp);
-    return true;
 }
 
 // Adds the "Alignment" group to an analysis dialog: an "Apply last alignment

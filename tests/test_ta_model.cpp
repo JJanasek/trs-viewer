@@ -327,13 +327,13 @@ TEST(TaRun, ProfileAndAttackACapture) {
         }
     }
     {
-        const auto bytes = buildNpyBytes("<i2", n, ns, x.data(), x.size() * 2);
+        const auto bytes = buildNpy("<i2", {n, ns}, x.data(), x.size() * 2);
         QFile f(cap + "/traces.npy");
         ASSERT_TRUE(f.open(QIODevice::WriteOnly));
         f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()));
     }
     QString qerr;
-    ASSERT_TRUE(saveNpz(cap + "/labels.npz", {{"key.npy", buildNpyBytes("|u1", n, 4, key.data(), key.size())}}, qerr));
+    ASSERT_TRUE(saveNpz(cap + "/labels.npz", {{"key.npy", buildNpy("|u1", {n, 4}, key.data(), key.size())}}, qerr));
 
     ta::RunSettings rs;
     rs.threads = 2;

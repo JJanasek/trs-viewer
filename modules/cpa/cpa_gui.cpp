@@ -20,7 +20,6 @@
 
 #include <QHeaderView>
 #include <QPointer>
-#include <QSaveFile>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -426,18 +425,10 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
         QString path = wsp->pickSaveFile(win, "Export CPA result", recentDir("npy"), "NumPy (*.npy)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
-        // float32 (rows, NS): the header, then the result as it is (no copy of
-        // a possibly large matrix); QSaveFile keeps an existing file if writing fails
-        const std::vector<uint8_t> header = buildNpyBytes("<f4", n_rows, NS, nullptr, 0);
-        const qint64 body = static_cast<qint64>(result_ptr->corr.size() * sizeof(float));
-        QSaveFile f(path);
-        if (!f.open(QIODevice::WriteOnly)
-            || f.write(reinterpret_cast<const char*>(header.data()), static_cast<qint64>(header.size()))
-                   != static_cast<qint64>(header.size())
-            || f.write(reinterpret_cast<const char*>(result_ptr->corr.data()), body) != body
-            || !f.commit()) {
-            QMessageBox::critical(win, "Export CPA result", "Writing " + path + " failed: " + f.errorString());
-        }
+        QString err;
+        if (!saveNpy(path, "<f4", {n_rows, NS}, result_ptr->corr.data(),
+                     result_ptr->corr.size() * sizeof(float), err))
+            QMessageBox::critical(win, "Export CPA result", err);
     });
 
     QObject::connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);

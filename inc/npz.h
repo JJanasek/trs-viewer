@@ -5,6 +5,7 @@
 // the per-trace data block a TRS file would hold, so every analysis that reads
 // data bytes works on them.
 
+#include "npy.h"
 #include "trs_file.h"
 
 #include <QString>
@@ -27,26 +28,23 @@ bool loadNpz(const QString& path,
              std::map<std::string, std::vector<uint8_t>>& entries,
              QString& err);
 
-// An .npy entry, not converted. If the dtype isn't supported parseNpyArray()
-// returns false, but shape is still filled in when it could be read.
-struct NpyArray {
-    std::vector<int64_t> shape;
-    int     elem_size     = 0;
-    uint8_t param_type    = 0;       // TrsParamType
-    bool    fortran_order = false;
-    bool    is_unsigned   = false;
+// An .npy entry, not converted: its header (npy.h) and its data. If the dtype
+// isn't supported parseNpyArray() returns false, but shape is still filled in
+// when it could be read.
+struct NpyArray : NpyHeader {
     std::vector<uint8_t> payload;
 };
-// Supports |u1 |i1 |b1 <u2 <i2 <u4 <i4 <u8 <i8 <f4 <f8. Fails if the payload
-// is shorter than the shape says.
+// Fails if the payload is shorter than the shape says.
 bool parseNpyArray(const std::vector<uint8_t>& buf, NpyArray& out, QString& err);
 
-// Elements in the array (the product of its shape).
-int64_t npyElementCount(const NpyArray& a);
 // Element i (in storage order) of a parsed array, as its dtype means it:
 // unsigned stays unsigned, floats are converted.
-double  npyElementAsDouble(const NpyArray& a, int64_t i);
-int64_t npyElementAsInt64(const NpyArray& a, int64_t i);
+inline double npyElementAsDouble(const NpyArray& a, int64_t i) {
+    return npyValueAsDouble(a, a.payload.data() + i * a.elem_size);
+}
+inline int64_t npyElementAsInt64(const NpyArray& a, int64_t i) {
+    return npyValueAsInt64(a, a.payload.data() + i * a.elem_size);
+}
 
 struct TraceLabels {
     std::vector<uint8_t> data;       // n_traces × data_length, row-major
@@ -67,9 +65,20 @@ struct TraceLabels {
 void packTraceLabels(const std::map<std::string, std::vector<uint8_t>>& entries,
                      int64_t n_traces, const std::string& skip_entry, TraceLabels& out);
 
-// A NPY array from memory as a flat float32 vector + shape.
+// An .npy array (any supported dtype, C order, at least 1-D) as a flat
+// float32 vector + shape.
 bool parseNpyBytes(const std::vector<uint8_t>& buf, std::vector<float>& data,
                    std::vector<int64_t>& shape, QString& err);
+// The same from an .npy file.
+bool loadNpyFile(const QString& path, std::vector<float>& data, std::vector<int64_t>& shape,
+                 QString& err);
+// Writes an .npy file (C order) atomically: an existing file is kept if
+// writing fails.
+bool saveNpy(const QString& path, const std::string& dtype, const std::vector<int64_t>& shape,
+             const void* data, size_t data_bytes, QString& err);
+inline bool saveNpy(const QString& path, const std::vector<float>& v, QString& err) {
+    return saveNpy(path, "<f4", {static_cast<int64_t>(v.size())}, v.data(), v.size() * sizeof(float), err);
+}
 
 // Loads an .npz whole as a trace set: the entry named traces, or the first 2-D
 // array, with the other per-trace arrays as labels.
@@ -93,11 +102,3 @@ QStringList traceFilesInFolder(const QString& folder);
 // <stem>_labels.npz, <stem>-labels.npz, <stem>.labels.npz, <stem>.npz and
 // labels.npz that exists. Empty if there is none.
 QString findLabelsNextTo(const QString& npy_path);
-
-// .npy files in memory (C order, NPY format 1.0), for saveNpz entries.
-std::vector<uint8_t> buildNpy1DBytes(const std::string& dtype, const void* data, int64_t n, size_t elem_size);
-std::vector<uint8_t> buildNpyBytes(const std::string& dtype, int64_t n_rows, int64_t n_cols,
-                                   const void* data, size_t data_bytes);
-// Any number of dimensions; an empty shape is a scalar. Empty on a header too big.
-std::vector<uint8_t> buildNpyBytesND(const std::string& dtype, const std::vector<int64_t>& shape,
-                                     const void* data, size_t data_bytes);

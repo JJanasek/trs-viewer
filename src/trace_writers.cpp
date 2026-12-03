@@ -122,8 +122,7 @@ public:
     NpyTraceWriter(const QString& path, const TraceSetShape& shape) : file_(path), shape_(shape) {}
 
     bool start(QString& err) {
-        const auto hdr = buildNpyBytesND("<f4", {shape_.num_traces, shape_.num_samples}, nullptr, 0);
-        if (hdr.empty()) { err = "The NPY header is too long."; return false; }
+        const auto hdr = buildNpyHeader("<f4", {shape_.num_traces, shape_.num_samples});
         if (!file_.open(QIODevice::WriteOnly)) { err = "Cannot create " + file_.fileName(); return false; }
         return put(hdr.data(), hdr.size(), err);
     }
@@ -171,11 +170,11 @@ public:
     bool finish(QString& err) override {
         std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
         entries.push_back({"traces.npy",
-            buildNpyBytes("<f4", shape_.num_traces, shape_.num_samples, traces_.data(),
+            buildNpy("<f4", {shape_.num_traces, shape_.num_samples}, traces_.data(),
                           traces_.size() * sizeof(float))});
         if (shape_.data_length > 0)
             entries.push_back({"data.npy",
-                buildNpyBytes("|u1", shape_.num_traces, shape_.data_length, data_.data(), data_.size())});
+                buildNpy("|u1", {shape_.num_traces, shape_.data_length}, data_.data(), data_.size())});
         return saveNpz(path_, entries, err);
     }
 

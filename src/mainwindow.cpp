@@ -2911,173 +2911,14 @@ void MainWindow::onImportTraceSubset() {
 }
 
 
-// ---------------------------------------------------------------------------
-// Generic NPY reader — supports float32 arrays of any shape.
-// ---------------------------------------------------------------------------
-static bool loadNpy(const QString& path,
-                    std::vector<float>& data,
-                    std::vector<int64_t>& shape,
-                    QString& err)
-{
-    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "rb");
-    if (!fp) { err = "Cannot open: " + path; return false; }
-
-    // Magic: \x93NUMPY
-    uint8_t magic[6] = {};
-    std::fread(magic, 1, 6, fp);
-    if (magic[0] != 0x93 || magic[1] != 'N' || magic[2] != 'U' ||
-        magic[3] != 'M'  || magic[4] != 'P' || magic[5] != 'Y') {
-        std::fclose(fp); err = "Not a NumPy (.npy) file."; return false;
-    }
-
-    uint8_t ver[2] = {};
-    std::fread(ver, 1, 2, fp);
-
-    uint32_t header_len = 0;
-    if (ver[0] == 1) {
-        uint8_t hl[2] = {}; std::fread(hl, 1, 2, fp);
-        header_len = static_cast<uint32_t>(hl[0]) | (static_cast<uint32_t>(hl[1]) << 8);
-    } else {
-        uint8_t hl[4] = {}; std::fread(hl, 1, 4, fp);
-        header_len = static_cast<uint32_t>(hl[0])
-                   | (static_cast<uint32_t>(hl[1]) <<  8)
-                   | (static_cast<uint32_t>(hl[2]) << 16)
-                   | (static_cast<uint32_t>(hl[3]) << 24);
-    }
-
-    std::string hdr(header_len, '\0');
-    if (std::fread(hdr.data(), 1, header_len, fp) != header_len) {
-        std::fclose(fp); err = "Truncated NPY header."; return false;
-    }
-
-    // Check dtype
-    if (hdr.find("'<f4'") == std::string::npos &&
-        hdr.find("\"<f4\"") == std::string::npos) {
-        std::fclose(fp);
-        err = "Only little-endian float32 ('<f4') arrays are supported.";
-        return false;
-    }
-
-    // Parse shape: find '(' after 'shape'
-    auto sp = hdr.find("'shape'");
-    if (sp == std::string::npos) sp = hdr.find("\"shape\"");
-    if (sp == std::string::npos) { std::fclose(fp); err = "Cannot find shape."; return false; }
-    auto lp = hdr.find('(', sp);
-    auto rp = hdr.find(')', lp != std::string::npos ? lp : 0);
-    if (lp == std::string::npos || rp == std::string::npos) {
-        std::fclose(fp); err = "Cannot parse shape."; return false;
-    }
-    std::string shape_str = hdr.substr(lp + 1, rp - lp - 1);
-    shape.clear();
-    size_t pos = 0;
-    while (pos < shape_str.size()) {
-        while (pos < shape_str.size() &&
-               (shape_str[pos] == ' ' || shape_str[pos] == ',')) pos++;
-        if (pos >= shape_str.size()) break;
-        if (!std::isdigit(static_cast<unsigned char>(shape_str[pos]))) break;
-        size_t end = pos;
-        while (end < shape_str.size() &&
-               std::isdigit(static_cast<unsigned char>(shape_str[end]))) end++;
-        shape.push_back(static_cast<int64_t>(std::stoll(shape_str.substr(pos, end - pos))));
-        pos = end;
-    }
-    if (shape.empty()) { std::fclose(fp); err = "Empty shape."; return false; }
-
-    int64_t n_elements = 1;
-    for (int64_t d : shape) n_elements *= d;
-
-    data.resize(static_cast<size_t>(n_elements));
-    size_t nread = std::fread(data.data(), sizeof(float),
-                              static_cast<size_t>(n_elements), fp);
-    std::fclose(fp);
-    if (static_cast<int64_t>(nread) != n_elements) {
-        err = "File too short — expected " + QString::number(n_elements) + " float32 values.";
-        return false;
-    }
-    return true;
-}
-
-
-static bool parseNpyBytesFloat32(const std::vector<uint8_t>& bytes,
-                                  std::vector<float>& out, QString& err)
-{
-    if (bytes.size() < 10 || bytes[0] != 0x93 || bytes[1] != 'N') {
-        err = "Invalid NPY block."; return false;
-    }
-    uint8_t ver = bytes[6];
-    size_t data_start = (ver == 1) ? 10 + (bytes[8] | (bytes[9] << 8))
-                                   : 12 + (bytes.size() < 12 ? 0 :
-                                           (bytes[8] | (bytes[9]<<8) | (bytes[10]<<16) | (bytes[11]<<24)));
-    if (data_start > bytes.size()) { err = "NPY header truncated."; return false; }
-    std::string hdr(bytes.begin() + (ver == 1 ? 10 : 12), bytes.begin() + data_start);
-    if (hdr.find("'<f4'") == std::string::npos && hdr.find("\"<f4\"") == std::string::npos) {
-        err = "Expected float32 ('<f4') array."; return false;
-    }
-    size_t n = (bytes.size() - data_start) / sizeof(float);
-    out.resize(n);
-    std::memcpy(out.data(), bytes.data() + data_start, n * sizeof(float));
-    return true;
-}
-
-static bool parseNpyBytesFloat64(const std::vector<uint8_t>& bytes,
-                                  std::vector<double>& out, QString& err)
-{
-    if (bytes.size() < 10 || bytes[0] != 0x93 || bytes[1] != 'N') {
-        err = "Invalid NPY block."; return false;
-    }
-    uint8_t ver = bytes[6];
-    size_t data_start = (ver == 1) ? 10 + (bytes[8] | (bytes[9] << 8))
-                                   : 12 + (bytes.size() < 12 ? 0 :
-                                           (bytes[8] | (bytes[9]<<8) | (bytes[10]<<16) | (bytes[11]<<24)));
-    if (data_start > bytes.size()) { err = "NPY header truncated."; return false; }
-    std::string hdr(bytes.begin() + (ver == 1 ? 10 : 12), bytes.begin() + data_start);
-    if (hdr.find("'<f8'") == std::string::npos && hdr.find("\"<f8\"") == std::string::npos) {
-        err = "Expected float64 ('<f8') array."; return false;
-    }
-    size_t n = (bytes.size() - data_start) / sizeof(double);
-    out.resize(n);
-    std::memcpy(out.data(), bytes.data() + data_start, n * sizeof(double));
-    return true;
-}
-
-
-// ---------------------------------------------------------------------------
-// 2-D NPY helpers (n_rows × n_cols float32 or uint8, C-order / row-major)
-// ---------------------------------------------------------------------------
-
-
-// Best-effort scalar read from a raw NPY entry — used for optional metadata
-// (sample rate, window length, ...) that a spectrum/analysis NPZ often
-// carries as 0-D arrays alongside its real 1-D curves. Unlike
-// parseNpyBytes(), an empty (scalar) shape is exactly what this expects, not
-// an error. Accepts float64/float32/int64/int32; returns false (leaving out
-// untouched) for anything else.
+// A 0-D array's value: the optional metadata (sample rate, window length)
+// a spectrum NPZ carries beside its curves.
 static bool readNpyScalar(const std::vector<uint8_t>& bytes, double& out) {
-    if (bytes.size() < 10 || bytes[0] != 0x93) return false;
-    uint8_t ver = bytes[6];
-    size_t  hdr_start = (ver == 1) ? 10 : 12;
-    if (bytes.size() < hdr_start) return false;
-    uint32_t hlen = (ver == 1)
-        ? static_cast<uint32_t>(bytes[8] | (bytes[9] << 8))
-        : static_cast<uint32_t>(bytes[8] | (bytes[9]<<8) | (bytes[10]<<16) | (bytes[11]<<24));
-    size_t data_start = hdr_start + hlen;
-    if (data_start > bytes.size()) return false;
-    std::string hdr(bytes.begin() + static_cast<ptrdiff_t>(hdr_start),
-                     bytes.begin() + static_cast<ptrdiff_t>(data_start));
-    size_t n = bytes.size() - data_start;
-    if (hdr.find("<f8") != std::string::npos && n >= 8) {
-        double v; std::memcpy(&v, bytes.data() + data_start, 8); out = v; return true;
-    }
-    if (hdr.find("<f4") != std::string::npos && n >= 4) {
-        float v; std::memcpy(&v, bytes.data() + data_start, 4); out = v; return true;
-    }
-    if (hdr.find("<i8") != std::string::npos && n >= 8) {
-        int64_t v; std::memcpy(&v, bytes.data() + data_start, 8); out = static_cast<double>(v); return true;
-    }
-    if (hdr.find("<i4") != std::string::npos && n >= 4) {
-        int32_t v; std::memcpy(&v, bytes.data() + data_start, 4); out = static_cast<double>(v); return true;
-    }
-    return false;
+    NpyArray a;
+    QString err;
+    if (!parseNpyArray(bytes, a, err) || npyElementCount(a) != 1) return false;
+    out = npyElementAsDouble(a, 0);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3105,17 +2946,17 @@ void MainWindow::onLoadNpyTTest() {
             QMessageBox::critical(this, "Load failed",
                 "NPZ does not contain 'tstat.npy'."); return;
         }
-        if (!parseNpyBytesFloat32(it->second, data, err)) {
+        std::vector<int64_t> shape;
+        if (!parseNpyBytes(it->second, data, shape, err)) {
             QMessageBox::critical(this, "Load failed", err); return;
         }
         auto it2 = entries.find("df.npy");
-        if (it2 != entries.end()) {
-            QString df_err;
-            parseNpyBytesFloat64(it2->second, df_loaded, df_err);
-        }
+        NpyArray df;
+        if (it2 != entries.end() && parseNpyArray(it2->second, df, err))
+            for (int64_t i = 0; i < npyElementCount(df); i++) df_loaded.push_back(npyElementAsDouble(df, i));
     } else {
         std::vector<int64_t> shape;
-        if (!loadNpy(path, data, shape, err)) {
+        if (!loadNpyFile(path, data, shape, err)) {
             QMessageBox::critical(this, "Load failed", err); return;
         }
         if (shape.size() != 1) {
@@ -3163,7 +3004,7 @@ void MainWindow::onLoadNpyTTest() {
         if (p.isEmpty()) return;
         updateRecentDir("npy", p);
         QString e;
-        if (!saveNpy(p, current_ptr->data(), static_cast<int64_t>(current_ptr->size()), e))
+        if (!saveNpy(p, *current_ptr, e))
             QMessageBox::critical(dlg, "Export failed", e);
         else
             QMessageBox::information(dlg, "Saved", "Saved: " + p);
@@ -3447,7 +3288,7 @@ void MainWindow::onLoadNpyHeatmap() {
     std::vector<float> data;
     std::vector<int64_t> shape;
     QString err;
-    if (!loadNpy(path, data, shape, err)) {
+    if (!loadNpyFile(path, data, shape, err)) {
         QMessageBox::critical(this, "Load failed", err); return;
     }
     if (shape.size() != 2 || shape[0] != shape[1]) {
@@ -5841,9 +5682,8 @@ void MainWindow::onExportDataset() {
     std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
 
     entries.push_back({"traces.npy",
-        buildNpyBytes("<f4", written, static_cast<int32_t>(eff_ns),
-                      traces_flat.data(),
-                      static_cast<size_t>(written) * static_cast<size_t>(eff_ns) * sizeof(float))});
+        buildNpy("<f4", {written, eff_ns}, traces_flat.data(),
+                 static_cast<size_t>(written) * static_cast<size_t>(eff_ns) * sizeof(float))});
 
     for (int li = 0; li < labels.size(); li++) {
         const LabelDef& ld = labels[li];
@@ -5854,7 +5694,7 @@ void MainWindow::onExportDataset() {
             std::memcpy(buf.data() + static_cast<size_t>(ti) * es, &v, es);
         }
         entries.push_back({ld.name.toStdString() + ".npy",
-            buildNpy1DBytes(ld.dtype(), buf.data(), written, es)});
+            buildNpy(ld.dtype(), {written}, buf.data(), buf.size())});
     }
 
     QString err;

@@ -18,13 +18,13 @@ namespace ta {
 namespace {
 template <class T>
 std::vector<uint8_t> npy(const std::string& dtype, const std::vector<int64_t>& shape, const std::vector<T>& v) {
-    return buildNpyBytesND(dtype, shape, v.data(), v.size() * sizeof(T));
+    return buildNpy(dtype, shape, v.data(), v.size() * sizeof(T));
 }
 }  // namespace
 
 void addMeta(NpzEntries& e, const QJsonObject& meta) {
     const QByteArray j = QJsonDocument(meta).toJson(QJsonDocument::Compact);
-    e.push_back({"meta.npy", buildNpyBytesND("|u1", {j.size()}, j.constData(), static_cast<size_t>(j.size()))});
+    e.push_back({"meta.npy", buildNpy("|u1", {j.size()}, j.constData(), static_cast<size_t>(j.size()))});
 }
 
 bool writeNpz(const std::string& path, const NpzEntries& e, std::string& err) {

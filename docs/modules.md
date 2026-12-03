@@ -223,7 +223,10 @@ What the `Workspace` offers:
 - `confirmMemory`: warns or refuses before a run that would not fit in memory.
 - `addAlignmentRows`: the "Apply last alignment shifts" group, from
   `TraceSource::alignment`. Read one tile's shifts with `alignment.tile()`.
-- `addSelectAllTracesButton`, `saveNpy`, `recentDir` / `updateRecentDir`.
+- `addSelectAllTracesButton`, `recentDir` / `updateRecentDir`.
+
+For .npy files, `inc/npz.h` has `saveNpy` (atomic), `loadNpyFile`, `parseNpyBytes`
+and `parseNpyArray`; `inc/npy.h` (no Qt) has the header parser and `buildNpy`.
 
 Two more headers hold larger shared pieces: `inc/freq_entry.h` (sample-rate
 and frequency inputs in real units) and `inc/heatmap_window.h` (the layout

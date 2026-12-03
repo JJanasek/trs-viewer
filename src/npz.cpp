@@ -3,6 +3,7 @@
 #include "file_format.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
 
@@ -246,100 +247,60 @@ bool loadNpz(const QString& path,
     std::fclose(fp);
     return true;
 }
-// Parse a NPY array from an in-memory byte buffer into a flat float32 vector + shape.
-bool parseNpyBytes(const std::vector<uint8_t>& buf,
-                   std::vector<float>& data,
-                   std::vector<int64_t>& shape,
-                   QString& err)
+bool parseNpyBytes(const std::vector<uint8_t>& buf, std::vector<float>& data,
+                   std::vector<int64_t>& shape, QString& err)
 {
-    if (buf.size() < 10) { err = "NPY entry too small."; return false; }
-    if (buf[0] != 0x93 || buf[1] != 'N' || buf[2] != 'U' ||
-        buf[3] != 'M'  || buf[4] != 'P' || buf[5] != 'Y') {
-        err = "Entry does not have NPY magic."; return false;
+    NpyHeader h;
+    std::string e;
+    if (!parseNpyHeader(buf.data(), buf.size(), h, e)) { err = QString::fromStdString(e); return false; }
+    if (!npySupported(h)) {
+        err = QString("Unsupported NPY dtype '%1'.").arg(QString::fromStdString(h.descr)); return false;
     }
-    uint8_t ver = buf[6];
-    uint32_t header_len = 0;
-    size_t hdr_start;
-    if (ver == 1) {
-        header_len = static_cast<uint32_t>(buf[8]) | (static_cast<uint32_t>(buf[9]) << 8);
-        hdr_start = 10;
-    } else {
-        if (buf.size() < 12) { err = "NPY v2+ header too short."; return false; }
-        header_len = static_cast<uint32_t>(buf[8])  | (static_cast<uint32_t>(buf[9])  << 8)
-                   | (static_cast<uint32_t>(buf[10]) << 16) | (static_cast<uint32_t>(buf[11]) << 24);
-        hdr_start = 12;
+    if (h.shape.empty()) { err = "The NPY array is a scalar."; return false; }
+    if (h.fortran_order && h.shape.size() > 1) {
+        err = "Fortran-ordered (column-major) NPY arrays are not supported."; return false;
     }
-    if (hdr_start + header_len > buf.size()) { err = "NPY header truncated."; return false; }
-    std::string hdr(reinterpret_cast<const char*>(buf.data() + hdr_start), header_len);
-
-    // dtype detection
-    bool is_f32 = (hdr.find("'<f4'") != std::string::npos || hdr.find("\"<f4\"") != std::string::npos);
-    bool is_f64 = (hdr.find("'<f8'") != std::string::npos || hdr.find("\"<f8\"") != std::string::npos ||
-                   hdr.find("'float64'") != std::string::npos);
-    bool is_u8  = (hdr.find("'|u1'") != std::string::npos || hdr.find("\"u1\""  ) != std::string::npos ||
-                   hdr.find("'uint8'") != std::string::npos);
-    bool is_i16 = (hdr.find("'<i2'") != std::string::npos || hdr.find("\"<i2\"") != std::string::npos);
-    bool is_i32 = (hdr.find("'<i4'") != std::string::npos || hdr.find("\"<i4\"") != std::string::npos);
-    bool is_i64 = (hdr.find("'<i8'") != std::string::npos || hdr.find("\"<i8\"") != std::string::npos);
-    if (!is_f32 && !is_f64 && !is_u8 && !is_i16 && !is_i32 && !is_i64) {
-        err = "Unsupported dtype. Supported: float32, float64, uint8, int16, int32, int64."; return false;
-    }
-
-    auto sp = hdr.find("'shape'");
-    if (sp == std::string::npos) sp = hdr.find("\"shape\"");
-    if (sp == std::string::npos) { err = "Cannot find shape in NPY header."; return false; }
-    auto lp = hdr.find('(', sp);
-    auto rp = hdr.find(')', lp != std::string::npos ? lp : 0);
-    if (lp == std::string::npos || rp == std::string::npos) { err = "Cannot parse shape."; return false; }
-    std::string shape_str = hdr.substr(lp + 1, rp - lp - 1);
-    shape.clear();
-    size_t pos = 0;
-    while (pos < shape_str.size()) {
-        while (pos < shape_str.size() &&
-               (shape_str[pos] == ' ' || shape_str[pos] == ',')) pos++;
-        if (pos >= shape_str.size() || !std::isdigit(static_cast<unsigned char>(shape_str[pos]))) break;
-        size_t end = pos;
-        while (end < shape_str.size() && std::isdigit(static_cast<unsigned char>(shape_str[end]))) end++;
-        shape.push_back(std::stoll(shape_str.substr(pos, end - pos)));
-        pos = end;
-    }
-    if (shape.empty()) { err = "Empty shape."; return false; }
-
-    int64_t n_elements = 1;
-    for (int64_t d : shape) n_elements *= d;
-
-    size_t data_offset = hdr_start + header_len;
-    size_t elem_bytes = is_f32 ? 4 : is_f64 ? 8 : is_u8 ? 1 : is_i16 ? 2 : is_i32 ? 4 : 8;
-    if (data_offset + static_cast<size_t>(n_elements) * elem_bytes > buf.size()) {
+    const int64_t n = npyElementCount(h);
+    if (n > static_cast<int64_t>((buf.size() - h.data_offset) / static_cast<size_t>(h.elem_size))) {
         err = "NPY data truncated."; return false;
     }
-    data.resize(static_cast<size_t>(n_elements));
-    const uint8_t* src = buf.data() + data_offset;
-    if (is_f32) {
-        std::memcpy(data.data(), src, static_cast<size_t>(n_elements) * 4);
-    } else if (is_f64) {
-        for (int64_t i = 0; i < n_elements; i++) {
-            double v; std::memcpy(&v, src + i * 8, 8);
-            data[static_cast<size_t>(i)] = static_cast<float>(v);
-        }
-    } else if (is_u8) {
-        for (int64_t i = 0; i < n_elements; i++)
-            data[static_cast<size_t>(i)] = static_cast<float>(src[i]);
-    } else if (is_i16) {
-        for (int64_t i = 0; i < n_elements; i++) {
-            int16_t v; std::memcpy(&v, src + i * 2, 2);
-            data[static_cast<size_t>(i)] = static_cast<float>(v);
-        }
-    } else if (is_i32) {
-        for (int64_t i = 0; i < n_elements; i++) {
-            int32_t v; std::memcpy(&v, src + i * 4, 4);
-            data[static_cast<size_t>(i)] = static_cast<float>(v);
-        }
-    } else { // i64
-        for (int64_t i = 0; i < n_elements; i++) {
-            int64_t v; std::memcpy(&v, src + i * 8, 8);
-            data[static_cast<size_t>(i)] = static_cast<float>(v);
-        }
+    shape = h.shape;
+    data.resize(static_cast<size_t>(n));
+    const uint8_t* src = buf.data() + h.data_offset;
+    if (h.descr == "<f4") {
+        std::memcpy(data.data(), src, static_cast<size_t>(n) * sizeof(float));
+    } else {
+        for (int64_t i = 0; i < n; i++)
+            data[static_cast<size_t>(i)] = static_cast<float>(npyValueAsDouble(h, src + i * h.elem_size));
+    }
+    return true;
+}
+
+bool loadNpyFile(const QString& path, std::vector<float>& data, std::vector<int64_t>& shape,
+                 QString& err)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) { err = "Cannot open " + path; return false; }
+    const qint64 size = f.size();
+    std::vector<uint8_t> buf(static_cast<size_t>(size));
+    if (f.read(reinterpret_cast<char*>(buf.data()), size) != size) {
+        err = "Reading " + path + " failed: " + f.errorString(); return false;
+    }
+    return parseNpyBytes(buf, data, shape, err);
+}
+
+bool saveNpy(const QString& path, const std::string& dtype, const std::vector<int64_t>& shape,
+             const void* data, size_t data_bytes, QString& err)
+{
+    const std::vector<uint8_t> hdr = buildNpyHeader(dtype, shape);
+    QSaveFile f(path);
+    const auto put = [&](const void* p, size_t n) {
+        return f.write(static_cast<const char*>(p), static_cast<qint64>(n)) == static_cast<qint64>(n);
+    };
+    if (!f.open(QIODevice::WriteOnly) || !put(hdr.data(), hdr.size()) || !put(data, data_bytes)
+        || !f.commit()) {
+        err = "Writing " + path + " failed: " + f.errorString();
+        return false;
     }
     return true;
 }
@@ -347,115 +308,17 @@ bool parseNpyBytes(const std::vector<uint8_t>& buf,
 bool parseNpyArray(const std::vector<uint8_t>& buf, NpyArray& out, QString& err)
 {
     out = NpyArray{};
-    if (buf.size() < 10 || buf[0] != 0x93 || buf[1] != 'N' || buf[2] != 'U' ||
-        buf[3] != 'M'  || buf[4] != 'P' || buf[5] != 'Y') {
-        err = "Not a valid NPY entry."; return false;
-    }
-    uint8_t ver = buf[6];
-    uint32_t hlen = 0;
-    size_t hstart;
-    if (ver == 1) {
-        hlen = static_cast<uint32_t>(buf[8]) | (static_cast<uint32_t>(buf[9]) << 8);
-        hstart = 10;
-    } else {
-        if (buf.size() < 12) { err = "NPY v2 header too short."; return false; }
-        hlen = static_cast<uint32_t>(buf[8])  | (static_cast<uint32_t>(buf[9])  << 8)
-             | (static_cast<uint32_t>(buf[10]) << 16) | (static_cast<uint32_t>(buf[11]) << 24);
-        hstart = 12;
-    }
-    if (hstart + hlen > buf.size()) { err = "NPY header truncated."; return false; }
-    std::string hdr(reinterpret_cast<const char*>(buf.data() + hstart), hlen);
-
-    // shape
-    auto sp = hdr.find("'shape'");
-    if (sp == std::string::npos) sp = hdr.find("\"shape\"");
-    if (sp == std::string::npos) { err = "Cannot find shape."; return false; }
-    auto lp = hdr.find('(', sp);
-    auto rp = hdr.find(')', lp != std::string::npos ? lp : 0);
-    if (lp == std::string::npos || rp == std::string::npos) { err = "Cannot parse shape."; return false; }
-    std::string shape_str = hdr.substr(lp + 1, rp - lp - 1);
-    size_t pos = 0;
-    while (pos < shape_str.size()) {
-        while (pos < shape_str.size() && (shape_str[pos] == ' ' || shape_str[pos] == ',')) pos++;
-        if (pos >= shape_str.size()) break;
-        char* end = nullptr;
-        long long v = std::strtoll(shape_str.c_str() + pos, &end, 10);
-        if (end == shape_str.c_str() + pos) break;
-        out.shape.push_back(static_cast<int64_t>(v));
-        pos = static_cast<size_t>(end - shape_str.c_str());
-    }
-
-    out.fortran_order = hdr.find("'fortran_order': True") != std::string::npos
-                     || hdr.find("\"fortran_order\": true") != std::string::npos
-                     || hdr.find("\"fortran_order\": True") != std::string::npos;
-
-    // dtype: the quoted string after 'descr' (a structured dtype has a list there)
-    std::string descr;
-    auto dp = hdr.find("descr");
-    if (dp != std::string::npos) dp = hdr.find(':', dp);
-    if (dp != std::string::npos) dp = hdr.find_first_not_of(" \t", dp + 1);
-    if (dp != std::string::npos && (hdr[dp] == '\'' || hdr[dp] == '"')) {
-        const auto close = hdr.find(hdr[dp], dp + 1);
-        if (close != std::string::npos) descr = hdr.substr(dp + 1, close - dp - 1);
-    }
-    static const struct { const char* descr; int size; uint8_t type; } kDtypes[] = {
-        {"|u1", 1, TrsParamType::BYTE},  {"|i1", 1, TrsParamType::BYTE},
-        {"u1",  1, TrsParamType::BYTE},  {"i1",  1, TrsParamType::BYTE},
-        {"|b1", 1, TrsParamType::BOOL},
-        {"<u2", 2, TrsParamType::SHORT}, {"<i2", 2, TrsParamType::SHORT},
-        {"<u4", 4, TrsParamType::INT},   {"<i4", 4, TrsParamType::INT},
-        {"<u8", 8, TrsParamType::LONG},  {"<i8", 8, TrsParamType::LONG},
-        {"<f4", 4, TrsParamType::FLOAT}, {"<f8", 8, TrsParamType::DOUBLE},
-    };
-    for (const auto& d : kDtypes)
-        if (descr == d.descr) {
-            out.elem_size = d.size;
-            out.param_type = d.type;
-            out.is_unsigned = descr.find('u') != std::string::npos || descr == "|b1";
-            break;
-        }
-    if (out.elem_size == 0) {
-        err = QString("Unsupported dtype '%1' in NPY entry.").arg(QString::fromStdString(descr));
+    std::string e;
+    if (!parseNpyHeader(buf.data(), buf.size(), out, e)) { err = QString::fromStdString(e); return false; }
+    if (!npySupported(out)) {
+        err = QString("Unsupported dtype '%1' in NPY entry.").arg(QString::fromStdString(out.descr));
         return false;
     }
-
-    size_t data_start = hstart + hlen;
-    out.payload.assign(buf.begin() + static_cast<std::ptrdiff_t>(data_start), buf.end());
-    int64_t n = 1;
-    for (int64_t d : out.shape) {
-        if (d < 0 || (d > 0 && n > INT64_MAX / d)) { err = "Invalid NPY shape."; return false; }
-        n *= d;
-    }
-    if (n > static_cast<int64_t>(out.payload.size()) / out.elem_size) {
+    out.payload.assign(buf.begin() + static_cast<std::ptrdiff_t>(out.data_offset), buf.end());
+    if (npyElementCount(out) > static_cast<int64_t>(out.payload.size()) / out.elem_size) {
         err = "NPY entry is truncated: its data is shorter than its shape."; return false;
     }
     return true;
-}
-
-int64_t npyElementCount(const NpyArray& a) {
-    int64_t n = 1;
-    for (int64_t d : a.shape) n *= d;
-    return n;
-}
-
-int64_t npyElementAsInt64(const NpyArray& a, int64_t i) {
-    const uint8_t* p = a.payload.data() + i * a.elem_size;
-    if (a.param_type == TrsParamType::FLOAT || a.param_type == TrsParamType::DOUBLE)
-        return static_cast<int64_t>(npyElementAsDouble(a, i));
-    switch (a.elem_size) {
-    case 1: return a.is_unsigned ? p[0] : static_cast<int8_t>(p[0]);
-    case 2: { uint16_t x; std::memcpy(&x, p, 2); return a.is_unsigned ? x : static_cast<int16_t>(x); }
-    case 4: { uint32_t x; std::memcpy(&x, p, 4); return a.is_unsigned ? x : static_cast<int32_t>(x); }
-    default: { int64_t x; std::memcpy(&x, p, 8); return x; }
-    }
-}
-
-double npyElementAsDouble(const NpyArray& a, int64_t i) {
-    const uint8_t* p = a.payload.data() + i * a.elem_size;
-    if (a.param_type == TrsParamType::FLOAT) { float x; std::memcpy(&x, p, 4); return x; }
-    if (a.param_type == TrsParamType::DOUBLE) { double x; std::memcpy(&x, p, 8); return x; }
-    if (a.elem_size == 8 && a.is_unsigned) { uint64_t x; std::memcpy(&x, p, 8); return static_cast<double>(x); }
-    return static_cast<double>(npyElementAsInt64(a, i));
 }
 
 namespace {
@@ -584,9 +447,10 @@ bool openNpzTraces(TrsFile& f, const std::string& path, std::string& error) {
     if (it == entries.end()) it = entries.find("traces");
     if (it == entries.end()) {
         for (auto kv = entries.begin(); kv != entries.end(); ++kv) {
-            std::vector<int64_t> sh;
-            std::vector<float> tmp;
-            if (parseNpyBytes(kv->second, tmp, sh, err) && sh.size() == 2) { it = kv; break; }
+            NpyHeader h;
+            std::string e;
+            if (parseNpyHeader(kv->second.data(), kv->second.size(), h, e) && npySupported(h)
+                && h.shape.size() == 2) { it = kv; break; }
         }
     }
     if (it == entries.end()) {
@@ -673,72 +537,4 @@ QStringList traceFilesInFolder(const QString& folder) {
             if (subdir.exists(name)) { found << subdir.filePath(name); break; }
     }
     return found;
-}
-
-std::vector<uint8_t> buildNpy1DBytes(const std::string& dtype,
-                                     const void* data, int64_t n, size_t elem_size)
-{
-    std::string dict = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': ("
-                     + std::to_string(n) + ",), }";
-    size_t content_len = dict.size() + 1;
-    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-    dict.resize(header_len - 1, ' ');
-    dict += '\n';
-    uint16_t hl = static_cast<uint16_t>(header_len);
-    size_t data_bytes = static_cast<size_t>(n) * elem_size;
-    std::vector<uint8_t> out;
-    out.reserve(10 + header_len + data_bytes);
-    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00,
-                              uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-    out.insert(out.end(), magic, magic + 10);
-    out.insert(out.end(), dict.begin(), dict.end());
-    const auto* d = reinterpret_cast<const uint8_t*>(data);
-    out.insert(out.end(), d, d + data_bytes);
-    return out;
-}
-
-std::vector<uint8_t> buildNpyBytes(const std::string& dtype,
-                                   int64_t n_rows, int64_t n_cols,
-                                   const void* data, size_t data_bytes)
-{
-    std::string dict = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': ("
-                     + std::to_string(n_rows) + ", " + std::to_string(n_cols) + "), }";
-    size_t content_len = dict.size() + 1;
-    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-    dict.resize(header_len - 1, ' ');
-    dict += '\n';
-
-    uint16_t hl = static_cast<uint16_t>(header_len);
-    std::vector<uint8_t> out;
-    out.reserve(10 + header_len + data_bytes);
-    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00,
-                              uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-    out.insert(out.end(), magic, magic + 10);
-    out.insert(out.end(), dict.begin(), dict.end());
-    const auto* d = reinterpret_cast<const uint8_t*>(data);
-    out.insert(out.end(), d, d + data_bytes);
-    return out;
-}
-
-std::vector<uint8_t> buildNpyBytesND(const std::string& dtype, const std::vector<int64_t>& shape,
-                                     const void* data, size_t data_bytes)
-{
-    std::string dims;
-    for (int64_t d : shape) dims += std::to_string(d) + ", ";
-    if (shape.size() > 1) dims.resize(dims.size() - 2);   // a 1-D shape keeps its trailing comma
-    else if (!shape.empty()) dims.resize(dims.size() - 1);
-    std::string dict = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': (" + dims + "), }";
-    size_t header_len = ((dict.size() + 1 + 10 + 63) / 64) * 64 - 10;
-    dict.resize(header_len - 1, ' ');
-    dict += '\n';
-    std::vector<uint8_t> out;
-    if (header_len > 0xFFFF) return out;
-    out.reserve(10 + header_len + data_bytes);
-    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00,
-                             uint8_t(header_len & 0xFF), uint8_t(header_len >> 8)};
-    out.insert(out.end(), magic, magic + 10);
-    out.insert(out.end(), dict.begin(), dict.end());
-    const auto* d = static_cast<const uint8_t*>(data);
-    out.insert(out.end(), d, d + data_bytes);
-    return out;
 }

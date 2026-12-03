@@ -345,3 +345,106 @@ TEST(Npy, ATruncatedPayloadIsRefused) {
     EXPECT_FALSE(parseNpyArray(npy("<f4", "(2, 2)", v, sizeof v), a, err));
     EXPECT_TRUE(parseNpyArray(npy("<f4", "(3,)", v, sizeof v), a, err)) << err.toStdString();
 }
+
+// buildNpy() writes what numpy writes, and parseNpyHeader() reads both back.
+TEST(Npy, TheBuilderMatchesNumpyAndParsesBack) {
+    const int16_t x[6] = {1, -2, 3, -4, 5, -6};
+    EXPECT_EQ(buildNpy("<i2", {2, 3}, x, sizeof x), npy("<i2", "(2, 3)", x, sizeof x));
+    EXPECT_EQ(buildNpy("<i2", {6}, x, sizeof x), npy("<i2", "(6,)", x, sizeof x));
+
+    for (const std::vector<int64_t>& shape : {std::vector<int64_t>{}, {6}, {2, 3}, {1, 2, 3}}) {
+        const auto b = buildNpy("<i2", shape, x, sizeof x);
+        NpyHeader h;
+        std::string err;
+        ASSERT_TRUE(parseNpyHeader(b.data(), b.size(), h, err)) << err;
+        EXPECT_EQ(h.shape, shape);
+        EXPECT_EQ(h.descr, "<i2");
+        EXPECT_EQ(h.elem_size, 2);
+        EXPECT_FALSE(h.is_unsigned);
+        EXPECT_FALSE(h.fortran_order);
+        EXPECT_EQ(h.data_offset % 64, 0u);
+        EXPECT_EQ(b.size() - h.data_offset, sizeof x);
+        EXPECT_EQ(npyValueAsInt64(h, b.data() + h.data_offset + 2), -2);
+    }
+}
+
+// A shape too long for a 64 KiB header takes format 2.0.
+TEST(Npy, AHugeHeaderTakesVersionTwo) {
+    const std::vector<int64_t> shape(30000, 1);   // "1, " × 30000: ~90 KB
+    const float v = 7.0f;
+    const auto b = buildNpy("<f4", shape, &v, sizeof v);
+    EXPECT_EQ(b[6], 2);
+    NpyHeader h;
+    std::string err;
+    ASSERT_TRUE(parseNpyHeader(b.data(), b.size(), h, err)) << err;
+    EXPECT_EQ(h.shape.size(), shape.size());
+    EXPECT_EQ(npyValueAsDouble(h, b.data() + h.data_offset), 7.0);
+}
+
+TEST(Npy, WhatIsntAnArrayIsRefused) {
+    NpyHeader h;
+    std::string err;
+    const std::vector<uint8_t> junk(20, 'x');
+    EXPECT_FALSE(parseNpyHeader(junk.data(), junk.size(), h, err));
+    auto b = buildNpy("<f4", {3}, nullptr, 0);
+    EXPECT_FALSE(parseNpyHeader(b.data(), 20, h, err));          // header cut off
+    const auto other = npy(">f4", "(2,)", nullptr, 0);           // big-endian: read, not supported
+    ASSERT_TRUE(parseNpyHeader(other.data(), other.size(), h, err));
+    EXPECT_FALSE(npySupported(h));
+    EXPECT_EQ(h.shape, (std::vector<int64_t>{2}));
+    const auto neg = npy("<f4", "(-2,)", nullptr, 0);
+    EXPECT_FALSE(parseNpyHeader(neg.data(), neg.size(), h, err));
+    const float f[4] = {};
+    const auto fort = npy("<f4", "(2, 2)", f, sizeof f, true);
+    ASSERT_TRUE(parseNpyHeader(fort.data(), fort.size(), h, err));
+    EXPECT_TRUE(h.fortran_order);
+    std::vector<float> data;
+    std::vector<int64_t> shape;
+    QString qerr;
+    EXPECT_FALSE(parseNpyBytes(fort, data, shape, qerr));       // would read transposed
+}
+
+// Every supported dtype reads as floats; saveNpy() writes what loadNpyFile() reads.
+TEST(Npy, AnyDtypeReadsAsFloatsAndAFileRoundTrips) {
+    const uint16_t u[3] = {1, 40000, 65535};
+    const double d[3] = {0.5, -1.25, 1e6};
+    std::vector<float> data;
+    std::vector<int64_t> shape;
+    QString err;
+    ASSERT_TRUE(parseNpyBytes(buildNpy("<u2", {3}, u, sizeof u), data, shape, err)) << err.toStdString();
+    EXPECT_EQ(data, (std::vector<float>{1, 40000, 65535}));
+    ASSERT_TRUE(parseNpyBytes(buildNpy("<f8", {3, 1}, d, sizeof d), data, shape, err)) << err.toStdString();
+    EXPECT_EQ(data, (std::vector<float>{0.5f, -1.25f, 1e6f}));
+    EXPECT_EQ(shape, (std::vector<int64_t>{3, 1}));
+    EXPECT_FALSE(parseNpyBytes(buildNpy("<f4", {}, d, 4), data, shape, err));   // a scalar
+
+    QTemporaryDir dir;
+    const QString path = dir.filePath("curve.npy");
+    const std::vector<float> curve = {1.5f, -2.0f, 3.25f, 0.0f};
+    ASSERT_TRUE(saveNpy(path, curve, err)) << err.toStdString();
+    ASSERT_TRUE(loadNpyFile(path, data, shape, err)) << err.toStdString();
+    EXPECT_EQ(data, curve);
+    EXPECT_EQ(shape, (std::vector<int64_t>{4}));
+    // A file that can't be written leaves no file.
+    EXPECT_FALSE(saveNpy(dir.filePath("no/such/dir/x.npy"), curve, err));
+    EXPECT_FALSE(loadNpyFile(dir.filePath("missing.npy"), data, shape, err));
+}
+
+// TrsFile reads an .npy with the same header parser: an int8 matrix.
+TEST(Npy, ATraceMatrixOpensThroughTheSameParser) {
+    QTemporaryDir dir;
+    const int8_t x[6] = {-1, 2, -3, 4, -5, 6};
+    QString err;
+    ASSERT_TRUE(saveNpy(dir.filePath("t.npy"), "|i1", {2, 3}, x, sizeof x, err));
+    TrsFile f;
+    std::string e;
+    ASSERT_TRUE(f.openNpy(dir.filePath("t.npy").toStdString(), e)) << e;
+    EXPECT_EQ(f.header().num_traces, 2);
+    EXPECT_EQ(f.header().num_samples, 3);
+    float row[3];
+    ASSERT_GT(f.readSamples(1, 0, 3, row), 0);
+    EXPECT_EQ(row[0], 4.0f);
+    EXPECT_EQ(row[2], 6.0f);
+    ASSERT_TRUE(saveNpy(dir.filePath("u.npy"), "<u2", {2, 3}, x, sizeof x, err));
+    EXPECT_FALSE(f.openNpy(dir.filePath("u.npy").toStdString(), e));   // not a TRS sample coding
+}

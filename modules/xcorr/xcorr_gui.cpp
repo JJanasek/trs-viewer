@@ -710,25 +710,11 @@ void runXCorr(Workspace& ws) {
                                                     recentDir("npy"), "NumPy files (*.npy)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
-        // Write 2-D float32 .npy
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) { QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + path); return; }
-        const uint8_t magic[] = {0x93,'N','U','M','P','Y',0x01,0x00};
-        std::fwrite(magic, 1, 8, fp);
-        int32_t rows = result_ptr->rows, cols = result_ptr->cols;
-        std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                           std::to_string(rows) + ", " + std::to_string(cols) + "), }";
-        size_t content_len = dict.size() + 1;
-        size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-        dict.resize(header_len - 1, ' ');
-        dict += '\n';
-        uint16_t hl = static_cast<uint16_t>(header_len);
-        uint8_t hl_bytes[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-        std::fwrite(hl_bytes, 1, 2, fp);
-        std::fwrite(dict.c_str(), 1, dict.size(), fp);
-        std::fwrite(result_ptr->matrix.data(), sizeof(float),
-                    static_cast<size_t>(rows) * static_cast<size_t>(cols), fp);
-        std::fclose(fp);
+        QString err;
+        if (!saveNpy(path, "<f4", {result_ptr->rows, result_ptr->cols}, result_ptr->matrix.data(),
+                     static_cast<size_t>(result_ptr->rows) * static_cast<size_t>(result_ptr->cols) * sizeof(float), err)) {
+            QMessageBox::critical(dlg, "Export failed", err); return;
+        }
         QMessageBox::information(dlg, "Saved", "Saved: " + path);
     });
 
