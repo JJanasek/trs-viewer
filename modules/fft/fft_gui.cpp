@@ -651,7 +651,8 @@ void runFft(Workspace& ws) {
             const int64_t bins = fft_out_n;
             int64_t bytes = info->fft_in_n * 4 + bins * 8 * 3 + info->win_n * 4 * 2 + bins * 4 * 2;
             if (info->of_mean)
-                bytes += estimateTTestBytes(info->raw_ns, info->win_n, 1, wsp->plannedThreadBudget());
+                bytes += estimateTTestBytes(info->raw_ns, info->win_n, 1, wsp->plannedThreadBudget(),
+                                            peakCountForRaw(info->pipeline, info->raw_ns));
             else
                 bytes += info->win_n * (4 + 8 + 4) + bins * (8 + 4 * 4) + info->raw_ns * 4;
             if (!confirmMemory(cfg, bytes, "The FFT")) return;

@@ -47,7 +47,8 @@ bool confirmTTestMemory(QWidget* parent,
 {
     int64_t effective = raw_ns;
     for (const auto& t : pipeline) effective = t->transformedCount(effective);
-    const int64_t bytes = estimateTTestBytes(raw_ns, effective, order, n_threads);
+    const int64_t bytes = estimateTTestBytes(raw_ns, effective, order, n_threads,
+                                             peakCountForRaw(pipeline, raw_ns));
     return confirmMemory(parent, bytes,
                          QString("The t-test (%1 samples per trace)")
                              .arg(QLocale().toString(static_cast<qlonglong>(effective))));
