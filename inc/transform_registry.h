@@ -146,6 +146,10 @@ private:
     std::vector<TransformInfo> infos_;
 };
 
+// Every stage with all its settings (its registry Params where it has them,
+// else its name): equal strings mean the pipelines process alike.
+QString pipelineConfig(const std::vector<std::shared_ptr<ITransform>>& pipeline);
+
 // Registers a transform from a file-level static (see the top of this file).
 struct RegisterTransform {
     explicit RegisterTransform(TransformInfo info);

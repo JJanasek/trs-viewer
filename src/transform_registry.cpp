@@ -1,5 +1,6 @@
 #include "transform_registry.h"
 
+#include <QJsonDocument>
 #include <QJsonValue>
 
 #include <algorithm>
@@ -194,4 +195,17 @@ std::shared_ptr<ITransform> TransformRegistry::make(const QString& id, const Par
 
 RegisterTransform::RegisterTransform(TransformInfo info) {
     TransformRegistry::instance().add(std::move(info));
+}
+
+QString pipelineConfig(const std::vector<std::shared_ptr<ITransform>>& pipeline) {
+    QStringList parts;
+    for (const auto& t : pipeline) {
+        const QString name = QString::fromStdString(t->name());
+        const TransformInfo* info = TransformRegistry::instance().findForStage(name);
+        if (info && info->describe)
+            parts << info->id + QString::fromUtf8(QJsonDocument(info->describe(*t)).toJson(QJsonDocument::Compact));
+        else
+            parts << name;
+    }
+    return parts.join('|');
 }

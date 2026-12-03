@@ -94,6 +94,11 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
     int64_t out_samples = window;
     for (const auto& t : pipeline) out_samples = t->transformedCount(out_samples);
 
+    if (out_samples <= 0) {
+        err = "No samples are left after the pipeline: widen the sample range or change the pipeline.";
+        return false;
+    }
+
     TraceSetShape shape;
     shape.num_traces  = static_cast<int32_t>(keep.size());
     shape.num_samples = out_samples;

@@ -7,6 +7,7 @@
 #include "figure_dialog.h"
 #include "freq_entry.h"
 #include "gui_common.h"
+#include "transform_registry.h"   // pipelineConfig
 #include "movable_dialog.h"
 #include "plot_widget.h"
 #include "spectral.h"
@@ -78,7 +79,7 @@ bool returnToSpectrumSource(Workspace& ws, QWidget* parent, const FftResultInfo&
                                  "The trace file this spectrum came from is no longer open.");
         return false;
     }
-    if (describePipeline(ws.activeTraces().pipeline) != describePipeline(info.pipeline)) {
+    if (pipelineConfig(ws.activeTraces().pipeline) != pipelineConfig(info.pipeline)) {
         QMessageBox::information(parent, "Remove frequencies",
             "The pipeline of the file has changed since this spectrum was taken, so its "
             "frequencies no longer match. Take the FFT again.");
@@ -292,11 +293,10 @@ void showSpectralLineDialog(Workspace& ws, QWidget* parent, PlotWidget* pw,
             // extent plus a one-bin margin, because an interferer that does
             // not sit exactly on a bin has sinc skirts reaching past where its
             // excess fell below the detection threshold.
-            const double denom  = static_cast<double>(n_bins - 1);
-            const double centre = static_cast<double>(ln.bin) / denom;
+            const double centre = normalizedOfBin(static_cast<double>(ln.bin), fft_in_n);
             const double half   =
-                (static_cast<double>(ln.hi_bin - ln.lo_bin) / 2.0 + 1.0) / denom;
-            bands.push_back(SpectralBand{centre, std::max(half, 1.0 / denom)});
+                normalizedOfBin(static_cast<double>(ln.hi_bin - ln.lo_bin) / 2.0 + 1.0, fft_in_n);
+            bands.push_back(SpectralBand{centre, std::max(half, normalizedOfBin(1.0, fft_in_n))});
         }
         if (bands.empty()) {
             QMessageBox::information(d, "Excise", "Nothing is checked.");
@@ -343,46 +343,32 @@ static int64_t nextPow2(int64_t n) {
     return p;
 }
 
-// Coefficients of the FFT dialog's window functions: 0 none, 1 Hann,
-// 2 Hamming, 3 Blackman.
-static std::vector<float> fftWindow(int mode, int64_t n) {
-    std::vector<float> w(static_cast<size_t>(n), 1.0f);
-    const double N1 = static_cast<double>(std::max<int64_t>(1, n - 1));
-    for (int64_t i = 0; i < n; ++i) {
-        const double phi = 2.0 * M_PI * static_cast<double>(i) / N1;
-        double v = 1.0;
-        if (mode == 1)      v = 0.5 * (1.0 - std::cos(phi));
-        else if (mode == 2) v = 0.54 - 0.46 * std::cos(phi);
-        else if (mode == 3) v = 0.42 - 0.5 * std::cos(phi) + 0.08 * std::cos(2.0 * phi);
-        w[static_cast<size_t>(i)] = static_cast<float>(v);
-    }
-    return w;
-}
-
 // The one-sided spectrum of x[0..n) as the FFT tab shows it: windowed, then
 // zero-padded to fft_in_n (padding after windowing never changes what the
-// window tapered), as amplitude (out_mode 0), dB (1) or phase (2). `fft` must
-// only ever see one length — Eigen's plan cache breaks on a size change.
+// window tapered), as amplitude (out_mode 0), dB (1) or phase (2). The window
+// (dialog index = WindowKind), FFT and amplitude scaling are the ones the
+// FFT Magnitude pipeline stage uses (dsp.h).
 static void spectrumOf(const float* x, int64_t n, const std::vector<float>& window,
-                       int64_t fft_in_n, int out_mode, Eigen::FFT<float>& fft,
-                       std::vector<float>& out)
+                       int64_t fft_in_n, int out_mode, Fft& fft, std::vector<float>& out)
 {
     std::vector<float> in(static_cast<size_t>(fft_in_n), 0.0f);
     const int64_t m = std::min<int64_t>({n, fft_in_n, static_cast<int64_t>(window.size())});
     for (int64_t s = 0; s < m; ++s) in[static_cast<size_t>(s)] = x[s] * window[static_cast<size_t>(s)];
     std::vector<std::complex<float>> f;
-    fft.SetFlag(Eigen::FFT<float>::HalfSpectrum);
-    fft.fwd(f, in);
+    fft.forwardReal(in, f);
     const int64_t bins = fft_in_n / 2 + 1;
     out.assign(static_cast<size_t>(bins), 0.0f);
-    const float norm = 1.0f / static_cast<float>(std::max<int64_t>(1, n));
-    for (int64_t k = 0; k < bins && k < static_cast<int64_t>(f.size()); ++k) {
-        const std::complex<float> c = f[static_cast<size_t>(k)];
-        if (out_mode == 2) { out[static_cast<size_t>(k)] = std::arg(c); continue; }
-        float mag = std::abs(c) * norm;
-        if (k > 0 && k < bins - 1) mag *= 2.0f;   // one-sided: all but DC and Nyquist
-        out[static_cast<size_t>(k)] = out_mode == 1 ? (mag > 0.0f ? 20.0f * std::log10(mag) : -200.0f)
-                                                    : mag;
+    if (static_cast<int64_t>(f.size()) < bins) return;
+    if (out_mode == 2) {
+        for (int64_t k = 0; k < bins; ++k) out[static_cast<size_t>(k)] = std::arg(f[static_cast<size_t>(k)]);
+        return;
+    }
+    oneSidedAmplitude(f.data(), fft_in_n, out.data());
+    // Amplitude of the n samples, not of the zero-padded length.
+    const float rescale = static_cast<float>(fft_in_n) / static_cast<float>(std::max<int64_t>(1, n));
+    for (float& v : out) {
+        v *= rescale;
+        if (out_mode == 1) v = v > 0.0f ? 20.0f * std::log10(v) : -200.0f;
     }
 }
 
@@ -505,10 +491,7 @@ void runFft(Workspace& ws) {
     }
 
     auto* cmb_window = new QComboBox;
-    cmb_window->addItem("None (rectangular)");
-    cmb_window->addItem("Hann");
-    cmb_window->addItem("Hamming");
-    cmb_window->addItem("Blackman");
+    cmb_window->addItems(windowNameList());   // index = WindowKind
     cmb_window->setCurrentIndex(1);  // default: Hann
     fl->addRow("Window function:", cmb_window);
 
@@ -718,10 +701,10 @@ void runFft(Workspace& ws) {
                     }
                     info->mean_trace = std::move(r.mean[0]);
                     info->n_traces   = r.n[0];
-                    Eigen::FFT<float> fft;
+                    Fft fft;
                     auto spec = std::make_shared<std::vector<float>>();
                     spectrumOf(info->mean_trace.data(), static_cast<int64_t>(info->mean_trace.size()),
-                               fftWindow(info->window_mode, info->win_n), info->fft_in_n,
+                               windowCoeffs(static_cast<WindowKind>(info->window_mode), info->win_n), info->fft_in_n,
                                info->out_mode, fft, *spec);
                     info->spectrum = spec;
                     return true;
@@ -746,7 +729,7 @@ void runFft(Workspace& ws) {
         auto out = std::make_shared<PerTraceOut>();
         wsp->submitJob(QString("FFT of each trace — %1 traces of %2").arg(info->count).arg(now.name),
             [info, show_env, fft_out_n, out](JobContext& ctx) {
-                const std::vector<float> window = fftWindow(info->window_mode, info->win_n);
+                const std::vector<float> window = windowCoeffs(static_cast<WindowKind>(info->window_mode), info->win_n);
                 std::vector<double> acc_sum(static_cast<size_t>(fft_out_n), 0.0);
                 std::vector<float>  acc_min(static_cast<size_t>(fft_out_n),  std::numeric_limits<float>::max());
                 std::vector<float>  acc_max(static_cast<size_t>(fft_out_n), -std::numeric_limits<float>::max());
@@ -754,7 +737,7 @@ void runFft(Workspace& ws) {
                 int64_t n_ok = 0;
 
                 std::vector<float> trace_buf;
-                Eigen::FFT<float>  fft_engine;
+                Fft                fft_engine;
                 std::vector<float> spec;
                 const int64_t num_samples = info->file->header().num_samples;
                 for (int32_t ti = 0; ti < info->count; ++ti) {
@@ -900,9 +883,11 @@ void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<
         return;
     }
     // Bands are kept as fractions of Nyquist, like the Spectral Excise step
-    // that does the removal; the last bin is Nyquist.
+    // that does the removal (the same bin mapping, dsp.h: Nyquist is bin
+    // fft_in_n / 2, which for an odd length lies past the last bin).
     const double last_bin = static_cast<double>(n_bins - 1);
-    const double nyq_disp = last_bin * info->x_per_bin;   // Nyquist in axis units
+    const double nyq_bin  = binOfNormalized(1.0, info->fft_in_n);
+    const double nyq_disp = nyq_bin * info->x_per_bin;   // Nyquist in axis units
     const QString unit = info->x_unit.isEmpty() ? QString("bins") : info->x_unit;
     auto toDisp = [=](double norm) { return norm * nyq_disp; };
 
@@ -1006,8 +991,8 @@ void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<
             const SpectralBand& b = (*bands)[static_cast<size_t>(i)];
             tbl->setItem(i, 0, new QTableWidgetItem(QString::number(toDisp(std::max(0.0, b.lo())), 'g', 8)));
             tbl->setItem(i, 1, new QTableWidgetItem(QString::number(toDisp(std::min(1.0, b.hi())), 'g', 8)));
-            marks.emplace_back(static_cast<int64_t>(std::floor(b.lo() * last_bin)),
-                               static_cast<int64_t>(std::ceil(b.hi() * last_bin)) + 1);
+            marks.emplace_back(static_cast<int64_t>(std::floor(b.lo() * nyq_bin)),
+                               static_cast<int64_t>(std::ceil(b.hi() * nyq_bin)) + 1);
         }
         pw->setMatchMarkers(marks);
     };
@@ -1015,7 +1000,8 @@ void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<
     auto addBins = [=](double lo, double hi) {
         lo = std::clamp(lo, 0.0, last_bin);
         hi = std::clamp(hi, lo, last_bin);
-        bands->push_back(SpectralBand{(lo + hi) / 2.0 / last_bin, (hi - lo) / 2.0 / last_bin});
+        bands->push_back(SpectralBand{normalizedOfBin((lo + hi) / 2.0, info->fft_in_n),
+                                      normalizedOfBin((hi - lo) / 2.0, info->fft_in_n)});
         refresh();
     };
 

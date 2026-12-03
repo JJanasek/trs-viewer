@@ -142,7 +142,8 @@ void runAverage(Workspace& ws) {
         int64_t eff = raw_ns;
         for (const auto& t : job_pipeline) eff = t->transformedCount(eff);
         const int64_t per_group = eff * (2 * 8 + 6 * 4);
-        if (!confirmMemory(win, estimateTTestBytes(raw_ns, eff, 1, ws.plannedThreadBudget())
+        if (!confirmMemory(win, estimateTTestBytes(raw_ns, eff, 1, ws.plannedThreadBudget(),
+                                                   peakCountForRaw(job_pipeline, raw_ns))
                                      + (groups ? 2 : 1) * per_group,
                            "The average"))
             return;

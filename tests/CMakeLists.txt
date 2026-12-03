@@ -38,6 +38,7 @@ endfunction()
 
 add_trs_test(test_processing)
 add_trs_test(test_snr)
+add_trs_test(test_dsp)
 add_trs_test(test_ttest)
 add_trs_test(test_ttest_live)
 add_trs_test(test_ttest_order2)

@@ -112,12 +112,17 @@ bool computeTTestCore(TrsFile* file,
 // A run uses at most this many worker threads (more only add trace buffers
 // while the read and the accumulation stay memory-bound).
 constexpr int kTTestMaxThreads = 8;
+// The workers a run over n_traces traces uses, here: at most
+// kTTestMaxThreads, the available threads, and the traces.
+int ttestWorkers(int64_t n_traces);
 
 // Peak memory of a run, in bytes: the accumulator (4 doubles per output
 // sample), one trace buffer per worker thread (`threads` is capped at
 // kTTestMaxThreads, as in the run), and for order 2 the group means and the
-// first-order curve kept between the passes.
-int64_t estimateTTestBytes(int64_t raw_ns, int64_t effective_ns, int order, int threads);
+// first-order curve kept between the passes. peak_ns: the pipeline's largest
+// stage (peakCountForRaw), when it is larger than both.
+int64_t estimateTTestBytes(int64_t raw_ns, int64_t effective_ns, int order, int threads,
+                           int64_t peak_ns = 0);
 
 // ---------------------------------------------------------------------------
 // Higher-level runs: order, jitter tolerance and the sanity check.

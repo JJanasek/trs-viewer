@@ -111,27 +111,28 @@ std::vector<LabelModel> labelModels(const TrsHeader& h) {
                      [](const auto& a, const auto& b) { return a.second.offset < b.second.offset; });
     for (const auto& [std_name, p] : params) {
         if (p.type != TrsParamType::BYTE || p.length < 2) continue;
-        // The name comes from the file and goes into Python source: keep only
-        // identifier characters, so it can't add statements.
-        QString name;
-        for (const QChar ch : QString::fromStdString(std_name))
-            name += (ch.isLetterOrNumber() && ch.unicode() < 128) || ch == '_' ? ch : QChar('_');
-        if (name.isEmpty() || name[0].isDigit()) name.prepend("p_");
+        // The name comes from the file: it only labels the entry and, reduced
+        // to identifier characters, the comment. The code uses a fixed variable
+        // (`label`), so no name can add statements or clash with Python.
+        const QString name = QString::fromStdString(std_name);
+        QString safe;
+        for (const QChar ch : name)
+            safe += (ch.isLetterOrNumber() && ch.unicode() < 128) || ch == '_' ? ch : QChar('_');
         out.push_back({QString("%1: each bit").arg(name), p.length * 8,
             QString("import numpy as np\n\n"
                     "# One hypothesis per bit of %1: key_guess = 8 * byte + bit, so M = %2.\n"
                     "def get_leakages(plaintexts, ciphertexts, key_guess):\n"
-                    "    %1 = plaintexts[:, %3:%4]\n"
-                    "    return ((%1[:, key_guess // 8] >> (key_guess %% 8)) & 1).astype(np.float32)\n")
-                .arg(name).arg(p.length * 8).arg(p.offset).arg(p.offset + p.length).replace("%%", "%")});
+                    "    label = plaintexts[:, %3:%4]\n"
+                    "    return ((label[:, key_guess // 8] >> (key_guess %% 8)) & 1).astype(np.float32)\n")
+                .arg(safe).arg(p.length * 8).arg(p.offset).arg(p.offset + p.length).replace("%%", "%")});
         out.push_back({QString("%1: Hamming weight of each byte").arg(name), p.length,
             QString("import numpy as np\n\n"
                     "HW = np.array([bin(x).count('1') for x in range(256)], dtype=np.float32)\n\n"
                     "# One hypothesis per byte of %1: key_guess = byte, so M = %2.\n"
                     "def get_leakages(plaintexts, ciphertexts, key_guess):\n"
-                    "    %1 = plaintexts[:, %3:%4]\n"
-                    "    return HW[%1[:, key_guess]]\n")
-                .arg(name).arg(p.length).arg(p.offset).arg(p.offset + p.length)});
+                    "    label = plaintexts[:, %3:%4]\n"
+                    "    return HW[label[:, key_guess]]\n")
+                .arg(safe).arg(p.length).arg(p.offset).arg(p.offset + p.length)});
     }
     return out;
 }
@@ -467,13 +468,15 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
         QString path = wsp->pickSaveFile(win, "Export CPA result", recentDir("npy"), "NumPy (*.npy)");
         if (path.isEmpty()) return;
         updateRecentDir("npy", path);
-        // float32 (rows, NS); QSaveFile keeps an existing file if writing fails
-        const std::vector<uint8_t> bytes = buildNpyBytes("<f4", n_rows, NS, result_ptr->corr.data(),
-                                                         result_ptr->corr.size() * sizeof(float));
+        // float32 (rows, NS): the header, then the result as it is (no copy of
+        // a possibly large matrix); QSaveFile keeps an existing file if writing fails
+        const std::vector<uint8_t> header = buildNpyBytes("<f4", n_rows, NS, nullptr, 0);
+        const qint64 body = static_cast<qint64>(result_ptr->corr.size() * sizeof(float));
         QSaveFile f(path);
         if (!f.open(QIODevice::WriteOnly)
-            || f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()))
-                   != static_cast<qint64>(bytes.size())
+            || f.write(reinterpret_cast<const char*>(header.data()), static_cast<qint64>(header.size()))
+                   != static_cast<qint64>(header.size())
+            || f.write(reinterpret_cast<const char*>(result_ptr->corr.data()), body) != body
             || !f.commit()) {
             QMessageBox::critical(win, "Export CPA result", "Writing " + path + " failed: " + f.errorString());
         }

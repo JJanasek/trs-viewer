@@ -97,7 +97,7 @@ void runSpectralLeakage(Workspace& ws) {
     fl->addRow("Overlap:", sp_ov);
 
     auto* cmb_fn = new QComboBox;
-    cmb_fn->addItems({"Rectangular", "Hann", "Hamming", "Blackman"});
+    cmb_fn->addItems(windowNameList());   // index = WindowKind
     cmb_fn->setCurrentIndex(1);
     fl->addRow("Window function:", cmb_fn);
 

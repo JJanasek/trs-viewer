@@ -466,6 +466,13 @@ inline QString groupNote(const TrsHeader& h, const GroupBy& g) {
     return what + QString(" bit %1").arg(bit);
 }
 
+// The window functions by name, in WindowKind order: for every window combo.
+inline QStringList windowNameList() {
+    QStringList names;
+    for (int k = 0; k < kWindowKinds; k++) names << windowName(static_cast<WindowKind>(k));
+    return names;
+}
+
 // The stages of a pipeline by name: "Abs → Moving Average (8)".
 inline QString describePipeline(const std::vector<std::shared_ptr<ITransform>>& pipeline) {
     QStringList names;

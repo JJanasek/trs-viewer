@@ -39,9 +39,18 @@ void summarizeTStat(const std::vector<float>& t, float threshold,
     }
 }
 
-int64_t estimateTTestBytes(int64_t raw_ns, int64_t effective_ns, int order, int threads) {
+int ttestWorkers(int64_t n_traces) {
+#ifdef _OPENMP
+    const int64_t avail = omp_get_max_threads();
+#else
+    const int64_t avail = 1;
+#endif
+    return static_cast<int>(std::clamp<int64_t>(std::min(avail, n_traces), 1, kTTestMaxThreads));
+}
+
+int64_t estimateTTestBytes(int64_t raw_ns, int64_t effective_ns, int order, int threads, int64_t peak_ns) {
     int64_t bytes = effective_ns * 4 * static_cast<int64_t>(sizeof(double))
-                  + std::clamp(threads, 1, kTTestMaxThreads) * std::max(raw_ns, effective_ns)
+                  + std::clamp(threads, 1, kTTestMaxThreads) * std::max({raw_ns, effective_ns, peak_ns})
                         * static_cast<int64_t>(sizeof(float));
     if (order >= 2)
         bytes += effective_ns * (2 * static_cast<int64_t>(sizeof(double)) + static_cast<int64_t>(sizeof(float)));
@@ -125,11 +134,9 @@ bool computeTTestCore(TrsFile* file,
     // each owning a range of samples. A single accumulator (4 doubles per
     // output sample) instead of one per thread keeps long traces affordable:
     // see estimateTTestBytes().
-#ifdef _OPENMP
-    const int n_threads = std::clamp(omp_get_max_threads(), 1, kTTestMaxThreads);
-#else
-    const int n_threads = 1;
-#endif
+    // No more workers (each with a buffer for the pipeline's largest stage)
+    // than traces to read.
+    const int n_threads = ttestWorkers(eff_count);
 
     // --- Accumulation ---
     auto acc_ptr = std::make_shared<TTestAccumulator>(static_cast<int32_t>(effective_samples));

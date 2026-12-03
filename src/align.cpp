@@ -1,4 +1,5 @@
 #include "align.h"
+#include "dsp.h"
 
 #include <algorithm>
 #include <chrono>
@@ -46,10 +47,8 @@ static std::vector<float> loadProcessed(
     TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
     int32_t trace_idx, int64_t first_sample, int64_t count)
 {
-    int64_t expected_out = count;
-    for (const auto& t : pipeline) expected_out = t->transformedCount(expected_out);
-
-    std::vector<float> buf = loadRaw(file, trace_idx, first_sample, count, expected_out);
+    // room for the largest stage of the in-place pipeline
+    std::vector<float> buf = loadRaw(file, trace_idx, first_sample, count, peakCountForRaw(pipeline, count));
     for (const auto& t : pipeline) t->reset();
     int64_t n_out = count;
     for (const auto& t : pipeline)
@@ -267,18 +266,14 @@ bool alignByXCorr(
         return false;
     }
 
-    double ref_sum = 0.0;
-    for (int64_t i = 0; i < M_proc; i++) ref_sum += ref_raw[i];
-    double ref_mean = ref_sum / M_proc;
-
-    double ref_sq = 0.0;
-    std::vector<float> ref_c(static_cast<size_t>(M_proc));
-    for (int64_t i = 0; i < M_proc; i++) {
-        double v = ref_raw[i] - ref_mean;
-        ref_c[static_cast<size_t>(i)] = static_cast<float>(v);
-        ref_sq += v * v;
+    // The template, centred and normalised once (dsp.h: the same NCC as
+    // Patterns and Cross-Correlation's template match).
+    const NccTemplate tmpl(ref_raw.data(), M_proc);
+    if (tmpl.flat()) {
+        error = "The reference region is flat (nothing to align on): choose another region "
+                "or reference trace, or average several.";
+        return false;
     }
-    const double ref_norm = std::sqrt(ref_sq);
 
     // Search buffer covers [ref_first - search_half, ref_first + M + search_half)
     int64_t sbuf_first = std::max<int64_t>(0,
@@ -349,61 +344,23 @@ bool alignByXCorr(
             int64_t best_k_raw      = 0;
 
             if (L_proc >= M_proc) {
-                // Map the raw lag range and the reference-window offset into
-                // the (possibly decimated) processed domain of this buffer.
-                int64_t neg_half = rescaleIndex(neg_half_raw, sbuf_len, L_proc);
-                int64_t pos_half = rescaleIndex(pos_half_raw, sbuf_len, L_proc);
-                int64_t best_k   = 0;
-
-                // Sliding-window NCC: off = neg_half + k starts at 0 (k =
-                // -neg_half, always in range since neg_half >= 0) and grows
-                // by exactly 1 per step, so the patch's sum/sum-of-squares
-                // are updated in O(1) per lag instead of rescanning all
-                // M_proc samples — only the dot product against the fixed
-                // reference template still needs a fresh O(M_proc) pass.
-                double sum = 0.0, sumsq = 0.0;
-                bool   window_init = false;
-
-                for (int64_t k = -neg_half; k <= pos_half; k++) {
-                    int64_t off = neg_half + k;
-                    if (off + M_proc > L_proc) break;   // off only grows — nothing further fits
-
-                    if (!window_init) {
-                        for (int64_t j = 0; j < M_proc; j++) {
-                            double v = sbuf[static_cast<size_t>(off + j)];
-                            sum   += v;
-                            sumsq += v * v;
-                        }
-                        window_init = true;
+                // Map the raw lag range into the (possibly decimated)
+                // processed domain of this buffer: offset o in the buffer is
+                // lag o − neg_half.
+                const int64_t neg_half = rescaleIndex(neg_half_raw, sbuf_len, L_proc);
+                const int64_t pos_half = rescaleIndex(pos_half_raw, sbuf_len, L_proc);
+                const int64_t n_off = std::min(neg_half + pos_half, L_proc - M_proc) + 1;
+                std::vector<float> r(static_cast<size_t>(n_off));
+                tmpl.scan(sbuf.data(), n_off, 1, r.data());
+                int64_t best_off = 0;
+                for (int64_t o = 0; o < n_off; o++)
+                    if (r[static_cast<size_t>(o)] > local_best_ncc) {
+                        local_best_ncc = r[static_cast<size_t>(o)];
+                        best_off = o;
                     }
-
-                    double patch_mean = sum / M_proc;
-                    double sq = sumsq - sum * patch_mean;  // Σ(v-mean)² = Σv² - (Σv)·mean
-                    if (sq < 0.0) sq = 0.0;                // guard tiny FP rounding
-
-                    double dot = 0.0;
-                    for (int64_t j = 0; j < M_proc; j++)
-                        dot += ref_c[static_cast<size_t>(j)] *
-                               (static_cast<double>(sbuf[static_cast<size_t>(off + j)]) - patch_mean);
-
-                    float ncc = (ref_norm > 0.0 && sq > 0.0)
-                                ? static_cast<float>(dot / (ref_norm * std::sqrt(sq)))
-                                : 0.0f;
-
-                    if (ncc > local_best_ncc) { local_best_ncc = ncc; best_k = k; }
-
-                    // Slide the window by one sample, if there is a next iteration.
-                    if (off + 1 + M_proc <= L_proc) {
-                        double outgoing = sbuf[static_cast<size_t>(off)];
-                        double incoming = sbuf[static_cast<size_t>(off + M_proc)];
-                        sum   += incoming - outgoing;
-                        sumsq += incoming * incoming - outgoing * outgoing;
-                    }
-                }
-
-                // Positive best_k: feature is later in this trace than in the
+                // Positive lag: feature is later in this trace than in the
                 // reference. Map the processed-domain lag back to raw samples.
-                best_k_raw = rescaleIndex(best_k, L_proc, sbuf_len);
+                best_k_raw = rescaleIndex(best_off - neg_half, L_proc, sbuf_len);
             }
 
             // No window fit at all (e.g. trace ran out of samples) → treat as

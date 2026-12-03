@@ -254,7 +254,9 @@ void runCropMerge(Workspace& ws) {
     QObject::connect(btn_export, &QPushButton::clicked, dlg, [wsp, win, crop_plot, dlg, chk_separate, dlg_file]() {
         if (!crop_plot) return;
         if (!wsp->returnToFile(dlg_file, dlg)) return;
-        const auto& ranges = crop_plot->cropRanges();
+        // A copy: the editor stays usable while the save picker is open, and
+        // what is written must be what was sized.
+        const auto ranges = crop_plot->cropRanges();
         if (ranges.empty()) return;
 
         bool separate = chk_separate->isChecked();

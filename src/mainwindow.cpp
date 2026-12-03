@@ -4331,12 +4331,17 @@ void MainWindow::onExportFormat(const QString& format_id) {
     range.read_hi            = output->read_end;
     QString err;
     int32_t n_written = 0;
+    // Reaching the maximum resets a QProgressDialog, which clears a Cancel
+    // pressed during the last trace: keep it in a flag.
+    prog.setAutoReset(false);
+    bool cancelled = false;
     const bool ok = exportTracesWith(*fmt, path, run_file.get(), range, output->pipeline,
-                                     [&prog](int32_t done, int32_t total) {
+                                     [&prog, &cancelled](int32_t done, int32_t total) {
                                          prog.setMaximum(total);
                                          prog.setValue(done);
                                          QApplication::processEvents();
-                                         return !prog.wasCanceled();
+                                         cancelled |= prog.wasCanceled();
+                                         return !cancelled;
                                      },
                                      err, &n_written);
     prog.close();
@@ -4986,7 +4991,7 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
         return std::make_shared<ScaleTransform>(static_cast<float>(v));
     }
     case 7: {
-        QStringList wins = { "Rectangular", "Hann", "Hamming", "Blackman" };
+        const QStringList wins = windowNameList();
         bool ok;
         QString choice = QInputDialog::getItem(this, "FFT Magnitude",
                                                "Window function:", wins, 1, false, &ok);
@@ -5013,7 +5018,7 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
         sp_overlap->setToolTip("Fraction of each window reused by the next one "
                                "(hop = window × (1 - overlap)).");
         auto* cmb = new QComboBox;
-        cmb->addItems({ "Rectangular", "Hann", "Hamming", "Blackman" });
+        cmb->addItems(windowNameList());
         cmb->setCurrentIndex(1);
 
         fl->addRow("Window size (samples):", sp_win);

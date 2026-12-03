@@ -28,10 +28,13 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
     int32_t n_traces = 0;
     int64_t n_samples = -1;
     int line_no = 0;
+    bool seen_row = false;
     while (!in.atEnd()) {
         const QByteArray line = in.readLine().trimmed();
         line_no++;
         if (line.isEmpty() || line.startsWith('#')) continue;
+        const bool first_row = !seen_row;   // only the first row may be a header
+        seen_row = true;
         // Commas and semicolons separate fields, so an empty field between
         // them is an error (it would shift every sample after it); runs of
         // spaces or tabs are one separator. A trailing comma is allowed.
@@ -55,7 +58,7 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
             const float v = w.toFloat(&ok);
             if (!ok) {
                 // A first row of words is a header: skip it.
-                if (n_traces == 0 && n == 0) { n = -1; break; }
+                if (first_row && n == 0) { n = -1; break; }
                 err = path + ": line " + std::to_string(line_no) + ": not a number: " + w.toStdString();
                 return false;
             }

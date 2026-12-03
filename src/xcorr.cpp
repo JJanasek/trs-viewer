@@ -1,4 +1,5 @@
 #include "xcorr.h"
+#include "dsp.h"
 
 #include <Eigen/Dense>
 
@@ -127,7 +128,7 @@ bool computeXCorr(
     // loadTrace: read raw samples for the `pos`-th kept trace, apply
     //            pipeline, sub-sample at xcorr stride → M floats in out_m.
     // -----------------------------------------------------------------------
-    std::vector<float> raw_full(static_cast<size_t>(std::max(num_samples, effective_n)));
+    std::vector<float> raw_full(static_cast<size_t>(peakCountForRaw(pipeline, num_samples)));
     auto loadTrace = [&](int pos, float* out_m) {
         int32_t ti    = kept[static_cast<size_t>(pos)];
         int32_t src   = first_trace + ti;
@@ -402,7 +403,7 @@ bool computeXCorrNaive(
     }
 
     // Reuse the same loadTrace lambda pattern (local raw buffer)
-    std::vector<float> raw_full(static_cast<size_t>(std::max(num_samples, effective_n)));
+    std::vector<float> raw_full(static_cast<size_t>(peakCountForRaw(pipeline, num_samples)));
     std::vector<float> raw(static_cast<size_t>(M));
 
     auto loadTrace = [&](int pos, float* out_m) {
@@ -606,8 +607,8 @@ bool computeTwoWindowCorr(
     }
 
     // Per-trace work buffers (sized to max of raw and pipeline-expanded counts)
-    std::vector<float> work_r(static_cast<size_t>(std::max(ref_num_samples, ref_eff)));
-    std::vector<float> work_s(static_cast<size_t>(std::max(search_num_samples, search_eff)));
+    std::vector<float> work_r(static_cast<size_t>(peakCountForRaw(pipeline, ref_num_samples)));
+    std::vector<float> work_s(static_cast<size_t>(peakCountForRaw(pipeline, search_num_samples)));
     std::vector<float> raw_r(static_cast<size_t>(M_ref));
     std::vector<float> raw_s(static_cast<size_t>(M_search));
 
@@ -775,7 +776,7 @@ bool computeTemplateMatch(
     }
 
     // ---- Build the normalised (mean-centred) template ----
-    std::vector<float> tmpl_raw(static_cast<size_t>(std::max(template_num_samples, template_eff)), 0.0f);
+    std::vector<float> tmpl_raw(static_cast<size_t>(peakCountForRaw(pipeline, template_num_samples)), 0.0f);
     {
         int64_t avail = h.num_samples - template_first_sample;
         int64_t got_n = std::min(template_num_samples, avail);
@@ -786,23 +787,13 @@ bool computeTemplateMatch(
         for (const auto& t : pipeline) n_out = t->apply(tmpl_raw.data(), n_out, 0);
         (void)n_out; // == template_eff
     }
-    std::vector<float> tmpl_c(static_cast<size_t>(template_eff));
-    double t_sum = 0.0;
-    for (int64_t i = 0; i < template_eff; i++)
-        t_sum += static_cast<double>(tmpl_raw[static_cast<size_t>(i)]);
-    double t_mean = t_sum / static_cast<double>(template_eff);
-    double t_sq = 0.0;
-    for (int64_t i = 0; i < template_eff; i++) {
-        double v = static_cast<double>(tmpl_raw[static_cast<size_t>(i)]) - t_mean;
-        tmpl_c[static_cast<size_t>(i)] = static_cast<float>(v);
-        t_sq += v * v;
-    }
-    const double t_norm = std::sqrt(t_sq);
-    if (t_norm <= 0.0) { error = "Template has zero variance."; return false; }
+    // The same NCC as Align Traces and Patterns (dsp.h).
+    const NccTemplate tmpl(tmpl_raw.data(), template_eff);
+    if (tmpl.flat()) { error = "Template has zero variance."; return false; }
 
     out.matrix.assign(static_cast<size_t>(n) * static_cast<size_t>(n_lags), 0.0f);
 
-    std::vector<float> raw_full(static_cast<size_t>(std::max(search_num_samples, search_eff)));
+    std::vector<float> raw_full(static_cast<size_t>(peakCountForRaw(pipeline, search_num_samples)));
 
     for (int ti = 0; ti < n; ti++) {
         if (progress && !progress(ti, n)) { error = "Cancelled."; return false; }
@@ -822,35 +813,14 @@ bool computeTemplateMatch(
         int64_t n_out = search_num_samples;
         for (const auto& t : pipeline) n_out = t->apply(raw_full.data(), n_out, 0);
 
-        // Prefix sums over [0, n_out) for O(1) sliding-window mean/variance.
-        std::vector<double> prefix_sum(static_cast<size_t>(n_out) + 1, 0.0);
-        std::vector<double> prefix_sq (static_cast<size_t>(n_out) + 1, 0.0);
-        for (int64_t i = 0; i < n_out; i++) {
-            double v = static_cast<double>(raw_full[static_cast<size_t>(i)]);
-            prefix_sum[static_cast<size_t>(i) + 1] = prefix_sum[static_cast<size_t>(i)] + v;
-            prefix_sq [static_cast<size_t>(i) + 1] = prefix_sq [static_cast<size_t>(i)] + v * v;
-        }
-
         float* row = out.matrix.data() + static_cast<size_t>(ti) * static_cast<size_t>(n_lags);
-
+        // Lags whose placement fits in what the pipeline returned; the rest stay 0.
+        const int64_t n_fit = n_out < template_eff ? 0
+            : std::min<int64_t>(n_lags, (n_out - template_eff) / lag_stride + 1);
+        constexpr int64_t kChunk = 4096;   // lags per thread
         #pragma omp parallel for schedule(static)
-        for (int64_t lag = 0; lag < n_lags; lag++) {
-            int64_t off = lag * lag_stride;
-            if (off + template_eff > n_out) { row[lag] = 0.0f; continue; }
-
-            double wsum  = prefix_sum[static_cast<size_t>(off + template_eff)] - prefix_sum[static_cast<size_t>(off)];
-            double wsq   = prefix_sq [static_cast<size_t>(off + template_eff)] - prefix_sq [static_cast<size_t>(off)];
-            double wmean = wsum / static_cast<double>(template_eff);
-            double wvar  = wsq / static_cast<double>(template_eff) - wmean * wmean;
-
-            double dot = 0.0;
-            for (int64_t j = 0; j < template_eff; j++) {
-                double v = static_cast<double>(raw_full[static_cast<size_t>(off + j)]) - wmean;
-                dot += static_cast<double>(tmpl_c[static_cast<size_t>(j)]) * v;
-            }
-            double wnorm = std::sqrt(std::max(0.0, wvar) * static_cast<double>(template_eff));
-            row[lag] = (wnorm > 0.0) ? static_cast<float>(dot / (t_norm * wnorm)) : 0.0f;
-        }
+        for (int64_t c0 = 0; c0 < n_fit; c0 += kChunk)
+            tmpl.scan(raw_full.data() + c0 * lag_stride, std::min(kChunk, n_fit - c0), lag_stride, row + c0);
     }
 
     if (progress) progress(n, n);

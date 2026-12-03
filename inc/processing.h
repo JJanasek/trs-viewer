@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include <unsupported/Eigen/FFT>
+#include "dsp.h"   // windows, the FFT, NCC: one implementation each
 
 // ---------------------------------------------------------------------------
 // Base interface for all signal transforms.
@@ -324,7 +324,7 @@ private:
     std::vector<float> window_cache_;
     int64_t            window_cache_size_ = -1;
     Window             window_cache_type_ = Window::Rectangular;
-    Eigen::FFT<float>  fft_;
+    Fft                fft_;
 };
 
 // ---------------------------------------------------------------------------
@@ -516,7 +516,7 @@ private:
     std::vector<float> window_cache_;
     int                window_cache_size_ = -1;
     Window             window_cache_type_ = Window::Rectangular;
-    Eigen::FFT<float>  fft_;
+    Fft                fft_;
 };
 
 // ---------------------------------------------------------------------------
@@ -624,8 +624,7 @@ private:
     // the dominant cost if you let it be.
     std::vector<float>               in_scratch_;
     std::vector<std::complex<float>> freq_scratch_;
-    Eigen::FFT<float>                fft_;
-    int64_t                          fft_size_ = -1;
+    Fft                              fft_;
 };
 
 // ---------------------------------------------------------------------------
@@ -879,6 +878,5 @@ private:
     Output output_;
 
     std::vector<std::complex<float>> in_scratch_, freq_scratch_, band_scratch_;
-    Eigen::FFT<float>                fft_;
-    int64_t                          fft_size_ = -1;
+    Fft                              fft_;
 };
