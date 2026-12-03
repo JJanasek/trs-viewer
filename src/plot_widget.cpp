@@ -231,11 +231,6 @@ void PlotWidget::setViewRange(int64_t start, int64_t end) {
     update();
 }
 
-void PlotWidget::setCropOverlayVisible(bool visible) {
-    crop_overlay_visible_ = visible;
-    update();
-}
-
 void PlotWidget::replaceMemTrace(int idx, std::shared_ptr<std::vector<float>> data) {
     if (idx < 0 || idx >= static_cast<int>(traces_.size())) return;
     auto& te = traces_[static_cast<size_t>(idx)];
@@ -538,13 +533,6 @@ void PlotWidget::zoomOutY() {
 
 void PlotWidget::setYScale(float s) {
     y_scale_ = std::clamp(s, 0.05f, 200.0f);
-    update();
-}
-
-void PlotWidget::resetYZoom() {
-    y_scale_ = 1.0f;
-    sticky_ymin_ =  std::numeric_limits<float>::infinity();
-    sticky_ymax_ = -std::numeric_limits<float>::infinity();
     update();
 }
 
@@ -1051,7 +1039,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
     } else {
         computeYRange(ymin, ymax);
         // Sticky range: expand eagerly, never auto-shrink (prevents flicker while panning).
-        // Reset by resetView(), resetYZoom(), or clearTraces().
+        // Reset by resetView() or clearTraces().
         if (ymin < sticky_ymin_) sticky_ymin_ = ymin;
         if (ymax > sticky_ymax_) sticky_ymax_ = ymax;
         ymin = sticky_ymin_;
@@ -1102,7 +1090,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
     }
 
     // Crop range overlays (drawn on top of traces)
-    if (!crop_ranges_.empty() && crop_overlay_visible_) {
+    if (!crop_ranges_.empty()) {
         // Two alternating green hues for hand-picked ranges; two alternating
         // blue/violet hues for ranges added by the repeat generator (Crop &
         // Merge dialog), so a repeat set visibly stands apart from the rest.
@@ -1550,11 +1538,7 @@ void PlotWidget::wheelEvent(QWheelEvent* e) {
     QRect   pr   = plotRect();
     int64_t vlen = view_end_ - view_start_;
 
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     double frac = (e->position().x() - pr.left()) / pr.width();
-#else
-    double frac = (e->posF().x() - pr.left()) / pr.width();
-#endif
     frac = std::clamp(frac, 0.0, 1.0);
 
     int64_t pivot   = view_start_ + static_cast<int64_t>(frac * vlen);

@@ -154,7 +154,6 @@ public:
     // y_scale_ < 1 → taller traces; y_scale_ > 1 → shorter traces.
     void zoomInY();         // shrink y range → taller traces
     void zoomOutY();        // expand y range → shorter traces
-    void resetYZoom();
     float yScale() const { return y_scale_; }
     // Directly set the Y-zoom multiplier (clamped like zoomInY/zoomOutY).
     // Used to restore amplitude zoom after a trace-list reload.
@@ -197,8 +196,6 @@ public:
     int64_t totalSamples()  const { return total_samples_; }
     // Programmatically set the visible window (clamped to [0, total_samples]).
     void    setViewRange(int64_t start, int64_t end);
-    // When false the crop-range green overlays are not drawn (but ranges are still tracked).
-    void    setCropOverlayVisible(bool visible);
 
     // Crop ranges (used by CropSelect mode and crop dialog).
     // is_repeat marks a range added by the "repeat selected range" generator
@@ -349,7 +346,6 @@ private:
     // Crop ranges
     std::vector<std::pair<int64_t,int64_t>> crop_ranges_;
     std::vector<bool> crop_range_is_repeat_; // parallel to crop_ranges_; see addCropRange
-    bool crop_overlay_visible_ = true;
 
     // Match-marker overlay (read-only, e.g. template-match hits)
     std::vector<std::pair<int64_t,int64_t>> match_markers_;

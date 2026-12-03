@@ -20,39 +20,17 @@ else()
     set(TRS_OPT_FLAGS -O2 -march=native)
 endif()
 
-# Try Qt6 first, fall back to Qt5
-# Qt: prefer 6, fall back to 5.
+# Qt 6 only (code paths for Qt < 6.5 are kept: Ubuntu 22.04 and Debian 12
+# ship older Qt 6 releases).
 #
-# The base modules and Svg are looked up in two steps on purpose.
-# find_package(Qt6 COMPONENTS ...) reports Qt6_FOUND=0 when *any single*
-# component is missing, so asking for them together meant a machine with Qt6
-# installed but its Svg module absent fell straight through to the Qt5 branch
-# and failed with "Could not find Qt5" — pointing at entirely the wrong
-# problem. Checking Svg separately lets the error name the package you
+# The base modules and Svg are looked up in two steps on purpose:
+# find_package(Qt6 COMPONENTS ...) fails as a whole when any single component
+# is missing, so checking Svg separately lets the error name the package you
 # actually need to install.
 find_package(Qt6 QUIET COMPONENTS Core Gui Widgets)
-if(Qt6_FOUND)
-    find_package(Qt6 QUIET COMPONENTS Svg)
-    if(NOT Qt6Svg_FOUND)
-        message(FATAL_ERROR
-            "Qt6 was found, but its Svg module is missing (needed for the app icon).\n"
-            "  Fedora / RHEL:   sudo dnf install qt6-qtsvg-devel\n"
-            "  Debian / Ubuntu: sudo apt install qt6-svg-dev\n"
-            "  Arch:            sudo pacman -S qt6-svg\n"
-            "  openSUSE:        sudo zypper install qt6-svg-devel\n"
-            "Or run scripts/install-deps.sh, which installs every dependency.")
-    endif()
-    set(QT_LIBS Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg)
-    # Core alone, for the headless test targets: chain.cpp needs QString
-    # and QJson* but nothing from the widget stack.
-    set(QT_LIBS_CORE Qt6::Core)
-    message(STATUS "Using Qt6")
-else()
-    # Qt6 is installed but its Gui module didn't load: name why, rather than
-    # falling through to a "no Qt5" error.
+if(NOT Qt6_FOUND)
     find_package(Qt6Core QUIET)
     if(Qt6Core_FOUND)
-        find_package(Qt6Gui QUIET)
         message(FATAL_ERROR
             "Qt6 was found, but its Gui or Widgets module could not be loaded.\n"
             "Usually the OpenGL development headers are missing (Ubuntu 22.04):\n"
@@ -60,16 +38,24 @@ else()
             "  Fedora / RHEL:   sudo dnf install mesa-libGL-devel\n"
             "Or run scripts/install-deps.sh. Reconfigure with --log-level=debug for details.")
     endif()
-    find_package(Qt5 QUIET COMPONENTS Core Gui Widgets Svg)
-    if(NOT Qt5_FOUND)
-        message(FATAL_ERROR
-            "Neither Qt6 nor Qt5 (Core, Gui, Widgets, Svg) could be found.\n"
-            "Run scripts/install-deps.sh, or see the Installation section of README.md.")
-    endif()
-    set(QT_LIBS Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg)
-    set(QT_LIBS_CORE Qt5::Core)
-    message(STATUS "Using Qt5")
+    message(FATAL_ERROR
+        "Qt6 (Core, Gui, Widgets, Svg) could not be found.\n"
+        "Run scripts/install-deps.sh, or see the Installation section of README.md.")
 endif()
+find_package(Qt6 QUIET COMPONENTS Svg)
+if(NOT Qt6Svg_FOUND)
+    message(FATAL_ERROR
+        "Qt6 was found, but its Svg module is missing (needed for the app icon).\n"
+        "  Fedora / RHEL:   sudo dnf install qt6-qtsvg-devel\n"
+        "  Debian / Ubuntu: sudo apt install qt6-svg-dev\n"
+        "  Arch:            sudo pacman -S qt6-svg\n"
+        "  openSUSE:        sudo zypper install qt6-svg-devel\n"
+        "Or run scripts/install-deps.sh, which installs every dependency.")
+endif()
+set(QT_LIBS Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg)
+# Core alone, for the headless targets: chain.cpp needs QString and QJson*
+# but nothing from the widget stack.
+set(QT_LIBS_CORE Qt6::Core)
 
 # ---------------------------------------------------------------------------
 # OpenMP

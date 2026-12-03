@@ -16,8 +16,6 @@
 #include "xcorr.h"
 #include "cpa.h"
 #include "snr.h"
-#include "leakage_model.h"
-#include "leakage_model_dialog.h"
 #include "chain.h"
 #include "transform_registry.h"
 #include "param_dialog.h"
@@ -34,19 +32,21 @@
 #include "npz.h"
 #include "shifts_io.h"
 #include "bit_scan.h"
+#include <QClipboard>
+#include <QMenuBar>
+#include <QMimeData>
+#include <QScrollBar>
+#include <QStatusBar>
 #include <QDockWidget>
 #include <QProgressBar>
 #include <set>
 
 #include <QActionGroup>
-#include <QWidgetAction>
-#include <QToolButton>
 #include <QStyleHints>
 #include <QAbstractButton>
 #include <QPointer>
 #include <QListWidgetItem>
 #include <QDir>
-#include <QMimeData>
 #include <QDropEvent>
 #include <QDragEnterEvent>
 #include <QApplication>
@@ -59,7 +59,6 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QSettings>
 #include <QFormLayout>
@@ -71,30 +70,20 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QMenu>
-#include <QMenuBar>
 #include <QLocale>
 #include <QMessageBox>
-#include <QPainter>
-#include <QPdfWriter>
-#include <QPageLayout>
-#include <QPageSize>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QShortcut>
-#include <QRadioButton>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QScrollArea>
-#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
-#include <QStandardItemModel>
 #include <QHeaderView>
-#include <QStatusBar>
 #include <QTableWidget>
 #include <QTextBrowser>
-#include <QClipboard>
 #include <QVBoxLayout>
 
 #include <unsupported/Eigen/FFT>
@@ -111,8 +100,6 @@
 #  include <omp.h>
 #endif
 
-// ---------------------------------------------------------------------------
-// Statistical helpers for t-test threshold calculation
 // ---------------------------------------------------------------------------
 // Pipeline stage help — shown as dropdown tooltips, in the help text under
 // the dropdown, and on hover over stages already in the pipeline. The text is
@@ -1076,8 +1063,6 @@ void MainWindow::onTabMoved(int from, int to) {
 }
 
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Recent files, start page, drag & drop
 // ---------------------------------------------------------------------------
 
@@ -1752,15 +1737,6 @@ void MainWindow::resetInteractionModeToPan() {
     // other three was active, since they share one exclusive QButtonGroup).
     plotWidget()->setMode(InteractionMode::Pan);
     if (btn_mode_pan_) btn_mode_pan_->setChecked(true);
-}
-
-// ---------------------------------------------------------------------------
-// Recent-directory helpers (persisted via QSettings)
-// ---------------------------------------------------------------------------
-QString MainWindow::recentDir(const QString& key) { return ::recentDir(key); }
-
-void MainWindow::updateRecentDir(const QString& key, const QString& file_path) {
-    ::updateRecentDir(key, file_path);
 }
 
 void MainWindow::onOpenFile() {
@@ -3187,10 +3163,6 @@ void MainWindow::onImportTraceSubset() {
 
 
 // ---------------------------------------------------------------------------
-// T-test
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Generic NPY reader — supports float32 arrays of any shape.
 // ---------------------------------------------------------------------------
 static bool loadNpy(const QString& path,
@@ -3450,9 +3422,9 @@ void MainWindow::onLoadNpyTTest() {
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     connect(btn_exp_npy, &QPushButton::clicked, dlg, [dlg, current_ptr]() {
         QString p = movableSaveFileName(dlg, "Export t-test as NumPy",
-                                                 MainWindow::recentDir("npy"), "NumPy files (*.npy)");
+                                                 recentDir("npy"), "NumPy files (*.npy)");
         if (p.isEmpty()) return;
-        MainWindow::updateRecentDir("npy", p);
+        updateRecentDir("npy", p);
         QString e;
         if (!saveNpy(p, current_ptr->data(), static_cast<int64_t>(current_ptr->size()), e))
             QMessageBox::critical(dlg, "Export failed", e);

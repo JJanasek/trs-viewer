@@ -2,7 +2,6 @@
 
 #include <QDir>
 #include <QFile>
-#include <QFileDialog>
 #include "movable_dialog.h"
 #include <QFont>
 #include <QGroupBox>

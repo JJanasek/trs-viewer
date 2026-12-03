@@ -8,7 +8,7 @@ Interactive power-trace viewer and side-channel analysis toolkit for Riscure `.t
 
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue)
-![Qt6](https://img.shields.io/badge/Qt-6%20%7C%205-green)
+![Qt6](https://img.shields.io/badge/Qt-6-green)
 
 ![Trace browser and pipeline](docs/trace_browser.gif)
 

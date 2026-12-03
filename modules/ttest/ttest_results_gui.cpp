@@ -69,7 +69,6 @@ std::shared_ptr<LiveTTestView> createLiveTTestTab(Workspace& ws, const QString& 
 {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     auto v = std::make_shared<LiveTTestView>();
     v->live      = live;
     v->total     = total;
@@ -184,7 +183,6 @@ void applyLiveTTestSnapshot(Workspace& ws, LiveTTestView& v,
                                          const std::shared_ptr<const LiveTTestSnapshot>& snap) {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     if (!v.holder) return;   // tab was closed; the job just runs to completion
     const LiveTTestSnapshot& s = *snap;
     const QLocale l;
@@ -294,7 +292,6 @@ void showPatternTTestResult(Workspace& ws, const std::vector<Pattern>& pats,
 {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     std::vector<float>  joined, joined1;
     std::vector<double> df_joined;
     std::vector<PlotWidget::PatternBand> bands;
@@ -335,7 +332,6 @@ void showBivariateResult(Workspace& ws, const BivariateResult& r, const Bivariat
 {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     // Raw start of each processed sample, per window.
     auto rawPositions = [&](const BivariateWindow& w, int32_t n) {
         std::vector<int64_t> pos(static_cast<size_t>(n));
@@ -383,7 +379,6 @@ void showLagResult(Workspace& ws, const LagResult& r, const BivariateWindow& w,
 {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     const QLocale loc;
     const int32_t best_lag = r.max_lag >= 0 ? r.lags[static_cast<size_t>(r.max_lag)] : 0;
     const QString lag_list = r.lags.size() == 1
@@ -465,7 +460,6 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
 {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     auto tstat_ptr  = std::make_shared<std::vector<float>>(std::move(tstat));
     auto current_ptr = std::make_shared<std::vector<float>>(*tstat_ptr);
     auto df_orig    = std::make_shared<std::vector<double>>();
@@ -804,7 +798,6 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
                                    int64_t col0, const QString& fname) {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     const int32_t M = r->n_bits, NS = r->n_samples;
     if (M <= 0 || NS <= 0) return;
     // A row's byte, within the label if it has a name, and bit.

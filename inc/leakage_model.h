@@ -32,8 +32,6 @@ public:
     // Compile (exec) user code into an isolated Python namespace.
     // After success, get_leakages is callable via evaluate().
     bool compile(const QString& code, std::string& error);
-    bool isCompiled() const { return compiled_; }
-    const QString& code() const { return code_; }
 
     // Call get_leakages(plaintexts, empty_cts, key_guess).
     // data_flat: row-major uint8 matrix, n_traces × data_len bytes.
@@ -61,6 +59,5 @@ public:
 private:
     void*   ns_dict_  = nullptr;  // PyObject* dict, stored opaque to avoid Python.h in header
     bool    compiled_ = false;
-    QString code_;
     static bool py_initialized_;
 };

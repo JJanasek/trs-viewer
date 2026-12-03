@@ -58,7 +58,6 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
 {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     // The active tab as it is when the dialog opens.
     const TraceSource at_open = ws.activeTraces();
     const std::vector<Pattern> open_pats = ws.activePatterns();
@@ -1271,7 +1270,6 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
 bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent, QString& err) {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
-    (void)wsp; (void)win;
     const TraceSource at_run = ws.activeTraces();
     const std::vector<Pattern> run_pats = ws.activePatterns();
     if (!at_run.file) { err = "No file loaded."; return false; }

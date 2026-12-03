@@ -288,11 +288,6 @@ void StrideResampleTransform::reset() {
     pos_ = 0;
 }
 
-void StrideResampleTransform::setStride(int s) {
-    stride_ = std::max(1, s);
-    reset();
-}
-
 int64_t StrideResampleTransform::apply(float* buf, int64_t count, int64_t) {
     int64_t out = 0;
     for (int64_t i = 0; i < count; i++) {

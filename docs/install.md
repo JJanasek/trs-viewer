@@ -93,7 +93,7 @@ needed, also on a server or over SSH.
 
 | Configure fails with | Cause | Fix |
 |---|---|---|
-| `Could not find a package configuration file provided by "Qt5"` | Qt6 *is* installed, but one of its modules (usually Svg) is missing — CMake reports the whole Qt6 lookup as failed and falls back to Qt5 | Install the Qt6 Svg module: `qt6-qtsvg-devel` (Fedora), `qt6-svg-dev` (Debian/Ubuntu), `qt6-svg` (Arch). CMake names the missing module for you since it checks Svg separately |
+| `Qt6 was found, but its Svg module is missing` | The Qt6 Svg module isn't installed | Install it: `qt6-qtsvg-devel` (Fedora), `qt6-svg-dev` (Debian/Ubuntu), `qt6-svg` (Arch). Qt 5 is not supported |
 | `Could NOT find Python3 (missing: NumPy)` | Python headers present but NumPy's are not | Install `python3-numpy` (all distros) |
 | `Could NOT find ZLIB` | zlib development headers missing | `zlib-devel` (Fedora/openSUSE), `zlib1g-dev` (Debian/Ubuntu), `zlib` (Arch) |
 | `Qt6 was found, but its Gui or Widgets module could not be loaded` | OpenGL headers missing (Ubuntu 22.04) | `sudo apt install libgl-dev` |

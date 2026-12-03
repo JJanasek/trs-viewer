@@ -6,7 +6,6 @@
 #include <QByteArray>
 #include <QCommandLineParser>
 #include <QIcon>
-#include <QShortcut>
 
 #if defined(__linux__)
 #include <cstdlib>

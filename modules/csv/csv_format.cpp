@@ -12,7 +12,6 @@
 
 #include <QFile>
 #include <QSaveFile>
-#include <QTextStream>
 
 #include <vector>
 

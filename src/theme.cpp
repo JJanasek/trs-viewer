@@ -1,5 +1,6 @@
 #include "theme.h"
 
+#include <QStyleHints>
 #include <QAbstractButton>
 #include <QApplication>
 #include <QDir>
@@ -14,7 +15,6 @@
 #include <QGuiApplication>
 #include <QPalette>
 #include <QStyleFactory>
-#include <QStyleHints>
 
 namespace {
 

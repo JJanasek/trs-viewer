@@ -136,12 +136,6 @@ public:
     // Opens by extension: .npy/.npz as a trace matrix, anything else as TRS.
     void openAnyFile(const QString& path);
 
-    // Last directory used for a kind of file ("npy", "export", …), so file
-    // dialogs reopen where the user was. Public for result windows built by
-    // free functions.
-    static QString recentDir(const QString& key);
-    static void    updateRecentDir(const QString& key, const QString& file_path);
-
     // Runs an analysis from the analysis registry (analysis_registry.h), as
     // its Analyze menu entry does.
     void runAnalysis(const QString& id);

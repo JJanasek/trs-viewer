@@ -154,7 +154,6 @@ public:
     explicit OffsetTransform(float offset = 0.0f) : offset_(offset) {}
     std::string name() const override;
     int64_t apply(float* buf, int64_t count, int64_t) override;
-    void setOffset(float v) { offset_ = v; }
     float offset() const    { return offset_; }
     std::shared_ptr<ITransform> clone() const override {
         return std::make_shared<OffsetTransform>(*this);
@@ -168,7 +167,6 @@ public:
     explicit ScaleTransform(float scale = 1.0f) : scale_(scale) {}
     std::string name() const override;
     int64_t apply(float* buf, int64_t count, int64_t) override;
-    void setScale(float v) { scale_ = v; }
     float scale() const    { return scale_; }
     std::shared_ptr<ITransform> clone() const override {
         return std::make_shared<ScaleTransform>(*this);
@@ -270,7 +268,6 @@ public:
     bool requiresSequential() const override { return true; }
     int64_t startupSamples() const override { return 0; }
 
-    void setStride(int s);
     int  stride() const { return stride_; }
 
     std::shared_ptr<ITransform> clone() const override {
@@ -328,27 +325,10 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// STFT Magnitude: Short-Time Fourier Transform for frequency-domain CPA.
-//
-// The trace is divided into overlapping windows of length `window_size`.
-// Each window is FFT'd independently and the magnitude at every frequency
-// bin is written out.  The result is a new trace whose X-axis is
-// (window_index * bins + bin_index), where bins = window_size/2+1.
-//
-// This preserves *both* time (which window) and frequency (which bin), so
-// CPA can pinpoint the exact (time-window, frequency-bin) pair that leaks.
-// It naturally defeats clock-jitter because per-window FFT magnitude is
-// shift-invariant within that window.
-//
-// Output length = num_windows * (window_size/2 + 1)
-//   where  num_windows = max(0, (N - window_size) / hop_size + 1)
+// Gaussian Noise: adds i.i.d. Gaussian noise to every sample. noise_std is
+// relative: the noise is N(0, (noise_std × trace_std)²), so the effect does
+// not depend on the trace amplitude.
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Gaussian Noise: adds i.i.d. Gaussian noise N(0, σ²) to every sample.
-// Stateless between traces; σ is in the same units as the trace amplitude.
-// ---------------------------------------------------------------------------
-// noise_std is a relative factor: actual noise = N(0, (noise_std × trace_std)²)
-// so the effect is scale-independent across different trace amplitudes.
 class GaussianNoiseTransform : public ITransform {
 public:
     explicit GaussianNoiseTransform(float noise_std = 0.1f)
@@ -406,9 +386,6 @@ public:
     void reset() override { z1_ = z2_ = 0.0; }
     bool requiresSequential() const override { return true; }
 
-    void setType(FilterType t)   { type_ = t; computeCoeffs(); }
-    void setCutoff(float c)      { cutoff_ = std::clamp(c, 1e-4f, 0.999f); computeCoeffs(); }
-    void setQ(float q)           { q_ = std::max(0.05f, q); computeCoeffs(); }
     FilterType type() const { return type_; }
     float      cutoff() const { return cutoff_; }
     float      q()      const { return q_; }
@@ -454,6 +431,21 @@ private:
     double z1_ = 0.0, z2_ = 0.0;
 };
 
+// ---------------------------------------------------------------------------
+// STFT Magnitude: Short-Time Fourier Transform for frequency-domain CPA.
+//
+// The trace is divided into overlapping windows of length `window_size`.
+// Each window is FFT'd independently and the magnitude at every frequency
+// bin is written out.  The result is a new trace whose X-axis is
+// (window_index * bins + bin_index), where bins = window_size/2+1.
+//
+// This preserves *both* time (which window) and frequency (which bin), so
+// CPA can pinpoint the exact (time-window, frequency-bin) pair that leaks.
+// It naturally defeats clock-jitter because per-window FFT magnitude is
+// shift-invariant within that window.
+//
+// Output length = num_windows * (window_size/2 + 1)
+//   where  num_windows = max(0, (N - window_size) / hop_size + 1)
 // ---------------------------------------------------------------------------
 class STFTMagnitudeTransform : public ITransform {
 public:

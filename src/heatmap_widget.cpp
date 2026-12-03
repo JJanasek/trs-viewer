@@ -884,13 +884,8 @@ void HeatmapWidget::mouseReleaseEvent(QMouseEvent* e) {
 void HeatmapWidget::wheelEvent(QWheelEvent* e) {
     QRect pr = plotRect();
 
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     double px = e->position().x();
     double py = e->position().y();
-#else
-    double px = e->posF().x();
-    double py = e->posF().y();
-#endif
 
     double cx = view_x0_ + (view_x1_ - view_x0_) * (px - pr.left()) / pr.width();
     double cy = view_y0_ + (view_y1_ - view_y0_) * (py - pr.top())  / pr.height();

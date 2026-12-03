@@ -13,7 +13,6 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QMessageBox>
-#include <QPushButton>
 #include <QSpinBox>
 
 #include <algorithm>

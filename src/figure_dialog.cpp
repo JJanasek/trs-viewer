@@ -1,6 +1,7 @@
 #include "figure_dialog.h"
 #include "movable_dialog.h"
 
+#include <QClipboard>
 #include <QPointer>
 #include "figure.h"
 #include "plot_widget.h"
@@ -8,13 +9,11 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QCheckBox>
-#include <QClipboard>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>

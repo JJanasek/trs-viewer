@@ -7,9 +7,7 @@
 #include "npz.h"
 #include "trs_file.h"
 
-#include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QString>
 
 #include <algorithm>

@@ -1,6 +1,5 @@
 #include "npz.h"
 
-#include <climits>
 #include "file_format.h"
 
 #include <QDir>
@@ -21,13 +20,15 @@
 
 static uint32_t zip_crc32(const uint8_t* data, size_t len)
 {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int j = 0; j < 8; j++)
-            crc = (crc >> 1) ^ (0xEDB88320u & ~((crc & 1u) - 1u));
+    // zlib's crc32 takes uInt lengths: feed it in pieces.
+    uLong crc = ::crc32(0L, Z_NULL, 0);
+    while (len > 0) {
+        const uInt n = static_cast<uInt>(std::min<size_t>(len, 1u << 30));
+        crc = ::crc32(crc, data, n);
+        data += n;
+        len -= n;
     }
-    return ~crc;
+    return static_cast<uint32_t>(crc);
 }
 
 static void zip_write_u16(std::vector<uint8_t>& v, uint16_t x) {

@@ -90,7 +90,6 @@ static std::string pyErrStr() {
 
 bool LeakageModel::compile(const QString& code, std::string& error) {
     compiled_ = false;
-    code_ = code;
     if (ns_dict_) { Py_DECREF(reinterpret_cast<PyObject*>(ns_dict_)); ns_dict_ = nullptr; }
 
     // Start from a copy of __main__'s dict so builtins are inherited
