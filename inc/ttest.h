@@ -1,8 +1,20 @@
 #pragma once
+#include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
+
+// Welch t for one sample from its group sums: s (sum), q (sum of squares)
+// and n (count) of each group. 0 when both groups have no variance.
+inline float welchT(double s0, double q0, double s1, double q1, double n0, double n1) {
+    const double mean0 = s0 / n0, mean1 = s1 / n1;
+    const double var0 = std::max(0.0, (q0 - s0 * mean0) / (n0 - 1.0));
+    const double var1 = std::max(0.0, (q1 - s1 * mean1) / (n1 - 1.0));
+    const double denom = std::sqrt(var0 / n0 + var1 / n1);
+    return denom > 0.0 ? static_cast<float>((mean0 - mean1) / denom) : 0.0f;
+}
 
 // Online Welch t-test accumulator (per-sample).
 // Memory: 4 × num_samples × sizeof(double) bytes.

@@ -33,14 +33,6 @@ namespace {
 
 using RowMat = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
-int loadThreads() {
-#ifdef _OPENMP
-    return std::clamp(omp_get_max_threads(), 1, kTTestMaxThreads);
-#else
-    return 1;
-#endif
-}
-
 // A pipeline starts each block early by this many processed samples so
 // filters settle before the block's own samples (as the dcor test does).
 constexpr int64_t kMargin = 4096;
@@ -81,7 +73,7 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
                      : std::min(raw_ns, rawCountForProcessedCount(pipeline, p0 + len, raw_ns));
     const int64_t num_samples = file->header().num_samples;
 
-    const int threads = loadThreads();
+    const int threads = workerThreads(kTTestMaxThreads);
     std::vector<std::vector<std::shared_ptr<ITransform>>> pls(static_cast<size_t>(threads));
     for (auto& pl : pls)
         for (const auto& t : pipeline) pl.push_back(t->clone());

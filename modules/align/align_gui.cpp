@@ -43,10 +43,7 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     QWidget* const win = ws.window();
     // The active tab as it is while the dialog is built.
     const TraceSource src = ws.activeTraces();
-    if (!src.file) {
-        QMessageBox::information(win, "Align Traces", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src.file, win, "Align Traces")) return;
     // A non-modal dialog: by the time a button here is pressed another tab
     // may be active. Its actions go back to this file first (returnToFile).
     const std::shared_ptr<TrsFile> dlg_file = src.file;
@@ -538,23 +535,10 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         const auto pipeline_now = wsp->activeTraces().pipeline;
         const auto file_now = wsp->activeTraces().file;
         const int input_revision = draft->input_revision;
-        QProgressDialog prog(
-            is_peak ? "Finding peaks…" : "Cross-correlating…",
-            "Cancel", 0, settings.trace_count, dlg);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(300);
-        prog.setValue(0);
-        auto progress_fn = [&](int done, int total) -> bool {
-            prog.setValue(done);
-            prog.setMaximum(total);
-            QApplication::processEvents();
-            return !prog.wasCanceled();
-        };
-
+        ModalProgress prog(dlg, is_peak ? "Finding peaks…" : "Cross-correlating…", 300);
         AlignResult result;
         std::string err;
-        const bool ok = runAlignStep(file_now.get(), pipeline_now, settings, result, progress_fn, err);
-        prog.setValue(prog.maximum());
+        const bool ok = runAlignStep(file_now.get(), pipeline_now, settings, result, prog.fn(), err);
         if (!ok) {
             if (err != "Cancelled.")
                 QMessageBox::critical(dlg, "Alignment failed", QString::fromStdString(err));

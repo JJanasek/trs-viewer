@@ -19,6 +19,7 @@
 //    the other exports do: the chosen range, through the pipeline, aligned.
 // ---------------------------------------------------------------------------
 
+#include "registry.h"
 #include "processing.h"
 #include "trs_file.h"
 
@@ -76,7 +77,7 @@ struct FileFormatInfo {
                                                QString& err)> create;
 };
 
-class FileFormatRegistry {
+class FileFormatRegistry : public Registry<FileFormatInfo> {
 public:
     static FileFormatRegistry& instance();
 
@@ -84,8 +85,6 @@ public:
     // built in or taken, or the format can neither read nor write.
     bool add(FileFormatInfo info);
 
-    const std::vector<FileFormatInfo>& all() const { return infos_; }
-    const FileFormatInfo* find(const QString& id) const;
     // By the extension of `path`; nullptr if no registered format has it.
     const FileFormatInfo* forPath(const QString& path) const;
 
@@ -94,12 +93,9 @@ public:
 
 private:
     FileFormatRegistry() = default;
-    std::vector<FileFormatInfo> infos_;
 };
 
-struct RegisterFileFormat {
-    explicit RegisterFileFormat(FileFormatInfo info);
-};
+using RegisterFileFormat = Registrar<FileFormatRegistry>;
 
 // What to export, as the built-in exports take it.
 struct TraceExportRange {
@@ -127,6 +123,11 @@ const FileFormatInfo* builtinTraceFormat(const QString& id);
 // when keep_y_axis. Ends with the TRACE_BLOCK tag.
 std::vector<uint8_t> buildTrsHeader(const TrsHeader& source, int32_t n_traces, int64_t n_samples,
                                     int16_t data_length, bool keep_x_axis, bool keep_y_axis);
+
+// A float32 matrix as a TRS file: n_traces traces of n_samples samples, no
+// data bytes. Written atomically (an existing file is kept on failure).
+bool saveTrsMatrix(const QString& path, const float* data, int32_t n_traces, int64_t n_samples,
+                   QString& err);
 
 // Writes the traces of `src` in `range`, through `pipeline` (each trace from a
 // reset pipeline), with `format`. progress(done, total) → false cancels.

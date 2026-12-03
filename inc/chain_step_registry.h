@@ -18,6 +18,7 @@
 // fails with a message when that step is reached.
 // ---------------------------------------------------------------------------
 
+#include "registry.h"
 #include "chain.h"
 #include "workspace.h"
 
@@ -48,25 +49,21 @@ struct ChainStepInfo {
     std::function<bool(Workspace&, const QJsonObject& params, QWidget* parent, QString& err)> run;
 };
 
-class ChainStepRegistry {
+class ChainStepRegistry : public Registry<ChainStepInfo> {
 public:
     static ChainStepRegistry& instance();
 
     // False (and nothing added) if the id is empty or taken, or there is no run().
-    bool add(ChainStepInfo info);
-
-    const ChainStepInfo* find(const QString& id) const;
-    // In menu order.
-    std::vector<const ChainStepInfo*> sorted() const;
+    bool add(ChainStepInfo info) {
+        const char* problem = info.run ? nullptr : "no run()";
+        return accept(std::move(info), "chain step", problem);
+    }
 
 private:
     ChainStepRegistry() = default;
-    std::vector<ChainStepInfo> infos_;
 };
 
-struct RegisterChainStep {
-    explicit RegisterChainStep(ChainStepInfo info);
-};
+using RegisterChainStep = Registrar<ChainStepRegistry>;
 
 // A Kind::Module step for the entry `id` with these parameters.
 ChainStep makeModuleStep(const QString& id, const QJsonObject& params);

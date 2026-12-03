@@ -113,11 +113,7 @@ bool centredProductPasses(TrsFile* file, const std::vector<std::shared_ptr<ITran
     }
 
     // ---- Pass 2 ----
-#ifdef _OPENMP
-    const int n_threads = std::clamp(omp_get_max_threads(), 1, kTTestMaxThreads);
-#else
-    const int n_threads = 1;
-#endif
+    const int n_threads = workerThreads(kTTestMaxThreads);
     n_threads_out = n_threads;
     std::vector<std::vector<std::shared_ptr<ITransform>>> thread_pipelines(static_cast<size_t>(n_threads));
     for (auto& tp : thread_pipelines)

@@ -85,11 +85,7 @@ bool alignPattern(TrsFile* file,
         const int64_t step = (L + proc_len - 1) / proc_len;
         auto refine_base   = countPreservingStages(pipeline, L);
         out.scores.assign(static_cast<size_t>(num_traces), 0.0f);
-#ifdef _OPENMP
-        const int n_threads = std::clamp(omp_get_max_threads(), 1, 16);
-#else
-        const int n_threads = 1;
-#endif
+        const int n_threads = workerThreads(16);
         // Coarse-to-fine: each level narrows the uncertainty 8×, ending at
         // full resolution, so a 64× resample costs ≈ 22·L per trace instead
         // of ≈ 130·L for one exhaustive raw search, with the same result.

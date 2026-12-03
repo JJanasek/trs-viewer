@@ -17,24 +17,17 @@ FileFormatRegistry& FileFormatRegistry::instance() {
 }
 
 bool FileFormatRegistry::add(FileFormatInfo info) {
-    if (info.id.isEmpty() || find(info.id) || (!info.open && !info.create)) return false;
+    const char* problem = !info.open && !info.create ? "neither open() nor create()"
+                        : info.extensions.isEmpty() ? "no extension" : nullptr;
     for (QString& e : info.extensions) {
         e = e.toLower();
         if (e.startsWith('.')) e.remove(0, 1);
-        if (e.isEmpty() || kBuiltInExtensions.contains(e)) return false;
+        if (e.isEmpty() || kBuiltInExtensions.contains(e)) problem = "a built-in extension";
         for (const auto& other : infos_)
-            if (other.extensions.contains(e)) return false;
+            if (other.extensions.contains(e)) problem = "an extension already taken";
     }
-    if (info.extensions.isEmpty()) return false;
     if (info.name.isEmpty()) info.name = info.id;
-    infos_.push_back(std::move(info));
-    return true;
-}
-
-const FileFormatInfo* FileFormatRegistry::find(const QString& id) const {
-    for (const auto& i : infos_)
-        if (i.id == id) return &i;
-    return nullptr;
+    return accept(std::move(info), "file format", problem);
 }
 
 const FileFormatInfo* FileFormatRegistry::forPath(const QString& path) const {
@@ -51,10 +44,6 @@ QStringList FileFormatRegistry::openPatterns() const {
         if (i.open)
             for (const QString& e : i.extensions) out << "*." + e;
     return out;
-}
-
-RegisterFileFormat::RegisterFileFormat(FileFormatInfo info) {
-    FileFormatRegistry::instance().add(std::move(info));
 }
 
 bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile* src,

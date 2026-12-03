@@ -2579,22 +2579,8 @@ static bool runExport(QWidget* parent, const QString& label, const FileFormatInf
                       const std::vector<std::shared_ptr<ITransform>>& pipeline,
                       QString& err, int32_t& n_written, QString& note)
 {
-    QProgressDialog prog(label, "Cancel", 0, std::max(1, range.count), parent);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
-    prog.setAutoReset(false);
-    bool cancelled = false;
-    const bool ok = exportTracesWith(fmt, path, src, range, pipeline,
-                                     [&prog, &cancelled](int32_t done, int32_t total) {
-                                         prog.setMaximum(std::max(1, total));
-                                         prog.setValue(done);
-                                         QApplication::processEvents();
-                                         cancelled |= prog.wasCanceled();
-                                         return !cancelled;
-                                     },
-                                     err, &n_written, &note);
-    prog.close();
-    return ok;
+    ModalProgress prog(parent, label);
+    return exportTracesWith(fmt, path, src, range, pipeline, prog.fn(), err, &n_written, &note);
 }
 
 static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
@@ -2801,10 +2787,7 @@ void MainWindow::onImportTraceSubset() {
     fl->addRow("Count:",       sp_count);
     addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &range_dlg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &range_dlg, &QDialog::reject);
+    addOkCancel(fl, &range_dlg);
     // The import owns its source (src): no open tab is involved.
     if (execMovable(range_dlg) != QDialog::Accepted) return;
 
@@ -3550,10 +3533,7 @@ std::shared_ptr<ITransform> MainWindow::createHarmonicNotchTransform() {
         "Uncheck only if the trace is too long to process in one piece.");
     fl->addRow("", chk_zp);
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    addOkCancel(fl, &d);
     if (d.exec() != QDialog::Accepted) return nullptr;
 
     const double nrm = f0.normalized(re.effectiveHz());
@@ -3840,10 +3820,7 @@ std::shared_ptr<ITransform> MainWindow::createPeriodicSubtractTransform() {
             [&](int) { sync(); });
     sync();
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    addOkCancel(fl, &d);
     if (d.exec() != QDialog::Accepted) return nullptr;
 
     double period = 0.0;      // 0 = auto
@@ -3920,10 +3897,7 @@ std::shared_ptr<ITransform> MainWindow::createDemodulateTransform() {
         "occasionally what you want to correlate against.");
     fl->addRow("Output:", cmb_out);
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    addOkCancel(fl, &d);
     if (d.exec() != QDialog::Accepted) return nullptr;
 
     const double fs   = re.effectiveHz();
@@ -4030,10 +4004,7 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
         connect(sp_overlap, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
                 [&](double){ updateOut(); });
 
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        fl->addRow(bb);
-        connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-        connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        addOkCancel(fl, &d);
         if (d.exec() != QDialog::Accepted) return nullptr;
 
         return std::make_shared<WindowResampleTransform>(
@@ -4123,10 +4094,7 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
         connect(sp_overlap, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
                 [&](double){ updateOut(); });
 
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        fl->addRow(bb);
-        connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-        connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        addOkCancel(fl, &d);
         if (d.exec() != QDialog::Accepted) return nullptr;
 
         using W2 = STFTMagnitudeTransform::Window;
@@ -4195,10 +4163,7 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
             "switches to whole-trace reads");
         fl->addRow("", chk_zp);
 
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        fl->addRow(bb);
-        connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-        connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        addOkCancel(fl, &d);
         if (d.exec() != QDialog::Accepted) return nullptr;
 
         using FT = BiquadFilterTransform::FilterType;
@@ -4472,19 +4437,10 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
         // can be closed or its pipeline edited.
         const auto pipeline_now = clonePipeline(activeDs().pipeline);
         const std::shared_ptr<TrsFile> file_now = activeDs().file;
-        QProgressDialog prog(step.align_method == 0 ? "Finding peaks…" : "Cross-correlating…",
-                              "Cancel", 0, std::max(1, step.trace_count), msg_parent);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(300);
-        auto progress_fn = [&](int done, int total) -> bool {
-            prog.setValue(done);
-            prog.setMaximum(total);
-            QApplication::processEvents();
-            return !prog.wasCanceled();
-        };
+        ModalProgress prog(msg_parent, step.align_method == 0 ? "Finding peaks…" : "Cross-correlating…", 300);
         AlignResult result;
         std::string aerr;
-        if (!runAlignStep(file_now.get(), pipeline_now, step, result, progress_fn, aerr)) {
+        if (!runAlignStep(file_now.get(), pipeline_now, step, result, prog.fn(), aerr)) {
             err = QString::fromStdString(aerr);
             return false;
         }
@@ -4827,10 +4783,7 @@ void MainWindow::onChainEditor() {
             if (!p.isEmpty()) le_path->setText(p);
         });
 
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        fl->addRow(bb);
-        connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-        connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        addOkCancel(fl, &d);
         if (d.exec() != QDialog::Accepted) return;
 
         ChainStep s;
@@ -4871,10 +4824,7 @@ void MainWindow::onChainEditor() {
             if (!p.isEmpty()) le_path->setText(p);
         });
 
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        fl->addRow(bb);
-        connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-        connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        auto* bb = addOkCancel(fl, &d);
         if (d.exec() != QDialog::Accepted) return;
 
         ChainStep s;

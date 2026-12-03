@@ -251,3 +251,18 @@ const FileFormatInfo* builtinTraceFormat(const QString& id) {
         if (f.id == id) return &f;
     return nullptr;
 }
+
+bool saveTrsMatrix(const QString& path, const float* data, int32_t n_traces, int64_t n_samples,
+                   QString& err) {
+    const auto hdr = buildTrsHeader(TrsHeader{}, n_traces, n_samples, 0, false, false);
+    const qint64 body = static_cast<qint64>(n_traces) * n_samples * static_cast<qint64>(sizeof(float));
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)
+        || f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<qint64>(hdr.size()))
+               != static_cast<qint64>(hdr.size())
+        || f.write(reinterpret_cast<const char*>(data), body) != body || !f.commit()) {
+        err = "Writing " + path + " failed: " + f.errorString();
+        return false;
+    }
+    return true;
+}

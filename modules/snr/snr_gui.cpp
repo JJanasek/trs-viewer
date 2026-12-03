@@ -35,10 +35,7 @@ namespace {
 void runSnr(Workspace& ws) {
     QWidget* const win = ws.window();
     TraceSource src = ws.activeTraces();
-    if (!src.file) {
-        QMessageBox::information(win, "SNR", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src.file, win, "SNR")) return;
     // Held on its own: src is read again after the dialog.
     const std::shared_ptr<TrsFile> file = src.file;
     const TrsHeader& h = file->header();
@@ -50,22 +47,15 @@ void runSnr(Workspace& ws) {
     }
 
     // --- Configuration dialog ---
-    int n_total = h.num_traces;
     QDialog cfg(win);
     cfg.setWindowTitle("SNR — configuration");
     auto* fl       = new QFormLayout(&cfg);
 
-    auto* sp_first  = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count  = new QSpinBox; sp_count->setRange(2, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",            sp_first);
-    fl->addRow("Count:",                  sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",           sp_s_first);
-    fl->addRow("Sample count (0=all):",   sp_s_count);
+    const RangeFields range = addRangeFields(fl, h, 2);
+    QSpinBox* sp_first = range.first;
+    QSpinBox* sp_count = range.count;
+    QSpinBox* sp_s_first = range.s_first;
+    QSpinBox* sp_s_count = range.s_count;
     QSpinBox* sp_tile = nullptr;
     QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count, &sp_tile);
 
@@ -96,11 +86,7 @@ void runSnr(Workspace& ws) {
     mem.bind(cmb_mode, "class_mode");
     mem.bind(sp_key, "key_byte");
 
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run SNR");
-    fl->addRow(cfg_bb);
-    QObject::connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    QObject::connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
+    addOkCancel(fl, &cfg, "Run SNR");
     mem.restore();
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
@@ -226,39 +212,25 @@ void runSnr(Workspace& ws) {
 void runStaticSnr(Workspace& ws) {
     QWidget* const win = ws.window();
     TraceSource src = ws.activeTraces();
-    if (!src.file) {
-        QMessageBox::information(win, "Static SNR", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src.file, win, "Static SNR")) return;
     // Held on its own: src is read again after the dialog.
     const std::shared_ptr<TrsFile> file = src.file;
     const TrsHeader& h = file->header();
 
     // --- Configuration dialog ---
-    int n_total = h.num_traces;
     QDialog cfg(win);
     cfg.setWindowTitle("Static SNR |μ/σ| — configuration");
     auto* fl = new QFormLayout(&cfg);
 
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(2, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",          sp_first);
-    fl->addRow("Count:",                sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",         sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
+    const RangeFields range = addRangeFields(fl, h, 2);
+    QSpinBox* sp_first = range.first;
+    QSpinBox* sp_count = range.count;
+    QSpinBox* sp_s_first = range.s_first;
+    QSpinBox* sp_s_count = range.s_count;
     QSpinBox* sp_tile = nullptr;
     QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count, &sp_tile);
 
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run Static SNR");
-    fl->addRow(cfg_bb);
-    QObject::connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    QObject::connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
+    addOkCancel(fl, &cfg, "Run Static SNR");
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.
     if (cfg.exec() != QDialog::Accepted || !ws.returnToFile(file, win)) return;

@@ -15,22 +15,6 @@
 
 namespace {
 
-int loadThreads() {
-#ifdef _OPENMP
-    return std::clamp(omp_get_max_threads(), 1, kTTestMaxThreads);
-#else
-    return 1;
-#endif
-}
-
-int computeThreads() {
-#ifdef _OPENMP
-    return std::max(1, omp_get_max_threads());
-#else
-    return 1;
-#endif
-}
-
 // Whether trace src_idx has a usable shift in window w (always, without shifts).
 bool usable(const BivariateWindow& w, int32_t src_idx) {
     return shiftOf(w.shifts, w.shifts_first_trace, src_idx).has_value();
@@ -72,7 +56,7 @@ bool loadRows(TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pip
               int64_t skip, int64_t len, float* out, int32_t& failed,
               const std::function<bool(int64_t)>& progress)
 {
-    const int threads = loadThreads();
+    const int threads = workerThreads(kTTestMaxThreads);
     std::vector<std::vector<std::shared_ptr<ITransform>>> pls(static_cast<size_t>(threads));
     for (auto& pl : pls)
         for (const auto& t : pipeline) pl.push_back(t->clone());
@@ -163,7 +147,7 @@ bool computeDcorCurve(TrsFile* file,
     out.n0 = c.n0;
     out.n1 = c.n1;
     std::vector<float> mat;
-    const int threads = computeThreads();
+    const int threads = workerThreads();
     const int64_t total = n_blocks * 2 * n;
     int32_t failed_total = 0;
     for (int64_t bi = 0; bi < n_blocks; bi++) {
@@ -262,7 +246,7 @@ bool computeWindowDcor(TrsFile* file,
         }
         if (standardize) {
             // Unit variance per sample (constant samples are left alone).
-            #pragma omp parallel for schedule(static) num_threads(computeThreads())
+            #pragma omp parallel for schedule(static) num_threads(workerThreads())
             for (int64_t s = 0; s < len; s++) {
                 double sum = 0, sum2 = 0;
                 for (int64_t k = 0; k < n; k++) {
@@ -276,7 +260,7 @@ bool computeWindowDcor(TrsFile* file,
                 for (int64_t k = 0; k < n; k++) mat[static_cast<size_t>(k * len + s)] *= inv;
             }
         }
-        const DistanceSums ds = distanceSumsRows(mat.data(), n, len, c.cls.data(), computeThreads());
+        const DistanceSums ds = distanceSumsRows(mat.data(), n, len, c.cls.data(), workerThreads());
         out.z.push_back(dcorZ(ds));
         out.r2.push_back(dcorSquared(ds));
         out.n0.push_back(c.n0);

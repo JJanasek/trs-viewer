@@ -61,10 +61,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     // The active tab as it is when the dialog opens.
     const TraceSource at_open = ws.activeTraces();
     const std::vector<Pattern> open_pats = ws.activePatterns();
-    if (!at_open.file) {
-        QMessageBox::information(win, "T-test", "No file loaded.");
-        return;
-    }
+    if (!requireFile(at_open.file, win, "T-test")) return;
     // Held for the whole dialog: h stays valid even if the tab is closed
     // while the range is being drawn (see the exec() loop below).
     const std::shared_ptr<TrsFile> run_file = at_open.file;
@@ -86,16 +83,11 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     QDialog cfg(win);
     cfg.setWindowTitle("Welch t-test — configuration");
     auto* fl        = new QFormLayout(&cfg);
-    auto* sp_first  = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count  = new QSpinBox; sp_count->setRange(2, n_total); sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0, (int)h.num_samples - 1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples); sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:", sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
+    const RangeFields range = addRangeFields(fl, h, 2);
+    QSpinBox* sp_first = range.first;
+    QSpinBox* sp_count = range.count;
+    QSpinBox* sp_s_first = range.s_first;
+    QSpinBox* sp_s_count = range.s_count;
 
     // "Draw on plot": drag the sample range on the main plot (raw samples,
     // the same units as the spin boxes). The dialog is modal, so the button
@@ -581,11 +573,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     if (grp_pat)
         QObject::connect(grp_pat, &QGroupBox::toggled, &cfg, [=]() { syncBivariate(cmb_order->currentIndex()); });
 
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run t-test");
-    fl->addRow(cfg_bb);
-    QObject::connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    QObject::connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
+    addOkCancel(fl, &cfg, "Run t-test");
     mem.restore();
     syncBivariate(cmb_order->currentIndex());
     // Every bit: 1st order on the sample range, none of the other options.
@@ -1300,15 +1288,6 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
         .arg(topt.order == 2 ? QString(" 2nd order") : QString())
         .arg(topt.order == 2 && topt.integrate > 1 ? QString(" (window %1)").arg(topt.integrate) : QString())
         .arg(topt.sanity_split ? QString(" · SANITY SPLIT") : QString());
-    auto progressFor = [](QProgressDialog& prog) {
-        return [&prog](int64_t done, int64_t total) {
-            prog.setMaximum(static_cast<int>(std::min<int64_t>(total, INT32_MAX)));
-            prog.setValue(static_cast<int>(std::min<int64_t>(done, INT32_MAX)));
-            QApplication::processEvents();
-            return !prog.wasCanceled();
-        };
-    };
-
     if (step.ttest_use_patterns) {
         std::vector<Pattern> pats;
         for (const auto& p : run_pats) if (p.res.aligned) pats.push_back(p);
@@ -1317,18 +1296,16 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
         std::vector<std::vector<float>> ts(pats.size()), t1s(pats.size());
         std::vector<int64_t> n0s(pats.size()), n1s(pats.size());
         QStringList warns;
-        QProgressDialog prog("T-test on patterns…", "Cancel", 0, 100, msg_parent);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(400);
+        ModalProgress prog(msg_parent, "T-test on patterns…");
         for (size_t k = 0; k < pats.size(); k++) {
             const auto& p = pats[k];
-            prog.setLabelText(QString("Pattern %1 of %2 (%3)…").arg(k + 1).arg(pats.size())
+            prog.dialog().setLabelText(QString("Pattern %1 of %2 (%3)…").arg(k + 1).arg(pats.size())
                                   .arg(QString::fromStdString(p.def.name)));
             QString w;
             if (!computeTTest(at_run.file.get(), at_run.pipeline, eff_first, eff_count,
                               p.def.raw_start, p.def.raw_end - p.def.raw_start, group_by,
                               p.res.shifts, p.res.first_trace, 0, h.num_samples,
-                              step.ttest_abs, topt, progressFor(prog),
+                              step.ttest_abs, topt, prog.fn(),
                               accs[k], ts[k], n0s[k], n1s[k], w, err, nullptr,
                               show_first ? &t1s[k] : nullptr))
                 return false;
@@ -1356,19 +1333,13 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
     const int64_t prompt_ns = (step.ttest_n_samples == 0)
         ? (h.num_samples - step.ttest_first_sample)
         : std::min<int64_t>(step.ttest_n_samples, h.num_samples - step.ttest_first_sample);
-#ifdef _OPENMP
-    const int prompt_threads = std::clamp(omp_get_max_threads(), 1, 8);
-#else
-    const int prompt_threads = 1;
-#endif
+    const int prompt_threads = workerThreads(kTTestMaxThreads);
     if (!confirmTTestMemory(msg_parent, at_run.pipeline, prompt_ns, prompt_threads, topt.order)) {
         err = "Cancelled.";
         return false;
     }
 
-    QProgressDialog prog("Accumulating traces…", "Cancel", 0, eff_count, msg_parent);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
+    ModalProgress prog(msg_parent, "Accumulating traces…");
 
     std::shared_ptr<TTestAccumulator> acc_ptr;
     std::vector<float> tstat, tstat1;
@@ -1377,11 +1348,10 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
     if (!computeTTest(at_run.file.get(), at_run.pipeline,
                       eff_first, eff_count, step.ttest_first_sample, step.ttest_n_samples,
                       group_by, use_shifts, shifts_first_trace, read_lo, read_hi,
-                      step.ttest_abs, topt, progressFor(prog),
+                      step.ttest_abs, topt, prog.fn(),
                       acc_ptr, tstat, n0, n1, warn, err, nullptr,
                       show_first ? &tstat1 : nullptr))
         return false;
-    prog.setValue(prog.maximum());
     if (!warn.isEmpty()) QMessageBox::warning(msg_parent, "T-test", warn);
 
     const QString title = (topt.order == 1 && !topt.sanity_split && group_note.isEmpty()) ? QString()

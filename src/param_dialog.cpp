@@ -1,4 +1,5 @@
 #include "param_dialog.h"
+#include "gui_common.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -83,10 +84,7 @@ bool editParams(QWidget* parent, const QString& title, const QString& intro,
         fl->addRow(lbl, w);
     }
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    fl->addRow(bb);
-    QObject::connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-    QObject::connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    addOkCancel(fl, &d);
     // Modal, like the built-in stages' own parameter dialogs: the stage goes
     // into the tab that was active when Add was clicked.
     if (d.exec() != QDialog::Accepted) return false;

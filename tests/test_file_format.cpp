@@ -317,3 +317,22 @@ TEST(BuiltinFormats, ACancelledExportLeavesNoFile) {
     EXPECT_FALSE(exportAs("npy", dir.filePath("empty.npy"), src, range, shrink, err));
     EXPECT_FALSE(QFile::exists(dir.filePath("empty.npy")));
 }
+
+// A result matrix (the t-test curve, the cross-correlation) as a TRS file.
+TEST(BuiltinFormats, AMatrixSavesAsTrsAndOpensAgain) {
+    QTemporaryDir dir;
+    const std::vector<float> m = {1.5f, -2.f, 3.f, 4.25f, 0.f, -6.f};
+    const QString path = dir.filePath("m.trs");
+    QString err;
+    ASSERT_TRUE(saveTrsMatrix(path, m.data(), 2, 3, err)) << err.toStdString();
+    TrsFile f;
+    std::string e;
+    ASSERT_TRUE(f.open(path.toStdString(), e)) << e;
+    EXPECT_EQ(f.header().num_traces, 2);
+    EXPECT_EQ(f.header().num_samples, 3);
+    EXPECT_EQ(f.header().sample_type, SampleType::FLOAT32);
+    std::vector<float> row(3);
+    ASSERT_GT(f.readSamples(1, 0, 3, row.data()), 0);
+    EXPECT_EQ(row, (std::vector<float>{4.25f, 0.f, -6.f}));
+    EXPECT_FALSE(saveTrsMatrix(dir.filePath("no/dir/m.trs"), m.data(), 2, 3, err));
+}

@@ -32,10 +32,7 @@ namespace {
 void runSpectralLeakage(Workspace& ws) {
     QWidget* const win = ws.window();
     TraceSource src = ws.activeTraces();
-    if (!src.file) {
-        QMessageBox::information(win, "Leakage vs Frequency", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src.file, win, "Leakage vs Frequency")) return;
     // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
     const std::shared_ptr<TrsFile> run_file = src.file;
     const TrsHeader& h = run_file->header();
@@ -46,7 +43,6 @@ void runSpectralLeakage(Workspace& ws) {
         return;
     }
 
-    const int n_total = h.num_traces;
     QDialog cfg(win);
     cfg.setWindowTitle("Leakage vs Frequency — configuration");
     auto* fl = new QFormLayout(&cfg);
@@ -60,19 +56,11 @@ void runSpectralLeakage(Workspace& ws) {
     blurb->setWordWrap(true);
     fl->addRow(blurb);
 
-    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1));
-    auto* sp_count = new QSpinBox; sp_count->setRange(2, n_total); sp_count->setValue(n_total);
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:", sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-
-    auto* sp_s_first = new QSpinBox;
-    sp_s_first->setRange(0, std::max(0, static_cast<int>(h.num_samples) - 1));
-    auto* sp_s_count = new QSpinBox;
-    sp_s_count->setRange(0, static_cast<int>(h.num_samples));
-    sp_s_count->setSpecialValueText("All");
-    fl->addRow("First sample:", sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
+    const RangeFields range = addRangeFields(fl, h, 2);
+    QSpinBox* sp_first = range.first;
+    QSpinBox* sp_count = range.count;
+    QSpinBox* sp_s_first = range.s_first;
+    QSpinBox* sp_s_count = range.s_count;
 
     const bool have_param = h.param_map.count("ttest") > 0;
     auto* picker = new GroupPicker(run_file);
@@ -137,11 +125,7 @@ void runSpectralLeakage(Workspace& ws) {
     mem.bind(sp_ov, "overlap");
     mem.bind(cmb_fn, "window_fn");
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Run");
-    fl->addRow(bb);
-    QObject::connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    QObject::connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
+    addOkCancel(fl, &cfg, "Run");
     mem.restore();
     // A job finishing while the dialog is open can make its result tab the
     // active one: carry on with the file the dialog was opened for.

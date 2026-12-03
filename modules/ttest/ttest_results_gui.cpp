@@ -5,6 +5,7 @@
 #include "chain.h"
 #include "dcor.h"
 #include "figure_dialog.h"
+#include "file_format.h"
 #include "gui_common.h"
 #include "heatmap_widget.h"
 #include "heatmap_window.h"
@@ -512,20 +513,11 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
                                                     recentDir("trs"), "TRS files (*.trs)");
         if (path.isEmpty()) return;
         updateRecentDir("trs", path);
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) { QMessageBox::critical(win, "Export failed", "Cannot create file."); return; }
-        int32_t ns = static_cast<int32_t>(current_ptr->size());
-        auto wle32 = [&](int32_t v) {
-            uint8_t b[4] = {uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};
-            std::fwrite(b, 1, 4, fp);
-        };
-        auto wtlv = [&](uint8_t tag, uint8_t len) { std::fputc(tag,fp); std::fputc(len,fp); };
-        wtlv(0x41, 4); wle32(1);
-        wtlv(0x42, 4); wle32(ns);
-        wtlv(0x43, 1); std::fputc(0x14, fp);
-        std::fputc(0x5F, fp); std::fputc(0x00, fp);
-        std::fwrite(current_ptr->data(), sizeof(float), static_cast<size_t>(ns), fp);
-        std::fclose(fp);
+        QString err;
+        if (!saveTrsMatrix(path, current_ptr->data(), 1, static_cast<int64_t>(current_ptr->size()), err)) {
+            QMessageBox::critical(win, "Export failed", err);
+            return;
+        }
         QMessageBox::information(win, "Export complete", "Saved: " + path);
     });
 

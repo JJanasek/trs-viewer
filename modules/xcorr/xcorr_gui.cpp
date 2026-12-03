@@ -5,6 +5,7 @@
 #include "align.h"
 #include "analysis_registry.h"
 #include "figure_dialog.h"
+#include "file_format.h"
 #include "gui_common.h"
 #include "heatmap_widget.h"
 #include "heatmap_window.h"
@@ -49,10 +50,7 @@ void runXCorr(Workspace& ws) {
     QWidget* const win = ws.window();
     // The active tab as it is while the dialog is built.
     const TraceSource src = ws.activeTraces();
-    if (!src.file) {
-        QMessageBox::information(win, "Cross-Correlation", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src.file, win, "Cross-Correlation")) return;
     // A non-modal dialog: by the time a button here is pressed another tab
     // may be active. Its actions go back to this file first (returnToFile).
     const std::shared_ptr<TrsFile> dlg_file = src.file;
@@ -793,24 +791,11 @@ void runXCorr(Workspace& ws) {
         if (path.isEmpty()) return;
         updateRecentDir("trs", path);
 
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) {
-            QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + path);
+        QString err;
+        if (!saveTrsMatrix(path, result_ptr->matrix.data(), rows, cols, err)) {
+            QMessageBox::critical(dlg, "Export failed", err);
             return;
         }
-        // Write TRS header
-        auto wle32 = [&](int32_t v) {
-            uint8_t b[4] = { uint8_t(v), uint8_t(v>>8), uint8_t(v>>16), uint8_t(v>>24) };
-            std::fwrite(b, 1, 4, fp);
-        };
-        std::fputc(0x41, fp); std::fputc(4, fp); wle32(rows);  // NUMBER_TRACES
-        std::fputc(0x42, fp); std::fputc(4, fp); wle32(cols);  // NUMBER_SAMPLES
-        std::fputc(0x43, fp); std::fputc(1, fp); std::fputc(0x14, fp); // SAMPLE_CODING: float32
-        std::fputc(0x5F, fp); std::fputc(0, fp);               // TRACE_BLOCK
-        // Write trace data (each row of the matrix is one trace)
-        std::fwrite(result_ptr->matrix.data(), sizeof(float),
-                    static_cast<size_t>(rows) * static_cast<size_t>(cols), fp);
-        std::fclose(fp);
         QMessageBox::information(dlg, "Saved", "Saved: " + path);
     });
 

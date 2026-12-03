@@ -6,19 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace {
-
-int scanThreads() {
-#ifdef _OPENMP
-    return std::clamp(omp_get_max_threads(), 1, kTTestMaxThreads);
-#else
-    return 1;
-#endif
-}
 
 // One block's raw memory per processed sample: every trace's value, and each
 // loader thread's raw read.
@@ -96,7 +85,7 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
     }
     if (keep_curves) out.t.assign(static_cast<size_t>(M) * static_cast<size_t>(L), 0.0f);
 
-    const int threads = scanThreads();
+    const int threads = workerThreads(kTTestMaxThreads);
     const int64_t bit_batch = std::max<int64_t>(threads, 8);   // between cancel checks
     const int64_t per_block = N + M;
     const int64_t total = n_blocks * per_block;
@@ -148,10 +137,7 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
                         const double s0 = sum_all[static_cast<size_t>(s)] - s1;
                         const double q1 = sq1[static_cast<size_t>(s)];
                         const double q0 = sq_all[static_cast<size_t>(s)] - q1;
-                        const double var1 = std::max(0.0, (q1 - s1 * s1 / n1) / (n1 - 1));
-                        const double var0 = std::max(0.0, (q0 - s0 * s0 / n0) / (n0 - 1));
-                        const double denom = std::sqrt(var0 / n0 + var1 / n1);
-                        const float t = denom > 0.0 ? static_cast<float>((s0 / n0 - s1 / n1) / denom) : 0.0f;
+                        const float t = welchT(s0, q0, s1, q1, n0, n1);
                         if (curve) curve[s] = t;
                         if (std::fabs(t) > std::fabs(peak)) {
                             peak = t;

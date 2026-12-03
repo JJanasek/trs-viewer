@@ -267,11 +267,7 @@ bool alignByXCorr(
     // one cloned pipeline per worker thread, since a shared transform
     // instance (e.g. STFT, which caches its FFT plan) isn't safe to call
     // apply() on concurrently. Capped at 8 threads to keep memory bounded.
-#ifdef _OPENMP
-    const int n_threads = std::clamp(omp_get_max_threads(), 1, 8);
-#else
-    const int n_threads = 1;
-#endif
+    const int n_threads = workerThreads(8);
     std::vector<std::vector<std::shared_ptr<ITransform>>> thread_pipelines(
         static_cast<size_t>(n_threads));
     for (auto& tp : thread_pipelines)

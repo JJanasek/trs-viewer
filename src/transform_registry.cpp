@@ -151,23 +151,6 @@ TransformRegistry& TransformRegistry::instance() {
     return r;
 }
 
-bool TransformRegistry::add(TransformInfo info) {
-    if (info.id.isEmpty() || !info.make || find(info.id)) {
-        std::fprintf(stderr, "transform registry: \"%s\" not registered (%s)\n",
-                     qPrintable(info.id),
-                     info.id.isEmpty() ? "no id" : !info.make ? "no make()" : "id already taken");
-        return false;
-    }
-    infos_.push_back(std::move(info));
-    return true;
-}
-
-const TransformInfo* TransformRegistry::find(const QString& id) const {
-    for (const TransformInfo& i : infos_)
-        if (i.id == id) return &i;
-    return nullptr;
-}
-
 const TransformInfo* TransformRegistry::findForStage(const QString& stage_name) const {
     for (const TransformInfo& i : infos_) {
         if (i.matches) {
@@ -184,10 +167,6 @@ std::shared_ptr<ITransform> TransformRegistry::make(const QString& id, const Par
     const TransformInfo* i = find(id);
     if (!i) return nullptr;
     return i->make(i->params.empty() ? params : normalizedParams(i->params, params));
-}
-
-RegisterTransform::RegisterTransform(TransformInfo info) {
-    TransformRegistry::instance().add(std::move(info));
 }
 
 QString pipelineConfig(const std::vector<std::shared_ptr<ITransform>>& pipeline) {

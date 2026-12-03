@@ -14,9 +14,12 @@
 #include "ttest.h"
 
 #include <QAbstractButton>
+#include <QApplication>
 #include <QByteArray>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileInfo>
@@ -25,6 +28,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPointer>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSettings>
@@ -352,6 +356,54 @@ inline std::vector<std::shared_ptr<ITransform>> clonePipeline(
 }
 
 
+// A modal progress dialog for work done on the GUI thread. fn() is the
+// progress callback the core functions take: (done, total), false to cancel.
+// A Cancel is kept even when it arrives on the last step.
+class ModalProgress {
+public:
+    ModalProgress(QWidget* parent, const QString& label, int min_ms = 400,
+                  const QString& cancel_text = "Cancel")
+        : dlg_(label, cancel_text, 0, 1, parent) {
+        dlg_.setWindowModality(Qt::WindowModal);
+        dlg_.setMinimumDuration(min_ms);
+        dlg_.setAutoReset(false);
+    }
+    bool report(int64_t done, int64_t total) {
+        dlg_.setMaximum(static_cast<int>(std::clamp<int64_t>(total, 1, INT32_MAX)));
+        dlg_.setValue(static_cast<int>(std::clamp<int64_t>(done, 0, INT32_MAX)));
+        QApplication::processEvents();
+        cancelled_ |= dlg_.wasCanceled();
+        if (done >= total) dlg_.reset();   // finished: hide it
+        return !cancelled_;
+    }
+    auto fn() { return [this](auto done, auto total) { return report(done, total); }; }
+    bool cancelled() const { return cancelled_; }
+    QProgressDialog& dialog() { return dlg_; }
+
+private:
+    QProgressDialog dlg_;
+    bool cancelled_ = false;
+};
+
+// False, after telling the user, when no trace file is open: the first
+// check of every analysis dialog.
+inline bool requireFile(const std::shared_ptr<TrsFile>& file, QWidget* parent, const QString& title) {
+    if (file) return true;
+    QMessageBox::information(parent, title, "No file loaded.");
+    return false;
+}
+
+// OK and Cancel at the foot of a form dialog, accepting or rejecting `d`;
+// ok_text renames OK ("Run SNR").
+inline QDialogButtonBox* addOkCancel(QFormLayout* fl, QDialog* d, const QString& ok_text = {}) {
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    if (!ok_text.isEmpty()) bb->button(QDialogButtonBox::Ok)->setText(ok_text);
+    fl->addRow(bb);
+    QObject::connect(bb, &QDialogButtonBox::accepted, d, &QDialog::accept);
+    QObject::connect(bb, &QDialogButtonBox::rejected, d, &QDialog::reject);
+    return bb;
+}
+
 // Adds a small "Select All Traces" button after First trace/Count in `fl`,
 // wired to set sp_first to 0 and sp_count to n_total in one click — so
 // picking "every trace" doesn't mean typing the exact count by hand. Safe
@@ -368,6 +420,39 @@ inline void addSelectAllTracesButton(QFormLayout* fl, QSpinBox* sp_first,
             sp_count->setValue(n_total);
         });
     fl->addRow(btn_all);
+}
+
+// The trace range rows of an analysis dialog: "First trace:", "Count:" (at
+// least min_count, all traces to start with), Select All, and with samples the
+// sample window, "First sample:" and "Sample count (0=all):" (0: to the end).
+struct RangeFields {
+    QSpinBox* first = nullptr;
+    QSpinBox* count = nullptr;
+    QSpinBox* s_first = nullptr;
+    QSpinBox* s_count = nullptr;
+};
+inline RangeFields addRangeFields(QFormLayout* fl, const TrsHeader& h, int min_count, bool samples = true) {
+    RangeFields r;
+    const int n = h.num_traces;
+    const int ns = static_cast<int>(std::min<int64_t>(h.num_samples, INT32_MAX));
+    r.first = new QSpinBox;
+    r.first->setRange(0, std::max(0, n - 1));
+    r.count = new QSpinBox;
+    r.count->setRange(std::min(min_count, std::max(1, n)), std::max(1, n));
+    r.count->setValue(n);
+    fl->addRow("First trace:", r.first);
+    fl->addRow("Count:", r.count);
+    addSelectAllTracesButton(fl, r.first, r.count, n);
+    if (samples) {
+        r.s_first = new QSpinBox;
+        r.s_first->setRange(0, std::max(0, ns - 1));
+        r.s_count = new QSpinBox;
+        r.s_count->setRange(0, ns);
+        r.s_count->setSpecialValueText("All");
+        fl->addRow("First sample:", r.s_first);
+        fl->addRow("Sample count (0=all):", r.s_count);
+    }
+    return r;
 }
 
 // Adds the "Alignment" group to an analysis dialog: an "Apply last alignment

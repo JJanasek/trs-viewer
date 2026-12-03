@@ -374,10 +374,7 @@ void runFft(Workspace& ws) {
     // One snapshot of the file for the dialog's controls (each activeTraces()
     // copies the pipeline and the alignment).
     const TraceSource src0 = wsp->activeTraces();
-    if (!src0.file) {
-        QMessageBox::information(win, "FFT", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src0.file, win, "FFT")) return;
     // A non-modal dialog: by the time a button here is pressed another tab
     // may be active. Its actions go back to this file first (returnToFile).
     const std::shared_ptr<TrsFile> dlg_file = src0.file;
@@ -398,17 +395,11 @@ void runFft(Workspace& ws) {
     cfg->setWindowTitle("FFT Spectrum — configuration");
     auto* fl = new QFormLayout(cfg);
 
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(1, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",          sp_first);
-    fl->addRow("Count:",                sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",         sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
+    const RangeFields range = addRangeFields(fl, h, 1);
+    QSpinBox* sp_first = range.first;
+    QSpinBox* sp_count = range.count;
+    QSpinBox* sp_s_first = range.s_first;
+    QSpinBox* sp_s_count = range.s_count;
 
     // "Draw on plot" — same crop-select convenience Align Traces' reference
     // region uses: drag a region on the main plot instead of typing sample

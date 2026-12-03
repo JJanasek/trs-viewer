@@ -10,6 +10,10 @@
 
 #include "dsp.h"   // windows, the FFT, NCC: one implementation each
 
+// Threads for a parallel loop: OpenMP's limit, at least 1 and at most cap
+// (1 without OpenMP).
+int workerThreads(int cap = 1 << 30);
+
 // ---------------------------------------------------------------------------
 // Base interface for all signal transforms.
 // Transforms operate in-place on a float32 buffer.
@@ -294,7 +298,7 @@ private:
 // ---------------------------------------------------------------------------
 class FFTMagnitudeTransform : public ITransform {
 public:
-    enum class Window { Rectangular, Hann, Hamming, Blackman };
+    using Window = WindowKind;   // dsp.h
 
     explicit FFTMagnitudeTransform(Window win = Window::Hann) : window_(win) {}
 
@@ -374,6 +378,19 @@ private:
 //   Bandpass/Notch: Q sets how narrow the passband/notch is — bandwidth
 //     (in octaves) ~ cutoff/Q, so higher Q = narrower.
 // ---------------------------------------------------------------------------
+// One second-order section, normalised so a0 == 1.
+struct BiquadCoeffs {
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+    // One sample through the section (Direct Form II Transposed), with its
+    // two delay registers.
+    double step(double x, double& z1, double& z2) const {
+        const double y = b0 * x + z1;
+        z1 = b1 * x + z2 - a1 * y;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+
 class BiquadFilterTransform : public ITransform {
 public:
     enum class FilterType { Lowpass, Highpass, Bandpass, Notch };
@@ -429,11 +446,9 @@ private:
 
     bool   zero_phase_ = false;
 
-    // Normalised coefficients (b0,b1,b2,a1,a2; a0 folded to 1) and the two
-    // Direct-Form-II-Transposed delay registers. The delay registers are only
-    // used by the causal path — the zero-phase path is stateless by
-    // construction, since it always sees a whole trace.
-    double b0_ = 1.0, b1_ = 0.0, b2_ = 0.0, a1_ = 0.0, a2_ = 0.0;
+    // The section (designBiquad()) and its delay registers, used by the
+    // causal path only: the zero-phase path always sees a whole trace.
+    BiquadCoeffs c_;
     double z1_ = 0.0, z2_ = 0.0;
 };
 
@@ -455,7 +470,7 @@ private:
 // ---------------------------------------------------------------------------
 class STFTMagnitudeTransform : public ITransform {
 public:
-    enum class Window { Rectangular, Hann, Hamming, Blackman };
+    using Window = WindowKind;   // dsp.h
 
     STFTMagnitudeTransform(int window_size = 256, int hop_size = 128,
                            Window win = Window::Hann)
@@ -629,11 +644,6 @@ private:
 // Biquad cascade machinery, shared by BiquadFilterTransform's zero-phase path
 // and HarmonicNotchTransform.
 // ---------------------------------------------------------------------------
-
-// One second-order section, normalised so a0 == 1.
-struct BiquadCoeffs {
-    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
-};
 
 // RBJ "Audio EQ Cookbook" design; `cutoff` is a fraction of Nyquist, matching
 // BiquadFilterTransform::cutoff().

@@ -13,6 +13,7 @@
 // dialog, background job, result tab.
 // ---------------------------------------------------------------------------
 
+#include "registry.h"
 #include "workspace.h"
 
 #include <QString>
@@ -35,22 +36,18 @@ struct AnalysisInfo {
     std::function<void(Workspace&)> run;
 };
 
-class AnalysisRegistry {
+class AnalysisRegistry : public Registry<AnalysisInfo> {
 public:
     static AnalysisRegistry& instance();
 
     // False (and nothing added) if the id is empty or taken, or there is no run().
-    bool add(AnalysisInfo info);
-
-    const AnalysisInfo* find(const QString& id) const;
-    // In menu order.
-    std::vector<const AnalysisInfo*> sorted() const;
+    bool add(AnalysisInfo info) {
+        const char* problem = info.run ? nullptr : "no run()";
+        return accept(std::move(info), "analysis", problem);
+    }
 
 private:
     AnalysisRegistry() = default;
-    std::vector<AnalysisInfo> infos_;
 };
 
-struct RegisterAnalysis {
-    explicit RegisterAnalysis(AnalysisInfo info);
-};
+using RegisterAnalysis = Registrar<AnalysisRegistry>;

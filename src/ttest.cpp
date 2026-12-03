@@ -7,20 +7,6 @@
 #endif
 
 namespace {
-// Welch t for one sample from its group sums. Shared by compute() and
-// computeMerged() so both give exactly the same result.
-inline float welchT(double s0, double q0, double s1, double q1, double n0, double n1) {
-    double mean0 = s0 / n0;
-    double mean1 = s1 / n1;
-    // Variance using sum-of-squares formula
-    double var0 = (q0 - s0 * mean0) / (n0 - 1.0);
-    double var1 = (q1 - s1 * mean1) / (n1 - 1.0);
-    if (var0 < 0.0) var0 = 0.0;
-    if (var1 < 0.0) var1 = 0.0;
-    double denom = std::sqrt(var0 / n0 + var1 / n1);
-    return (denom > 0.0) ? static_cast<float>((mean0 - mean1) / denom) : 0.0f;
-}
-
 std::string notEnoughTraces(int64_t n0, int64_t n1) {
     return "Need >= 2 traces per group (Group 0: " + std::to_string(n0) +
            ", Group 1: " + std::to_string(n1) + ").";

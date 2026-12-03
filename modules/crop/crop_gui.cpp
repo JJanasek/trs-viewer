@@ -3,6 +3,7 @@
 // those ranges.
 
 #include "analysis_registry.h"
+#include "file_format.h"
 #include "gui_common.h"
 #include "movable_dialog.h"
 #include "plot_widget.h"
@@ -33,10 +34,7 @@ namespace {
 void runCropMerge(Workspace& ws) {
     Workspace* const wsp = &ws;      // by value into the dialog's lambdas
     QWidget* const win = ws.window();
-    if (!wsp->activeTraces().file) {
-        QMessageBox::information(win, "Crop & Merge", "No file loaded.");
-        return;
-    }
+    if (!requireFile(wsp->activeTraces().file, win, "Crop & Merge")) return;
     // A non-modal dialog: by the time a button here is pressed another tab
     // may be active. Its actions go back to this file first (returnToFile).
     const std::shared_ptr<TrsFile> dlg_file = wsp->activeTraces().file;
@@ -252,61 +250,31 @@ void runCropMerge(Workspace& ws) {
             ? static_cast<int>(static_cast<int64_t>(n_src_traces) * static_cast<int64_t>(ranges.size()))
             : n_src_traces;
 
+        // The TRS writer: the source's sample coding and header fields; the
+        // ranges are joined, so the time axis no longer holds.
+        TraceSetShape shape;
+        shape.num_traces  = n_out_traces;
+        shape.num_samples = out_samples;
+        shape.data_length = h.data_length;
+        shape.source      = &h;
+        shape.keeps_sample_positions = false;
+        QString err;
+        auto writer = builtinTraceFormat("trs")->create(path, shape, err);
+        if (!writer) { QMessageBox::critical(dlg, "Export failed", err); return; }
+
         QProgressDialog prog("Exporting traces…", "Cancel", 0, n_src_traces, dlg);
         prog.setWindowModality(Qt::WindowModal);
         prog.setMinimumDuration(400);
+        prog.setAutoReset(false);
 
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) {
-            QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + path);
-            return;
-        }
-
-        // Header helpers
-        auto fputle16 = [&](int16_t v) {
-            uint8_t b[2] = { uint8_t(v & 0xFF), uint8_t((v >> 8) & 0xFF) };
-            std::fwrite(b, 1, 2, fp);
+        std::vector<float> trace(static_cast<size_t>(out_samples));
+        bool cancelled = false, failed = false;
+        // Samples [first, end) of source trace ti at trace[at...]; zero on a failed read.
+        auto readRange = [&](int ti, int64_t first, int64_t end, int64_t at) {
+            float* dst = trace.data() + at;
+            if (src->readSamples(ti, first, end - first, dst) <= 0) std::fill(dst, dst + (end - first), 0.0f);
         };
-        auto fputle32 = [&](int32_t v) {
-            uint8_t b[4] = {uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};
-            std::fwrite(b, 1, 4, fp);
-        };
-        auto tlv = [&](uint8_t tag, uint8_t len) {
-            std::fputc(tag, fp); std::fputc(len, fp);
-        };
-
-        // Write TRS header
-        tlv(0x41, 4); fputle32(n_out_traces);                    // NUMBER_TRACES
-        tlv(0x42, 4); fputle32(static_cast<int32_t>(out_samples)); // NUMBER_SAMPLES
-        tlv(0x43, 1); std::fputc(0x14, fp);                     // float32
-        if (h.data_length > 0) {
-            tlv(0x44, 2); fputle16(h.data_length);              // DATA_LENGTH
-        }
-        std::fputc(0x5F, fp); std::fputc(0x00, fp);             // TRACE_BLOCK
-
-        constexpr int64_t CHUNK = 256 * 1024;
-        std::vector<float> buf(CHUNK);
-        bool cancelled = false;
-
-        // Writes samples [s, end) of source trace ti, zero-filling on a short read.
-        auto writeSampleRange = [&](int ti, int64_t s, int64_t end) {
-            while (s < end) {
-                int64_t chunk = std::min(CHUNK, end - s);
-                int64_t read  = src->readSamples(ti, s, chunk, buf.data());
-                if (read <= 0) {
-                    int64_t remain = end - s;
-                    std::fill(buf.begin(), buf.begin() + remain, 0.0f);
-                    std::fwrite(buf.data(), sizeof(float),
-                                static_cast<size_t>(remain), fp);
-                    break;
-                }
-                std::fwrite(buf.data(), sizeof(float),
-                            static_cast<size_t>(read), fp);
-                s += read;
-            }
-        };
-
-        for (int ti = 0; ti < n_src_traces && !cancelled; ti++) {
+        for (int ti = 0; ti < n_src_traces && !failed; ti++) {
             if (prog.wasCanceled()) { cancelled = true; break; }
             prog.setLabelText(QString("Exporting trace %1 / %2…").arg(ti + 1).arg(n_src_traces));
             prog.setValue(ti);
@@ -314,26 +282,28 @@ void runCropMerge(Workspace& ws) {
 
             std::vector<uint8_t> data;
             if (h.data_length > 0) data = src->readData(ti);
-
+            const uint8_t* dp = data.size() >= static_cast<size_t>(h.data_length) && h.data_length > 0
+                                    ? data.data() : nullptr;
             if (separate) {
-                // One output trace per range: aux data (if any) is repeated
-                // for each range copy, since every output trace needs its own.
+                // One output trace per range, each with the trace's data bytes.
                 for (const auto& r : ranges) {
-                    if (h.data_length > 0) std::fwrite(data.data(), 1, data.size(), fp);
-                    writeSampleRange(ti, r.first, r.second);
+                    readRange(ti, r.first, r.second, 0);
+                    if (!writer->write(trace.data(), dp, err)) { failed = true; break; }
                 }
             } else {
-                // Concatenate each range into one output trace.
-                if (h.data_length > 0) std::fwrite(data.data(), 1, data.size(), fp);
-                for (const auto& r : ranges) writeSampleRange(ti, r.first, r.second);
+                int64_t at = 0;
+                for (const auto& r : ranges) { readRange(ti, r.first, r.second, at); at += r.second - r.first; }
+                failed = !writer->write(trace.data(), dp, err);
             }
         }
-
+        if (cancelled || prog.wasCanceled()) cancelled = true;
+        else if (!failed) failed = !writer->finish(err);
         prog.setValue(n_src_traces);
-        std::fclose(fp);
+        writer.reset();   // not finished: nothing is left behind
 
-        if (cancelled) {
-            QFile::remove(path);
+        if (failed) {
+            QMessageBox::critical(dlg, "Export failed", err);
+        } else if (cancelled) {
             QMessageBox::information(dlg, "Cancelled", "Export was cancelled.");
         } else if (separate) {
             QMessageBox::information(dlg, "Export complete",

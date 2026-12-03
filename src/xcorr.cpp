@@ -14,6 +14,37 @@
 #  include <string>
 #endif
 
+namespace {
+
+// Per-sample mean and variance over the traces, by Welford's online update:
+// no cancellation from E[X²]-E[X]² when the traces carry a large DC offset.
+struct WelfordColumns {
+    std::vector<double> mean, m2;
+    int64_t n = 0;
+    explicit WelfordColumns(int m) : mean(static_cast<size_t>(m), 0.0), m2(static_cast<size_t>(m), 0.0) {}
+    void add(const float* x) {
+        n++;
+        for (size_t j = 0; j < mean.size(); j++) {
+            const double d = x[j] - mean[j];
+            mean[j] += d / static_cast<double>(n);
+            m2[j]   += d * (x[j] - mean[j]);
+        }
+    }
+    // The means, and 1/std (0 where a sample doesn't vary), for normalising.
+    void normalisers(Eigen::VectorXd& m, Eigen::VectorXd& inv_std) const {
+        const auto k = static_cast<Eigen::Index>(mean.size());
+        m.resize(k);
+        inv_std.resize(k);
+        for (Eigen::Index j = 0; j < k; j++) {
+            const double var = m2[static_cast<size_t>(j)] / static_cast<double>(n);
+            m[j] = mean[static_cast<size_t>(j)];
+            inv_std[j] = var > 1e-30 ? 1.0 / std::sqrt(var) : 0.0;
+        }
+    }
+};
+
+}  // namespace
+
 // Returns available system memory in MB, or -1 if unknown.
 static double availableMemMB() {
 #ifdef __linux__
@@ -169,29 +200,19 @@ bool computeXCorr(
     // Phase 1: Welford's online algorithm for per-sample mean and variance.
     // Avoids catastrophic cancellation from E[X²]-E[X]² when DC offset is large.
     // -----------------------------------------------------------------------
-    std::vector<double> wf_mean(static_cast<size_t>(M), 0.0);
-    std::vector<double> wf_M2  (static_cast<size_t>(M), 0.0);
+    WelfordColumns wf(M);
 
     for (int ti = 0; ti < n; ti++) {
         if (progress && !progress(phase_done * n + ti, total_phases * n)) {
             error = "Cancelled."; return false;
         }
         if (!loadTrace(ti, raw.data())) return false;
-        for (int j = 0; j < M; j++) {
-            double x     = static_cast<double>(raw[static_cast<size_t>(j)]);
-            double delta = x - wf_mean[static_cast<size_t>(j)];
-            wf_mean[static_cast<size_t>(j)] += delta / (ti + 1);
-            wf_M2  [static_cast<size_t>(j)] += delta * (x - wf_mean[static_cast<size_t>(j)]);
-        }
+        wf.add(raw.data());
     }
     phase_done++;
 
-    Eigen::VectorXd mean_v(M), inv_std_v(M);
-    for (int j = 0; j < M; j++) {
-        double var   = wf_M2[static_cast<size_t>(j)] / n;
-        mean_v[j]    = wf_mean[static_cast<size_t>(j)];
-        inv_std_v[j] = (var > 1e-30) ? 1.0 / std::sqrt(var) : 0.0;
-    }
+    Eigen::VectorXd mean_v, inv_std_v;
+    wf.normalisers(mean_v, inv_std_v);
 
     // -----------------------------------------------------------------------
     // Phase 2a (Baseline): per-trace rank-1 update.
@@ -419,8 +440,7 @@ bool computeTwoWindowCorr(
     // -----------------------------------------------------------------------
     // Phase 1: Welford's online mean+variance for both windows.
     // -----------------------------------------------------------------------
-    std::vector<double> ref_wf_mean(M_ref,    0.0), ref_wf_M2(M_ref,    0.0);
-    std::vector<double> sea_wf_mean(M_search, 0.0), sea_wf_M2(M_search, 0.0);
+    WelfordColumns ref_wf(M_ref), sea_wf(M_search);
 
     for (int pos = 0; pos < n; pos++) {
         if (progress && !progress(pos, 3 * n)) { error = "Cancelled."; return false; }
@@ -429,36 +449,17 @@ bool computeTwoWindowCorr(
         if (!loadStrided(file, pipeline, kt, ref_first_sample, ref_num_samples, stride,
                          M_ref, work_r, raw_r.data(), error))
             return false;
-        for (int j = 0; j < M_ref; j++) {
-            double x     = static_cast<double>(raw_r[j]);
-            double delta = x - ref_wf_mean[j];
-            ref_wf_mean[j] += delta / (pos + 1);
-            ref_wf_M2  [j] += delta * (x - ref_wf_mean[j]);
-        }
+        ref_wf.add(raw_r.data());
 
         if (!loadStrided(file, pipeline, kt, search_first_sample, search_num_samples, stride,
                          M_search, work_s, raw_s.data(), error))
             return false;
-        for (int j = 0; j < M_search; j++) {
-            double x     = static_cast<double>(raw_s[j]);
-            double delta = x - sea_wf_mean[j];
-            sea_wf_mean[j] += delta / (pos + 1);
-            sea_wf_M2  [j] += delta * (x - sea_wf_mean[j]);
-        }
+        sea_wf.add(raw_s.data());
     }
 
-    Eigen::VectorXd ref_mean(M_ref),    ref_inv_std(M_ref);
-    Eigen::VectorXd sea_mean(M_search), sea_inv_std(M_search);
-    for (int j = 0; j < M_ref; j++) {
-        double var     = ref_wf_M2[j] / n;
-        ref_mean[j]    = ref_wf_mean[j];
-        ref_inv_std[j] = (var > 1e-30) ? 1.0 / std::sqrt(var) : 0.0;
-    }
-    for (int j = 0; j < M_search; j++) {
-        double var     = sea_wf_M2[j] / n;
-        sea_mean[j]    = sea_wf_mean[j];
-        sea_inv_std[j] = (var > 1e-30) ? 1.0 / std::sqrt(var) : 0.0;
-    }
+    Eigen::VectorXd ref_mean, ref_inv_std, sea_mean, sea_inv_std;
+    ref_wf.normalisers(ref_mean, ref_inv_std);
+    sea_wf.normalisers(sea_mean, sea_inv_std);
 
     // -----------------------------------------------------------------------
     // Phase 2: build A_ref (M_ref × n) and A_search (M_search × n) as float.

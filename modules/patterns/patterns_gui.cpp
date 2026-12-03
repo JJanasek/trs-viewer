@@ -515,11 +515,7 @@ void runPatternEditor(Workspace& ws) {
         sp_p->setValue(static_cast<int>(std::max<int64_t>(1, base.raw_end - base.raw_start)));
         f->addRow("Copies to add:", sp_n);
         f->addRow("Period (raw samples):", sp_p);
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        bb->button(QDialogButtonBox::Ok)->setText("Add");
-        f->addRow(bb);
-        QObject::connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-        QObject::connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        addOkCancel(f, &d, "Add");
         if (d.exec() != QDialog::Accepted) return;
         auto& pats = tabPatterns();
         for (int k = 1; k <= sp_n->value(); k++) {

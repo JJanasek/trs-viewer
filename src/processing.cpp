@@ -5,6 +5,18 @@
 #include <complex>
 #include <cstdio>
 #include <stdexcept>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+int workerThreads(int cap) {
+#ifdef _OPENMP
+    return std::clamp(omp_get_max_threads(), 1, std::max(1, cap));
+#else
+    (void)cap;
+    return 1;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // AbsTransform
@@ -143,37 +155,8 @@ std::string BiquadFilterTransform::name() const {
     return buf;
 }
 
-// RBJ "Audio EQ Cookbook" biquad design. w0 = pi * cutoff since cutoff is
-// already a fraction of Nyquist (i.e. w0 = 2*pi*(f0/fs) with f0/fs =
-// cutoff/2). Coefficients normalised by a0 up front so apply() never divides.
 void BiquadFilterTransform::computeCoeffs() {
-    const double w0    = M_PI * static_cast<double>(cutoff_);
-    const double cw     = std::cos(w0);
-    const double sw     = std::sin(w0);
-    const double alpha = sw / (2.0 * static_cast<double>(q_));
-
-    double b0, b1, b2, a0, a1, a2;
-    switch (type_) {
-    case FilterType::Lowpass:
-        b0 = (1.0 - cw) / 2.0; b1 = 1.0 - cw; b2 = (1.0 - cw) / 2.0;
-        a0 = 1.0 + alpha;      a1 = -2.0 * cw; a2 = 1.0 - alpha;
-        break;
-    case FilterType::Highpass:
-        b0 = (1.0 + cw) / 2.0; b1 = -(1.0 + cw); b2 = (1.0 + cw) / 2.0;
-        a0 = 1.0 + alpha;      a1 = -2.0 * cw;   a2 = 1.0 - alpha;
-        break;
-    case FilterType::Bandpass:
-        b0 = sw / 2.0; b1 = 0.0; b2 = -sw / 2.0;
-        a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha;
-        break;
-    case FilterType::Notch:
-    default:
-        b0 = 1.0; b1 = -2.0 * cw; b2 = 1.0;
-        a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha;
-        break;
-    }
-    b0_ = b0 / a0; b1_ = b1 / a0; b2_ = b2 / a0;
-    a1_ = a1 / a0; a2_ = a2 / a0;
+    c_ = designBiquad(type_, cutoff_, q_);
 }
 
 int64_t BiquadFilterTransform::apply(float* buf, int64_t count, int64_t) {
@@ -181,17 +164,10 @@ int64_t BiquadFilterTransform::apply(float* buf, int64_t count, int64_t) {
         // Stateless by construction — a zero-phase pass always sees the whole
         // trace (requiresWholeTrace()), so there is nothing to carry across
         // calls and z1_/z2_ stay untouched.
-        const std::vector<BiquadCoeffs> one{ BiquadCoeffs{b0_, b1_, b2_, a1_, a2_} };
-        applyBiquadCascadeZeroPhase(one, buf, count);
+        applyBiquadCascadeZeroPhase({c_}, buf, count);
         return count;
     }
-    for (int64_t i = 0; i < count; i++) {
-        double x = static_cast<double>(buf[i]);
-        double y = b0_ * x + z1_;
-        z1_ = b1_ * x + z2_ - a1_ * y;
-        z2_ = b2_ * x - a2_ * y;
-        buf[i] = static_cast<float>(y);
-    }
+    for (int64_t i = 0; i < count; i++) buf[i] = static_cast<float>(c_.step(buf[i], z1_, z2_));
     return count;
 }
 
@@ -303,7 +279,7 @@ int64_t StrideResampleTransform::apply(float* buf, int64_t count, int64_t) {
 // ---------------------------------------------------------------------------
 
 std::string FFTMagnitudeTransform::name() const {
-    return std::string("FFT Magnitude (") + windowName(static_cast<WindowKind>(window_)) + ")";
+    return std::string("FFT Magnitude (") + windowName(window_) + ")";
 }
 
 int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
@@ -313,7 +289,7 @@ int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
     const int64_t out_n = N / 2 + 1;
 
     if (window_cache_size_ != N || window_cache_type_ != window_) {
-        window_cache_ = windowCoeffs(static_cast<WindowKind>(window_), N);
+        window_cache_ = windowCoeffs(window_, N);
         window_cache_size_ = N;
         window_cache_type_ = window_;
     }
@@ -336,7 +312,7 @@ int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
 std::string STFTMagnitudeTransform::name() const {
     return std::string("STFT Magnitude (W=") + std::to_string(window_size_)
          + ", H=" + std::to_string(hop_size_)
-         + ", " + windowName(static_cast<WindowKind>(window_)) + ")";
+         + ", " + windowName(window_) + ")";
 }
 
 int64_t STFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
@@ -348,7 +324,7 @@ int64_t STFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
     const int64_t out_n       = num_windows * bins;
 
     if (window_cache_size_ != W || window_cache_type_ != window_) {
-        window_cache_ = windowCoeffs(static_cast<WindowKind>(window_), W);
+        window_cache_ = windowCoeffs(window_, W);
         window_cache_size_ = static_cast<int>(W);
         window_cache_type_ = window_;
     }
@@ -593,13 +569,7 @@ void cascadePassSteadyStart(const std::vector<BiquadCoeffs>& sections,
     for (const auto& c : sections) {
         double z1, z2;
         biquadSteadyState(c, data[0], z1, z2);
-        for (int64_t i = 0; i < n; ++i) {
-            const double x = data[i];
-            const double y = c.b0 * x + z1;
-            z1 = c.b1 * x + z2 - c.a1 * y;
-            z2 = c.b2 * x - c.a2 * y;
-            data[i] = y;
-        }
+        for (int64_t i = 0; i < n; ++i) data[i] = c.step(data[i], z1, z2);
     }
 }
 
@@ -689,13 +659,7 @@ int64_t HarmonicNotchTransform::apply(float* buf, int64_t count, int64_t) {
     for (size_t si = 0; si < sections_.size(); ++si) {
         const BiquadCoeffs& c = sections_[si];
         double z1 = z1_[si], z2 = z2_[si];
-        for (int64_t i = 0; i < count; ++i) {
-            const double x = static_cast<double>(buf[i]);
-            const double y = c.b0 * x + z1;
-            z1 = c.b1 * x + z2 - c.a1 * y;
-            z2 = c.b2 * x - c.a2 * y;
-            buf[i] = static_cast<float>(y);
-        }
+        for (int64_t i = 0; i < count; ++i) buf[i] = static_cast<float>(c.step(buf[i], z1, z2));
         z1_[si] = z1;
         z2_[si] = z2;
     }

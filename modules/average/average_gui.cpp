@@ -29,10 +29,7 @@ namespace {
 void runAverage(Workspace& ws) {
     QWidget* const win = ws.window();
     TraceSource src = ws.activeTraces();
-    if (!src.file) {
-        QMessageBox::information(win, "Average Trace", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src.file, win, "Average Trace")) return;
     // Held on its own: src is read again after the dialog.
     const std::shared_ptr<TrsFile> run_file = src.file;
     const TrsHeader& h = run_file->header();
@@ -41,16 +38,11 @@ void runAverage(Workspace& ws) {
     QDialog cfg(win);
     cfg.setWindowTitle("Average Trace");
     auto* fl = new QFormLayout(&cfg);
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1));
-    auto* sp_count   = new QSpinBox; sp_count->setRange(1, std::max(1, n_total)); sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0, h.num_samples - 1));
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, h.num_samples);
-    sp_s_count->setSpecialValueText("All");
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:", sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:", sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
+    const RangeFields range = addRangeFields(fl, h, 1);
+    QSpinBox* sp_first = range.first;
+    QSpinBox* sp_count = range.count;
+    QSpinBox* sp_s_first = range.s_first;
+    QSpinBox* sp_s_count = range.s_count;
 
     // Alignment: the stored shifts (one tile's, when tiled), as in the t-test.
     const bool has_alignment = src.alignment.present();
@@ -102,11 +94,7 @@ void runAverage(Workspace& ws) {
     }
     QObject::connect(cmb_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, syncMode);
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Run Average");
-    fl->addRow(bb);
-    QObject::connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    QObject::connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
+    addOkCancel(fl, &cfg, "Run Average");
     mem.restore();
     if (h.data_length <= 0) cmb_mode->setCurrentIndex(0);
     syncMode();

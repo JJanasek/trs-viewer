@@ -76,20 +76,12 @@ bool runAverageStep(Workspace& ws, const QJsonObject& params, QWidget* parent, Q
         }
     }
 
-    QProgressDialog prog("Averaging traces…", "Cancel", 0, 100, parent);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(300);
+    ModalProgress prog(parent, "Averaging traces…", 300);
     MeanTraceResult r;
     QString warn;
     const bool ok = computeMeanTraces(src.file.get(), src.pipeline, first, count, 0, 0, GroupBy(),
                                       shifts, src.alignment.first_trace, read_lo, read_hi,
-                                      [&prog](int64_t done, int64_t total) {
-                                          prog.setValue(total > 0 ? static_cast<int>(100 * done / total) : 0);
-                                          QApplication::processEvents();
-                                          return !prog.wasCanceled();
-                                      },
-                                      r, warn, err);
-    prog.close();
+                                      prog.fn(), r, warn, err);
     if (!ok) {
         if (err.isEmpty()) err = "Cancelled.";
         return false;

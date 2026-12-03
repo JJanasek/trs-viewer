@@ -166,19 +166,10 @@ void runCpa(Workspace& ws, const CpaRun& run) {
         return;
     auto leakages = std::make_shared<std::vector<float>>();
     {
-        QProgressDialog prog("Evaluating the leakage model…", "Cancel", 0, n_hypotheses, win);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(300);
+        ModalProgress prog(win, "Evaluating the leakage model…", 300);
         std::string err;
         const bool ok = evaluateCpaLeakages(run.file.get(), first_trace, traces, n_hypotheses,
-                                            leakage_fn, *leakages,
-                                            [&](int32_t done, int32_t total) {
-                                                prog.setMaximum(total);
-                                                prog.setValue(done);
-                                                QApplication::processEvents();
-                                                return !prog.wasCanceled();
-                                            },
-                                            err);
+                                            leakage_fn, *leakages, prog.fn(), err);
         if (!ok) {
             if (!err.empty()) QMessageBox::critical(win, "CPA failed", QString::fromStdString(err));
             return;
@@ -468,10 +459,7 @@ void runCpaDialog(Workspace& ws) {
     QWidget* const win = ws.window();
     // The active tab as it is while the dialog is built.
     const TraceSource src = ws.activeTraces();
-    if (!src.file) {
-        QMessageBox::information(win, "CPA", "No file loaded.");
-        return;
-    }
+    if (!requireFile(src.file, win, "CPA")) return;
     const TrsHeader& h = src.file->header();
     if (h.data_length <= 0) {
         QMessageBox::warning(win, "CPA",

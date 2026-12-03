@@ -18,6 +18,7 @@
 // so it needs no locking.
 // ---------------------------------------------------------------------------
 
+#include "registry.h"
 #include "processing.h"
 
 #include <QJsonObject>
@@ -120,19 +121,19 @@ struct TransformInfo {
     QString shortName() const { return short_name.isEmpty() ? name : short_name; }
 };
 
-class TransformRegistry {
+// all() is in registration order: the built-in stages first, then the modules'.
+class TransformRegistry : public Registry<TransformInfo> {
 public:
     // The one registry, with the built-in stages already in it.
     static TransformRegistry& instance();
 
     // False (and nothing added) if the id is empty or already taken, or there
     // is no make().
-    bool add(TransformInfo info);
+    bool add(TransformInfo info) {
+        const char* problem = info.make ? nullptr : "no make()";
+        return accept(std::move(info), "transform", problem);
+    }
 
-    // In registration order: the built-in stages first, then the modules'.
-    const std::vector<TransformInfo>& all() const { return infos_; }
-
-    const TransformInfo* find(const QString& id) const;
     // For a stage already in a pipeline, from its ITransform::name().
     const TransformInfo* findForStage(const QString& stage_name) const;
 
@@ -141,7 +142,6 @@ public:
 
 private:
     TransformRegistry() = default;
-    std::vector<TransformInfo> infos_;
 };
 
 // Every stage with all its settings (its registry Params where it has them,
@@ -149,9 +149,7 @@ private:
 QString pipelineConfig(const std::vector<std::shared_ptr<ITransform>>& pipeline);
 
 // Registers a transform from a file-level static (see the top of this file).
-struct RegisterTransform {
-    explicit RegisterTransform(TransformInfo info);
-};
+using RegisterTransform = Registrar<TransformRegistry>;
 
 // The built-in stages (src/transforms_builtin.cpp). Called by instance().
 void registerBuiltinTransforms(TransformRegistry& r);
