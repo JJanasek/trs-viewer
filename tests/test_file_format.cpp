@@ -34,6 +34,19 @@ std::vector<float> row(const TrsFile& f, int trace) {
 
 }  // namespace
 
+TEST(FileFormat, RegistryStartsWithTheBuiltInFormats) {
+    const auto& all = FileFormatRegistry::instance().all();
+    ASSERT_GE(all.size(), 4u);
+    const char* ids[] = {"trs", "trslist", "npy", "npz"};
+    for (size_t i = 0; i < 4; i++) {
+        EXPECT_EQ(all[i].id, ids[i]);
+        EXPECT_TRUE(static_cast<bool>(all[i].open)) << ids[i];
+    }
+    EXPECT_FALSE(static_cast<bool>(all[1].create)) << "a trace list is read only";
+    EXPECT_EQ(FileFormatRegistry::instance().forPath("/x/A.NPZ"), &all[3]);
+    EXPECT_TRUE(FileFormatRegistry::instance().openPatterns().contains("*.trslist"));
+}
+
 TEST(FileFormat, RegistryRefusesWhatItCannotUse) {
     auto& reg = FileFormatRegistry::instance();
     FileFormatInfo f;
@@ -172,7 +185,7 @@ bool exportAs(const char* id, const QString& path, TrsFile& src, const TraceExpo
               const std::vector<std::shared_ptr<ITransform>>& pl, QString& err, QString* note = nullptr,
               const std::function<bool(int32_t, int32_t)>& progress = nullptr) {
     int32_t n = 0;
-    return exportTracesWith(*builtinTraceFormat(id), path, &src, range, pl, progress, err, &n, note);
+    return exportTracesWith(*FileFormatRegistry::instance().find(id), path, &src, range, pl, progress, err, &n, note);
 }
 
 }  // namespace
@@ -260,7 +273,7 @@ TEST(BuiltinFormats, TrsIntegerCodingWritesNanAsZero) {
     shape.source = &h;
     const QString path = dir.filePath("nan.trs");
     QString err;
-    auto w = builtinTraceFormat("trs")->create(path, shape, err);
+    auto w = FileFormatRegistry::instance().find("trs")->create(path, shape, err);
     ASSERT_TRUE(w) << err.toStdString();
     const float samples[3] = {4.0f, std::nanf(""), -5.0f};
     ASSERT_TRUE(w->write(samples, nullptr, err)) << err.toStdString();

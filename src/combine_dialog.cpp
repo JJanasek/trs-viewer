@@ -293,8 +293,7 @@ bool showCombineDialog(QWidget* parent, const QStringList& paths, const QString&
         const QString dir = entries.empty() ? browse_dir : QFileInfo(entries.back().path).absolutePath();
         addPaths(movableOpenFileNames(&dlg, "Add trace files", dir,
                                                QString("Trace files (%1);;All files (*)")
-                                                   .arg((QStringList{"*.trs", "*.npy", "*.npz"}
-                                                         + FileFormatRegistry::instance().openPatterns()).join(' '))));
+                                                   .arg(FileFormatRegistry::instance().openPatterns().join(' '))));
     });
     QObject::connect(btn_add_dir, &QPushButton::clicked, &dlg, [&]() {
         const QString dir = entries.empty() ? browse_dir : QFileInfo(entries.back().path).absolutePath();

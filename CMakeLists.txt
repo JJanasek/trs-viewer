@@ -136,6 +136,8 @@ set(SOURCES
     src/heatmap_window.cpp
     inc/heatmap_window.h
     src/result_view.cpp
+    src/transform_editors_gui.cpp
+    src/chain_editor_gui.cpp
     inc/result_view.h
     inc/workspace.h
     src/analysis_registry.cpp

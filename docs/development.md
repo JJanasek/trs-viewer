@@ -25,7 +25,8 @@ trs-viewer/
 │   ├── heatmap_widget.h        # Interactive correlation heatmap
 │   ├── processing.h            # ITransform pipeline
 │   ├── transform_registry.h    # Every pipeline stage, by id (see modules.md)
-│   ├── analysis_registry.h     # Analyses that live in modules, by id
+│   ├── analysis_registry.h     # Menu entries of the modules (Analyze, Process, Load Result)
+│   ├── transform_editor.h      # A stage's own GUI editor, by stage id
 │   ├── workspace.h             # What an analysis sees of the app
 │   ├── gui_common.h            # Shared dialog helpers (DialogMemory, GroupPicker, …)
 │   ├── align.h                 # Trace alignment (xcorr + peak methods)
@@ -39,7 +40,9 @@ trs-viewer/
 │   └── leakage_model.h         # Python leakage model wrapper
 └── src/
     ├── main.cpp
-    ├── mainwindow.cpp          # Main window, dialogs, NPY I/O
+    ├── mainwindow.cpp          # Main window: tabs, menus, open/export, alignment
+    ├── chain_editor_gui.cpp    # Chain Editor and the runner of its steps
+    ├── result_view.cpp         # Results in tabs (showResultView)
     ├── npz.cpp                 # NPZ archives, per-trace labels in them
     ├── shifts_io.cpp           # alignment shift CSVs (GUI, Chain, trs-cli)
     ├── ta/                     # template attacks: targets, statistics, POIs, templates, metrics, runs
@@ -52,6 +55,7 @@ trs-viewer/
     ├── chain.cpp               # Chain JSON persistence
     ├── transform_registry.cpp
     ├── transforms_builtin.cpp  # Registry entries of the built-in stages
+    ├── transform_editors_gui.cpp # Own editors of the frequency-domain cleaners
     ├── param_dialog.cpp        # Generic parameter dialog (from ParamSpecs)
     ├── job_manager.cpp
     ├── flow_layout.cpp

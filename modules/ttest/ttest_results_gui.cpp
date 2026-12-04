@@ -1007,7 +1007,9 @@ void loadTTestCurve(Workspace& ws) {
 const RegisterAnalysis reg_load_curve([] {
     AnalysisInfo a;
     a.id     = "ttest_load_curve";
-    a.listed = false;   // File › Load Result
+    a.menu_text = "&t-test Curve (NPY)…";
+    a.tooltip   = "A t-test curve saved as .npy or .npz, with the threshold line.";
+    a.menu      = AnalysisInfo::Menu::LoadResult;
     a.run    = loadTTestCurve;
     return a;
 }());

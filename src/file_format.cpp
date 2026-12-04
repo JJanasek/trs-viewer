@@ -7,12 +7,12 @@
 
 #include <algorithm>
 
-namespace {
-const QStringList kBuiltInExtensions = {"trs", "trslist", "npy", "npz"};
-}
-
 FileFormatRegistry& FileFormatRegistry::instance() {
-    static FileFormatRegistry reg;
+    static FileFormatRegistry reg = [] {
+        FileFormatRegistry r;
+        addBuiltinTraceFormats(r);
+        return r;
+    }();
     return reg;
 }
 
@@ -22,7 +22,7 @@ bool FileFormatRegistry::add(FileFormatInfo info) {
     for (QString& e : info.extensions) {
         e = e.toLower();
         if (e.startsWith('.')) e.remove(0, 1);
-        if (e.isEmpty() || kBuiltInExtensions.contains(e)) problem = "a built-in extension";
+        if (e.isEmpty()) problem = "an empty extension";
         for (const auto& other : infos_)
             if (other.extensions.contains(e)) problem = "an extension already taken";
     }

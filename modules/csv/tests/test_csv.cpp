@@ -19,7 +19,7 @@ TEST(CsvFormat, CsvIsRegisteredAndFoundByExtension) {
     EXPECT_TRUE(csv->open);
     EXPECT_TRUE(csv->create);
     EXPECT_EQ(reg.forPath("/some/where/Traces.CSV"), csv);
-    EXPECT_EQ(reg.forPath("/some/where/traces.trs"), nullptr);
+    EXPECT_EQ(reg.forPath("/some/where/traces.trs"), reg.find("trs"));
     EXPECT_EQ(reg.forPath("/some/where/traces"), nullptr);
     EXPECT_TRUE(reg.openPatterns().contains("*.csv"));
 }

@@ -10,17 +10,11 @@
 // (modules/clip/tests/test_clip.cpp).
 
 TEST(TransformRegistry, BuiltinsComeFirstInTheirOriginalOrder) {
-    // The first fifteen entries are the drop-down as it always was. The
-    // frequency-domain cleaners (11-14) keep their own editors, picked by
-    // their position (MainWindow::createTransform's switch); the rest use the
-    // ParamSpec dialog.
+    // The first fifteen entries are the drop-down as it always was.
     const auto& all = TransformRegistry::instance().all();
     ASSERT_GE(all.size(), 15u);
-    for (int i = 0; i < 15; i++) {
-        const TransformInfo& t = all[static_cast<size_t>(i)];
-        EXPECT_EQ(t.editor_index, i < 11 ? -1 : i) << t.id.toStdString();
-    }
     EXPECT_EQ(all[0].id, "abs");
+    EXPECT_EQ(all[11].id, "harmonic_notch");
     EXPECT_EQ(all[14].id, "demodulate");
 }
 
@@ -54,10 +48,6 @@ TEST(TransformRegistry, EveryEntryIsComplete) {
         // An entry without ParamSpecs is built by an editor that returns the
         // stage, so it must be able to read the parameters back.
         if (t.params.empty()) {
-            EXPECT_TRUE(static_cast<bool>(t.describe)) << id;
-        }
-        // A built-in GUI editor returns the stage, so it needs describe().
-        if (t.editor_index >= 0) {
             EXPECT_TRUE(static_cast<bool>(t.describe)) << id;
         }
 

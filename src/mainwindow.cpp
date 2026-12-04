@@ -19,6 +19,7 @@
 #include "snr.h"
 #include "chain.h"
 #include "transform_registry.h"
+#include "transform_editor.h"
 #include "param_dialog.h"
 #include "gui_common.h"
 #include "freq_entry.h"
@@ -954,15 +955,7 @@ bool MainWindow::activateTraceTab(const std::shared_ptr<TrsFile>& file) {
 
 bool MainWindow::addStageWithEditor(const QString& id, const QJsonObject& initial) {
     if (!hasTraceDs()) return false;
-    std::shared_ptr<ITransform> tx;
-    if (id == "spectral_excise") {
-        // The one built-in editor that takes a starting point: its band list.
-        std::vector<SpectralBand> bands;
-        decodeSpectralBands(paramText(initial, "bands").toStdString(), bands);
-        tx = createSpectralExciseTransform(bands);
-    } else {
-        tx = createTransformById(id);
-    }
+    std::shared_ptr<ITransform> tx = createTransformById(id, nullptr, initial);
     if (!tx) return false;
     const QString nm = QString::fromStdString(tx->name());
     addTransformToPipeline(tx);
@@ -1079,26 +1072,9 @@ void MainWindow::openAnyFile(const QString& path) {
         QMessageBox::warning(this, "Open", "File not found:\n" + path);
         return;
     }
-    const QString lower = path.toLower();
-    if (lower.endsWith(".npy") || lower.endsWith(".npz")) {
-        updateRecentDir("npy", path);
-        openNpyTraces(path);
-    } else if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(path); fmt && fmt->open) {
-        // A format from a module (file_format.h).
-        updateRecentDir("trs", path);
-        crumb("open %s as %s", qPrintable(path), qPrintable(fmt->id));
-        auto f = std::make_shared<TrsFile>();
-        std::string err;
-        if (!fmt->open(*f, path.toStdString(), err)) {
-            QMessageBox::critical(this, QString("Error opening the %1 file").arg(fmt->name),
-                                  QString::fromStdString(err));
-            return;
-        }
-        showTraceSet(std::move(f), QFileInfo(path).fileName(), path);
-    } else {
-        updateRecentDir("trs", path);
-        openFile(path);
-    }
+    const QString ext = QFileInfo(path).suffix().toLower();
+    updateRecentDir(ext == "npy" || ext == "npz" ? "npy" : "trs", path);
+    openFile(path);
 }
 
 void MainWindow::refreshRecentLists() {
@@ -1232,8 +1208,6 @@ QWidget* MainWindow::buildStartPage() {
 }
 
 static bool isOpenableTraceFile(const QString& path) {
-    const QString l = path.toLower();
-    if (l.endsWith(".trs") || l.endsWith(".trslist") || l.endsWith(".npy") || l.endsWith(".npz")) return true;
     const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(path);
     return fmt && fmt->open;
 }
@@ -1272,6 +1246,16 @@ void MainWindow::setupMenuBar() {
         return a;
     };
 
+    // The registered entries (analysis_registry.h) of `menu` whose order is in
+    // [from, below), into `m`. In int64_t so the ranges cover every int order.
+    auto addRegisteredIn = [&](QMenu* m, AnalysisInfo::Menu menu,
+                               int64_t from = std::numeric_limits<int64_t>::min(),
+                               int64_t below = std::numeric_limits<int64_t>::max()) {
+        for (const AnalysisInfo* a : AnalysisRegistry::instance().sorted())
+            if (a->menu == menu && a->order >= from && a->order < below)
+                act(m, a->menu_text, [this, id = a->id]() { runAnalysis(id); }, a->tooltip);
+    };
+
     // ---- File ----
     QMenu* file_menu = addMenu("&File");
     act(file_menu, "&Open File…", &MainWindow::onOpenFile)->setShortcut(QKeySequence::Open);
@@ -1291,7 +1275,8 @@ void MainWindow::setupMenuBar() {
 
     QMenu* load_menu = file_menu->addMenu("&Load Result");
     load_menu->setToolTipsVisible(true);
-    act(load_menu, "&t-test Curve (NPY)…", [this]() { runAnalysis("ttest_load_curve"); });
+    // Registered loaders first (analysis_registry.h), then the main window's.
+    addRegisteredIn(load_menu, AnalysisInfo::Menu::LoadResult);
     act(load_menu, "&Heatmap (NPY)…", &MainWindow::onLoadNpyHeatmap);
     act(load_menu, "&Spectrum Curves (NPZ)…", &MainWindow::onLoadSpectrumNpz,
         "Load an NPZ holding one or more precomputed 1-D curves (e.g. from "
@@ -1301,10 +1286,7 @@ void MainWindow::setupMenuBar() {
 
     QMenu* export_menu = file_menu->addMenu("&Export");
     export_menu->setToolTipsVisible(true);
-    act(export_menu, "&TRS (processed traces)…", &MainWindow::onExportTrs);
-    act(export_menu, "Traces as &NPY (2-D matrix)…", &MainWindow::onExportNpy);
-    act(export_menu, "Traces as NP&Z (traces + data)…", &MainWindow::onExportNpz);
-    // The formats modules added (file_format.h).
+    // Every format that writes (file_format.h), the built-in ones first.
     for (const FileFormatInfo& fmt : FileFormatRegistry::instance().all())
         if (fmt.create)
             act(export_menu, QString("Traces as %1…").arg(fmt.name), [this, id = fmt.id]() { onExportFormat(id); });
@@ -1369,10 +1351,8 @@ void MainWindow::setupMenuBar() {
 
     // ---- Process ----
     QMenu* proc_menu = addMenu("&Process");
-    act(proc_menu, "&Patterns…", [this]() { runAnalysis("patterns"); },
-        "Mark several regions, align each on its own and keep the shifts for the t-test");
     act(proc_menu, "&Align Traces…", &MainWindow::onAlignTraces);
-    act(proc_menu, "&Range Editor…", [this]() { runAnalysis("crop_merge"); });
+    addRegisteredIn(proc_menu, AnalysisInfo::Menu::Process);
     proc_menu->addSeparator();
     act(proc_menu, "&Chain Editor…", &MainWindow::onChainEditor,
         "Build, save/load, and run a saved sequence of steps (add "
@@ -1381,21 +1361,15 @@ void MainWindow::setupMenuBar() {
 
     // ---- Analyze ----
     QMenu* sca_menu = addMenu("&Analyze");
-    // Every entry comes from the analysis registry (analysis_registry.h), by
-    // its order: the t-test (10), Leakage vs Frequency (50), a separator, Average Trace,
-    // SNR, Static SNR (90 to 110), a separator, and those from 150 on (CPA,
+    // Every entry comes from the analysis registry, by its order: the t-test
+    // (10), Leakage vs Frequency (50), a separator, Average Trace, SNR, Static
+    // SNR (90 to 110), a separator, and those from 150 on (CPA,
     // Cross-Correlation, FFT Spectrum, and whatever modules add).
-    // Ranges in int64_t so the first and last groups cover every int order.
-    auto addRegistered = [&](int64_t from, int64_t below) {
-        for (const AnalysisInfo* a : AnalysisRegistry::instance().sorted())
-            if (a->listed && a->order >= from && a->order < below)
-                act(sca_menu, a->menu_text, [this, id = a->id]() { runAnalysis(id); }, a->tooltip);
-    };
-    addRegistered(std::numeric_limits<int64_t>::min(), 90);
+    addRegisteredIn(sca_menu, AnalysisInfo::Menu::Analyze, std::numeric_limits<int64_t>::min(), 90);
     sca_menu->addSeparator();
-    addRegistered(90, 150);
+    addRegisteredIn(sca_menu, AnalysisInfo::Menu::Analyze, 90, 150);
     sca_menu->addSeparator();
-    addRegistered(150, std::numeric_limits<int64_t>::max());
+    addRegisteredIn(sca_menu, AnalysisInfo::Menu::Analyze, 150, std::numeric_limits<int64_t>::max());
 
     // ---- Help ----
     QMenu* help_menu = addMenu("&Help");
@@ -1675,8 +1649,7 @@ void MainWindow::onOpenFile() {
     QStringList paths = movableOpenFileNames(
         this, "Open trace file(s)", recentDir("trs"),
         QString("Trace files (%1);;All files (*)")
-            .arg((QStringList{"*.trs", "*.trslist", "*.npy", "*.npz"}
-                  + FileFormatRegistry::instance().openPatterns()).join(' ')));
+            .arg(FileFormatRegistry::instance().openPatterns().join(' ')));
     if (paths.isEmpty()) return;
     updateRecentDir("trs", paths.last());
     // Each becomes its own tab; loaded
@@ -1805,23 +1778,17 @@ void MainWindow::prefetchWithProgress(std::shared_ptr<TrsFile> file, const QStri
 }
 
 // A .trs file, or the files a .trslist names, as one set.
-static bool openTraceSource(TrsFile& f, const QString& path, std::string& err) {
-    if (!path.endsWith(".trslist", Qt::CaseInsensitive)) return f.open(path.toStdString(), err);
-    std::vector<std::string> parts;
-    return readTraceList(path.toStdString(), parts, err)
-        && f.openCombined(parts, err, path.toStdString(), &openTraceFile);
-}
-
 void MainWindow::onOpenCombined() {
     CombineChoice c;
     if (!showCombineDialog(this, {}, recentDir("trs"), c) || c.paths.empty()) return;
     updateRecentDir("trs", QString::fromStdString(c.paths.back()));
-    // An .npz is loaded whole (see openNpyTraces()).
-    int64_t npz_bytes = 0;
+    // A format read whole (an .npz) says how much memory it holds.
+    int64_t bytes = 0;
     for (const std::string& p : c.paths)
-        if (QString::fromStdString(p).endsWith(".npz", Qt::CaseInsensitive))
-            npz_bytes += 3 * QFileInfo(QString::fromStdString(p)).size();
-    if (!confirmMemory(this, npz_bytes, "Opening these archives")) return;
+        if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(QString::fromStdString(p));
+            fmt && fmt->open_memory)
+            bytes += fmt->open_memory(QString::fromStdString(p));
+    if (!confirmMemory(this, bytes, "Opening these files")) return;
     auto f = std::make_shared<TrsFile>();
     std::string err;
     if (!f->openCombined(c.paths, err, c.list_path.toStdString(), &openTraceFile)) {
@@ -1834,16 +1801,24 @@ void MainWindow::onOpenCombined() {
     showTraceSet(std::move(f), name, c.list_path);
 }
 
+// Any trace file, by its format (file_format.h): one that loads whole asks
+// first when it needs much memory.
 void MainWindow::openFile(const QString& path) {
-    crumb("open %s", qPrintable(path));
+    const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(path);
+    crumb("open %s as %s", qPrintable(path), fmt ? qPrintable(fmt->id) : "trs");
+    if (fmt && fmt->open_memory
+        && !confirmMemory(this, fmt->open_memory(path), "Opening " + QFileInfo(path).fileName(),
+                          "Export fewer traces into it, or as .npy, which is read without "
+                          "loading it whole; move labels you don't need away."))
+        return;
     auto f = std::make_shared<TrsFile>();
     std::string err;
-    if (!openTraceSource(*f, path, err)) {
-        QMessageBox::critical(this, "Error opening TRS file",
+    if (!openTraceFile(*f, path.toStdString(), err)) {
+        QMessageBox::critical(this, QString("Error opening the %1 file").arg(fmt ? fmt->name : "TRS"),
                               QString::fromStdString(err));
         return;
     }
-    showTraceSet(std::move(f), QFileInfo(path).fileName(), path);
+    showTraceSet(std::move(f), QString::fromStdString(traceFileName(path.toStdString())), path);
 }
 
 void MainWindow::showTraceSet(std::shared_ptr<TrsFile> f, const QString& display_name,
@@ -2059,7 +2034,7 @@ void MainWindow::onApplyTraces() {
     // so re-populating the list with a different first/count (e.g. widening
     // the count to cover all traces before running a t-test) does not make
     // it stale. It only becomes stale when the underlying file itself
-    // changes, and every load path (openFile/onOpenNpyTraces) already starts
+    // changes, and every load path (openFile) already starts
     // from a freshly-constructed Dataset with empty alignment fields — so
     // there is nothing to clear here.
 
@@ -2270,7 +2245,7 @@ void MainWindow::onResetView() {
     // Shifts") explicitly keeps it too, since it's addressed by absolute
     // trace index rather than by whatever range happens to be loaded — see
     // the comment in onApplyTraces(). It only goes away when the underlying
-    // file changes, i.e. a fresh Dataset from openFile()/onOpenNpyTraces().
+    // file changes, i.e. a fresh Dataset from openFile().
     if (hasActiveDs()) saveSnapshot();
     plotWidget()->resetView();
     resetInteractionModeToPan();
@@ -2591,10 +2566,6 @@ static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
     return output;
 }
 
-void MainWindow::onExportTrs() { exportTraces(*builtinTraceFormat("trs")); }
-void MainWindow::onExportNpy() { exportTraces(*builtinTraceFormat("npy")); }
-void MainWindow::onExportNpz() { exportTraces(*builtinTraceFormat("npz")); }
-
 void MainWindow::onExportFormat(const QString& format_id) {
     const FileFormatInfo* fmt = FileFormatRegistry::instance().find(format_id);
     if (fmt && fmt->create) exportTraces(*fmt);
@@ -2681,7 +2652,7 @@ void MainWindow::onImportTraceSubset() {
 
     TrsFile src;
     std::string open_err;
-    if (!openTraceSource(src, src_path, open_err)) {
+    if (!openTraceFile(src, src_path.toStdString(), open_err)) {
         QMessageBox::critical(this, "Error opening TRS file",
                               QString::fromStdString(open_err));
         return;
@@ -2718,7 +2689,7 @@ void MainWindow::onImportTraceSubset() {
     range.count       = count;
     QString err, note;
     int32_t n_written = 0;
-    if (!runExport(this, "Writing subset…", *builtinTraceFormat("trs"), out_path, &src, range, {},
+    if (!runExport(this, "Writing subset…", *FileFormatRegistry::instance().find("trs"), out_path, &src, range, {},
                    err, n_written, note)) {
         if (err != "Export cancelled.") QMessageBox::critical(this, "Import failed", err);
         return;
@@ -2975,508 +2946,32 @@ void MainWindow::onOpenNpyTraces() {
         recentDir("npy"), "NumPy files (*.npy *.npz);;All files (*)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
-    openNpyTraces(path);
-}
-
-void MainWindow::openNpyTraces(const QString& path) {
-    if (path.endsWith(".npz", Qt::CaseInsensitive)) {
-        // Loaded whole: the archive's entries, the traces taken from them and
-        // the in-memory trace set made from those — about three times the
-        // file (more if it is compressed).
-        if (!confirmMemory(this, 3 * QFileInfo(path).size(), "Opening this archive",
-                           "Export fewer traces or a narrower range into the archive, or "
-                           "save it as .npy, which is read without loading it whole."))
-            return;
-        auto f = std::make_shared<TrsFile>();
-        std::string npz_err;
-        if (!openNpzTraces(*f, path.toStdString(), npz_err)) {
-            QMessageBox::critical(this, "Load failed", QString::fromStdString(npz_err));
-            return;
-        }
-        showTraceSet(std::move(f), QString::fromStdString(traceFileName(path.toStdString())), path);
-    } else {
-        // Plain .npy: memory-map directly rather than reading the whole file into
-        // RAM (a copy here plus the copy TrsFile::openFromArray used to make meant
-        // multi-GB files needed ~2x their size in RAM and could get OOM-killed).
-        auto f = std::make_shared<TrsFile>();
-        std::string npy_err;
-        if (!f->openNpy(path.toStdString(), npy_err)) {
-            QMessageBox::critical(this, "Load failed", QString::fromStdString(npy_err)); return;
-        }
-        // No prefetch here — see the matching comment in openFile().
-        const QString labels_path = findLabelsNextTo(path);
-        QString note, problem;
-        if (!labels_path.isEmpty()
-            && confirmMemory(this, 3 * QFileInfo(labels_path).size(),
-                             "Reading the labels in " + QFileInfo(labels_path).fileName(),
-                             "Open the traces without them by moving the file away."))
-            attachLabelsNextTo(*f, path, note, problem);
-        showTraceSet(std::move(f), QString::fromStdString(traceFileName(path.toStdString())), path);
-        if (!note.isEmpty()) statusBar()->showMessage(note, 15000);
-        if (!problem.isEmpty())
-            QMessageBox::warning(this, "Labels not loaded", problem + "\nThe traces open without labels.");
-    }
+    openFile(path);
 }
 
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Harmonic Notch — a comb of notches at f0, 2·f0, …
-// ---------------------------------------------------------------------------
-std::shared_ptr<ITransform> MainWindow::createHarmonicNotchTransform() {
-    TrsHeader h{};
-    if (hasActiveDs() && activeDs().file) h = activeDs().file->header();
-
-    QDialog d(this);
-    d.setWindowTitle("Harmonic Notch — parameters");
-    auto* fl = new QFormLayout(&d);
-
-    auto* warn = new QLabel(
-        "<b>Measure before and after.</b> Leakage is not confined to clock "
-        "harmonics, so a comb can remove signal as easily as interference. "
-        "Run SNR or a t-test both ways rather than assuming this helped.");
-    warn->setWordWrap(true);
-    warn->setStyleSheet(themeNoteStyle());
-    fl->addRow(warn);
-
-    RateEntry re = addSampleRateRow(fl, h);
-    FreqEntry f0 = addFreqRow(fl, "Fundamental f0:", re, 1.0, 3,
-        "The interferer's fundamental frequency. Notches land on this and its "
-        "multiples.");
-
-    auto* sp_n = new QSpinBox;
-    sp_n->setRange(1, 64);
-    sp_n->setValue(5);
-    sp_n->setToolTip("How many multiples of f0 to notch. Multiples at or past "
-                     "Nyquist are dropped rather than aliased, so asking for "
-                     "more than fit costs nothing.");
-    fl->addRow("Harmonics:", sp_n);
-
-    auto* chk_odd = new QCheckBox("Odd harmonics only (f0, 3·f0, 5·f0, …)");
-    chk_odd->setToolTip(
-        "A square-ish clock or a switching converter puts most of its energy "
-        "into odd multiples of f0. Notching the even ones then spends passband "
-        "— which is where the leakage lives — for very little return.");
-    fl->addRow("", chk_odd);
-
-    auto* sp_q = new QDoubleSpinBox;
-    sp_q->setRange(0.5, 200.0);
-    sp_q->setDecimals(1);
-    sp_q->setValue(25.0);
-    sp_q->setToolTip("Higher Q = narrower notch = less passband sacrificed, but "
-                     "it must still be wide enough to cover the line, and a very "
-                     "high Q rings for a long time in causal mode.");
-    fl->addRow("Q (notch sharpness):", sp_q);
-
-    auto* chk_zp = new QCheckBox("Zero-phase (recommended)");
-    chk_zp->setChecked(true);
-    chk_zp->setToolTip(
-        "A notch has the steepest phase slope of any second-order section, "
-        "right where you are operating. Causal, that delays nearby frequencies "
-        "by a varying amount and smears leakage along the sample axis, which "
-        "every analysis here indexes by. Forward-backward filtering cancels "
-        "the phase exactly.\n\n"
-        "Uncheck only if the trace is too long to process in one piece.");
-    fl->addRow("", chk_zp);
-
-    addOkCancel(fl, &d);
-    if (d.exec() != QDialog::Accepted) return nullptr;
-
-    const double nrm = f0.normalized(re.effectiveHz());
-    if (nrm <= 0.0) {
-        QMessageBox::critical(this, "Harmonic Notch",
-            "f0 could not be resolved to a frequency.\n\n"
-            "Either set a sample rate, or enter f0 in × Nyquist units.");
-        return nullptr;
-    }
-    if (nrm >= 1.0) {
-        QMessageBox::critical(this, "Harmonic Notch",
-            QString("f0 works out to %1 × Nyquist, which is at or above the "
-                     "highest frequency this data can represent.\n\n"
-                     "Check the sample rate.").arg(nrm, 0, 'f', 4));
-        return nullptr;
-    }
-
-    auto tx = std::make_shared<HarmonicNotchTransform>(
-        static_cast<float>(nrm), sp_n->value(), static_cast<float>(sp_q->value()),
-        chk_odd->isChecked(), chk_zp->isChecked());
-    if (tx->activeNotches() == 0) {
-        QMessageBox::critical(this, "Harmonic Notch",
-                              "No notch fits below Nyquist at that f0.");
-        return nullptr;
-    }
-    return tx;
-}
-
-// ---------------------------------------------------------------------------
-// Spectral Line Excision — edit the spectrum directly
-// ---------------------------------------------------------------------------
-std::shared_ptr<ITransform> MainWindow::createSpectralExciseTransform(
-    const std::vector<SpectralBand>& initial)
-{
-    TrsHeader h{};
-    if (hasActiveDs() && activeDs().file) h = activeDs().file->header();
-
-    QDialog d(this);
-    d.setWindowTitle("Spectral Line Excision — bands");
-    d.resize(640, 520);
-    auto* vl = new QVBoxLayout(&d);
-
-    auto* blurb = new QLabel(
-        "Replaces the magnitude inside each band with the floor either side of "
-        "it, leaving phase untouched — so unlike a notch filter this costs "
-        "<i>no</i> phase distortion and no time-axis smearing, and can be as "
-        "narrow as a single bin. Needs the whole trace per pass.");
-    blurb->setWordWrap(true);
-    vl->addWidget(blurb);
-
-    auto* form = new QFormLayout;
-    vl->addLayout(form);
-    RateEntry re = addSampleRateRow(form, h);
-
-    auto* tbl = new QTableWidget(0, 3);
-    tbl->setHorizontalHeaderLabels({"Centre (× Nyquist)", "Half-width (× Nyquist)",
-                                     "Centre (Hz)"});
-    tbl->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
-    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    vl->addWidget(tbl, 1);
-
-    // The table is the single source of truth; this vector mirrors it so the
-    // Hz column can be recomputed whenever the sample rate changes without
-    // re-parsing display strings.
-    auto bands = std::make_shared<std::vector<SpectralBand>>(initial);
-
-    auto refresh = [&, bands, tbl]() {
-        const double fs = re.effectiveHz();
-        tbl->setRowCount(static_cast<int>(bands->size()));
-        for (int i = 0; i < static_cast<int>(bands->size()); ++i) {
-            const SpectralBand& b = (*bands)[static_cast<size_t>(i)];
-            tbl->setItem(i, 0, new QTableWidgetItem(QString::number(b.center, 'f', 6)));
-            tbl->setItem(i, 1, new QTableWidgetItem(QString::number(b.halfwidth, 'f', 6)));
-            QString hz = "—";
-            if (fs > 0.0) hz = formatHz(b.center * fs / 2.0);
-            tbl->setItem(i, 2, new QTableWidgetItem(hz));
-        }
-    };
-    connect(re.spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &d, [&]() { refresh(); });
-    connect(re.unit, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            &d, [&]() { refresh(); });
-
-    // --- Add one band -----------------------------------------------------
-    auto* add_form = new QFormLayout;
-    vl->addLayout(add_form);
-    FreqEntry fe_c = addFreqRow(add_form, "Add — centre:", re, 1.0, 3,
-        "Centre frequency of the line to remove.");
-    auto* sp_hw = new QDoubleSpinBox;
-    sp_hw->setRange(1e-7, 0.5);
-    sp_hw->setDecimals(7);
-    sp_hw->setValue(0.001);
-    sp_hw->setToolTip(
-        "Half-width, in fractions of Nyquist. Err on the generous side: an "
-        "interferer that does not land exactly on an FFT bin has its energy "
-        "spread across neighbours by the window's sinc skirts, and too narrow "
-        "a band leaves a visible residue.");
-    add_form->addRow("Add — half-width (× Nyquist):", sp_hw);
-
-    auto* btn_add   = new QPushButton("Add band");
-    auto* btn_comb  = new QPushButton("Add harmonic comb…");
-    auto* btn_del   = new QPushButton("Remove selected");
-    auto* btn_clear = new QPushButton("Clear all");
-    auto* hl_btn = new QHBoxLayout;
-    hl_btn->addWidget(btn_add);
-    hl_btn->addWidget(btn_comb);
-    hl_btn->addWidget(btn_del);
-    hl_btn->addWidget(btn_clear);
-    hl_btn->addStretch();
-    vl->addLayout(hl_btn);
-
-    connect(btn_add, &QPushButton::clicked, &d, [&, bands]() {
-        const double nrm = fe_c.normalized(re.effectiveHz());
-        if (nrm <= 0.0 || nrm >= 1.0) {
-            QMessageBox::warning(&d, "Spectral Excision",
-                "That centre frequency isn't usable — it must resolve to "
-                "somewhere strictly between DC and Nyquist.");
-            return;
-        }
-        bands->push_back(SpectralBand{nrm, sp_hw->value()});
-        refresh();
-    });
-
-    connect(btn_comb, &QPushButton::clicked, &d, [&, bands]() {
-        const double nrm = fe_c.normalized(re.effectiveHz());
-        if (nrm <= 0.0 || nrm >= 1.0) {
-            QMessageBox::warning(&d, "Spectral Excision",
-                "Set a usable centre frequency first — it is taken as the "
-                "comb's fundamental.");
-            return;
-        }
-        bool ok = false;
-        const int n = QInputDialog::getInt(&d, "Harmonic comb",
-            "How many multiples of the centre frequency?\n"
-            "(Multiples at or past Nyquist are dropped.)", 5, 1, 64, 1, &ok);
-        if (!ok) return;
-        const bool odd = QMessageBox::question(&d, "Harmonic comb",
-            "Odd harmonics only?\n\n"
-            "A square-ish clock or switching converter puts most of its energy "
-            "into odd multiples, so skipping the even ones preserves passband.",
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
-        auto comb = harmonicComb(nrm, sp_hw->value(), n, odd);
-        bands->insert(bands->end(), comb.begin(), comb.end());
-        refresh();
-    });
-
-    connect(btn_del, &QPushButton::clicked, &d, [&, bands, tbl]() {
-        auto rows = tbl->selectionModel()->selectedRows();
-        std::vector<int> idx;
-        for (const auto& r : rows) idx.push_back(r.row());
-        std::sort(idx.rbegin(), idx.rend());
-        for (int i : idx)
-            if (i >= 0 && i < static_cast<int>(bands->size()))
-                bands->erase(bands->begin() + i);
-        refresh();
-    });
-
-    connect(btn_clear, &QPushButton::clicked, &d, [&, bands]() {
-        bands->clear();
-        refresh();
-    });
-
-    auto* cmb_phase = new QComboBox;
-    cmb_phase->addItem("Keep original phase");
-    cmb_phase->addItem("Randomise phase");
-    cmb_phase->setToolTip(
-        "Keeping the phase rewrites only each bin's magnitude, which leaves "
-        "the rest of the trace untouched and is the least surprising choice.\n\n"
-        "Randomising decorrelates the replacement from the interferer, which "
-        "matters when the line is strong enough that even a floor-level "
-        "residue at its original phase would still correlate across traces.");
-    auto* phase_form = new QFormLayout;
-    phase_form->addRow("Phase:", cmb_phase);
-    vl->addLayout(phase_form);
-
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    vl->addWidget(bb);
-    connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
-
-    refresh();
-    if (d.exec() != QDialog::Accepted) return nullptr;
-    if (bands->empty()) {
-        QMessageBox::information(this, "Spectral Excision",
-            "No bands were listed, so this stage would do nothing — not added.");
-        return nullptr;
-    }
-    return std::make_shared<SpectralExciseTransform>(
-        *bands,
-        cmb_phase->currentIndex() == 1 ? SpectralExciseTransform::PhaseMode::Randomize
-                                       : SpectralExciseTransform::PhaseMode::Preserve);
-}
-
-
-
-// ---------------------------------------------------------------------------
-// Periodic Subtract — synchronous averaging of a periodic interferer
-// ---------------------------------------------------------------------------
-std::shared_ptr<ITransform> MainWindow::createPeriodicSubtractTransform() {
-    TrsHeader h{};
-    if (hasActiveDs() && activeDs().file) h = activeDs().file->header();
-    const double fs = fileSampleRateHz(h);
-
-    QDialog d(this);
-    d.setWindowTitle("Periodic Subtract — parameters");
-    auto* fl = new QFormLayout(&d);
-
-    auto* blurb = new QLabel(
-        "Folds the trace at the interferer's period, averages to recover its "
-        "waveform, and subtracts that. Removes the fundamental <i>and every "
-        "harmonic</i> in one pass, including whatever was never sinusoidal — "
-        "and unlike a comb of notches it leaves no holes in the spectrum.<br><br>"
-        "This works because the crypto operation is triggered and so repeats at "
-        "the <i>trace</i> rate, while a free-running interferer repeats at its "
-        "own. If the two are locked together — a converter clocked by the "
-        "device, say — this will remove signal, so check SNR or a t-test both "
-        "ways.");
-    blurb->setWordWrap(true);
-    fl->addRow(blurb);
-
-    RateEntry re = addSampleRateRow(fl, h);
-
-    auto* cmb_mode = new QComboBox;
-    cmb_mode->addItem("Detect the period automatically");
-    cmb_mode->addItem("Period, in samples");
-    cmb_mode->addItem("Interferer frequency");
-    fl->addRow("Specify by:", cmb_mode);
-
-    auto* sp_period = new QDoubleSpinBox;
-    sp_period->setRange(2.0, 1e9);
-    sp_period->setDecimals(4);
-    sp_period->setValue(1000.0);
-    sp_period->setToolTip("Period in samples. Fractional values are supported and "
-                          "often necessary — a switcher's period rarely lands on a "
-                          "whole number of samples.");
-    fl->addRow("Period (samples):", sp_period);
-
-    FreqEntry fe = addFreqRow(fl, "Interferer frequency:", re, 2.0, 3,
-        "The interferer's fundamental. Converted to a period using the sample "
-        "rate above.");
-
-    auto* sp_lo = new QSpinBox;
-    sp_lo->setRange(2, 10000000);
-    sp_lo->setValue(8);
-    auto* sp_hi = new QSpinBox;
-    sp_hi->setRange(3, 10000000);
-    sp_hi->setValue(std::max(16, static_cast<int>(std::min<int64_t>(h.num_samples / 2, 100000))));
-    sp_lo->setToolTip("Shortest period the automatic search will consider, in samples.");
-    sp_hi->setToolTip("Longest period the automatic search will consider. Capped at "
-                       "half the trace either way — a longer period leaves too few "
-                       "repetitions to average.");
-    fl->addRow("Auto: min period (samples):", sp_lo);
-    fl->addRow("Auto: max period (samples):", sp_hi);
-
-    auto* sp_corr = new QDoubleSpinBox;
-    sp_corr->setRange(0.0, 1.0);
-    sp_corr->setDecimals(2);
-    sp_corr->setValue(0.30);
-    sp_corr->setToolTip("How convincing the periodicity must be before anything is "
-                         "subtracted. Below this, the trace is left untouched — "
-                         "subtracting a template built from a period that isn't "
-                         "really there would just add shaped noise.");
-    fl->addRow("Auto: min correlation:", sp_corr);
-
-    auto sync = [&]() {
-        const int m = cmb_mode->currentIndex();
-        sp_period->setEnabled(m == 1);
-        fe.spin->setEnabled(m == 2);
-        fe.unit->setEnabled(m == 2);
-        fe.echo->setVisible(m == 2);
-        sp_lo->setEnabled(m == 0);
-        sp_hi->setEnabled(m == 0);
-        sp_corr->setEnabled(m == 0);
-    };
-    connect(cmb_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), &d,
-            [&](int) { sync(); });
-    sync();
-
-    addOkCancel(fl, &d);
-    if (d.exec() != QDialog::Accepted) return nullptr;
-
-    double period = 0.0;      // 0 = auto
-    const int mode = cmb_mode->currentIndex();
-    if (mode == 1) {
-        period = sp_period->value();
-    } else if (mode == 2) {
-        const double eff_fs = re.effectiveHz() > 0.0 ? re.effectiveHz() : fs;
-        const double nrm = fe.normalized(eff_fs);
-        if (nrm <= 0.0 || eff_fs <= 0.0) {
-            QMessageBox::critical(this, "Periodic Subtract",
-                "Converting a frequency to a period needs a sample rate.\n\n"
-                "Set one, or specify the period in samples instead.");
-            return nullptr;
-        }
-        // period = fs / f, and f = nrm * fs/2, so period = 2 / nrm.
-        period = 2.0 / nrm;
-        if (period < 2.0) {
-            QMessageBox::critical(this, "Periodic Subtract",
-                "That frequency is at or above Nyquist — its period would be "
-                "under two samples, which this data cannot represent.");
-            return nullptr;
-        }
-    }
-
-    if (sp_hi->value() <= sp_lo->value() && mode == 0) {
-        QMessageBox::critical(this, "Periodic Subtract",
-                              "The maximum period must exceed the minimum.");
-        return nullptr;
-    }
-    return std::make_shared<PeriodicSubtractTransform>(
-        period, sp_lo->value(), sp_hi->value(), sp_corr->value());
-}
-
-// ---------------------------------------------------------------------------
-// Demodulate — shift a band to baseband and take its envelope
-// ---------------------------------------------------------------------------
-std::shared_ptr<ITransform> MainWindow::createDemodulateTransform() {
-    TrsHeader h{};
-    if (hasActiveDs() && activeDs().file) h = activeDs().file->header();
-
-    QDialog d(this);
-    d.setWindowTitle("Demodulate — parameters");
-    auto* fl = new QFormLayout(&d);
-
-    auto* blurb = new QLabel(
-        "For when a carrier is not interference but the <i>transport</i>. On a "
-        "mixed-signal chip, switching noise couples into the RF front end and is "
-        "amplified, modulated onto the carrier and broadcast — notching it there "
-        "would delete the signal. This selects the band around the carrier, "
-        "shifts it to baseband and reports its envelope.<br><br>"
-        "The same applies to clock-harmonic sidebands, where the activity is at "
-        "f<sub>clk</sub> ± n/T rather than at f<sub>clk</sub> itself — so centre "
-        "on the sideband, and make the bandwidth wide enough to contain it.");
-    blurb->setWordWrap(true);
-    fl->addRow(blurb);
-
-    RateEntry re = addSampleRateRow(fl, h);
-    FreqEntry fc = addFreqRow(fl, "Centre frequency:", re, 0.5, 0,
-        "Centre of the band to bring down to baseband — the carrier, or the "
-        "sideband you are after.");
-    FreqEntry bw = addFreqRow(fl, "Half-bandwidth:", re, 0.05, 0,
-        "How far either side of the centre to keep. Too narrow clips the "
-        "modulation and flattens the envelope; too wide lets neighbouring "
-        "interference back in. Start around the modulation bandwidth you expect.");
-
-    auto* cmb_out = new QComboBox;
-    cmb_out->addItem("Envelope (magnitude)");
-    cmb_out->addItem("Baseband (real part)");
-    cmb_out->setToolTip(
-        "Envelope is the usual choice and is what an AM demodulator produces — "
-        "the information rides on the carrier's amplitude.\n\n"
-        "Baseband keeps the band shifted down but still oscillating, which is "
-        "occasionally what you want to correlate against.");
-    fl->addRow("Output:", cmb_out);
-
-    addOkCancel(fl, &d);
-    if (d.exec() != QDialog::Accepted) return nullptr;
-
-    const double fs   = re.effectiveHz();
-    const double c    = fc.normalized(fs);
-    const double band = bw.normalized(fs);
-    if (c < 0.0 || band <= 0.0) {
-        QMessageBox::critical(this, "Demodulate",
-            "Centre and bandwidth could not both be resolved.\n\n"
-            "Either set a sample rate, or enter them in × Nyquist units.");
-        return nullptr;
-    }
-    if (c > 1.0) {
-        QMessageBox::critical(this, "Demodulate",
-            QString("The centre works out to %1 × Nyquist, above the highest "
-                     "frequency this data can represent.").arg(c, 0, 'f', 4));
-        return nullptr;
-    }
-    return std::make_shared<ComplexDemodulateTransform>(
-        static_cast<float>(c), static_cast<float>(band),
-        cmb_out->currentIndex() == 1 ? ComplexDemodulateTransform::Output::Baseband
-                                     : ComplexDemodulateTransform::Output::Envelope);
-}
 
 // ---------------------------------------------------------------------------
 
 // A new pipeline stage of registry entry `id`, asking the user for its
-// parameters: with the generic dialog built from its ParamSpecs (none when it
-// has no parameters), or with its own editor (createTransform() below) for
-// the frequency-domain cleaners.
+// parameters: with the stage's own editor when it has one
+// (transform_editor.h), otherwise with the generic dialog built from its
+// ParamSpecs (none when it has no parameters).
 std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
-                                                            QJsonObject* params_out) {
+                                                            QJsonObject* params_out,
+                                                            const Params& initial) {
     const TransformInfo* info = TransformRegistry::instance().find(id);
     if (!info) return nullptr;
 
-    if (info->editor_index >= 0 && info->describe) {
-        auto tx = createTransform(info->editor_index);
-        if (tx && params_out) *params_out = info->describe(*tx);
+    if (const TransformEditorInfo* ed = TransformEditorRegistry::instance().find(id)) {
+        TrsHeader h{};
+        if (hasActiveDs() && activeDs().file) h = activeDs().file->header();
+        auto tx = ed->edit(this, h, initial);
+        if (tx && params_out && info->describe) *params_out = info->describe(*tx);
         return tx;
     }
 
-    Params params = normalizedParams(info->params, {});
+    Params params = normalizedParams(info->params, initial);
     std::function<QString(const Params&)> preview;
     if (info->preview && hasTraceDs() && activeDs().file) {
         // The stage sees the output of the pipeline before it.
@@ -3495,16 +2990,6 @@ std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
     }
     if (params_out) *params_out = params;
     return tx;
-}
-
-std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
-    switch (idx) {
-    case 11: return createHarmonicNotchTransform();
-    case 12: return createSpectralExciseTransform();
-    case 13: return createPeriodicSubtractTransform();
-    case 14: return createDemodulateTransform();
-    default: return nullptr;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3662,662 +3147,6 @@ void MainWindow::refreshPatternBands(Dataset& ds) {
     ds.plot_widget->setPatternBands(bands);
 }
 
-bool MainWindow::runAlignPatternsChainStep(const ChainStep& step, QWidget* msg_parent, QString& err) {
-    if (step.pattern_defs.empty()) { err = "The step has no patterns."; return false; }
-    const TrsHeader& h = activeDs().file->header();
-    const int32_t first = std::clamp(step.first_trace, 0, std::max(0, h.num_traces - 1));
-    const int32_t count = step.trace_count > 0 ? std::min(step.trace_count, h.num_traces - first)
-                                               : h.num_traces - first;
-    // Synchronous, like every chain step: later steps use the shifts.
-    QProgressDialog prog("Aligning patterns…", "Cancel", 0, 1000, msg_parent);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
-    std::vector<Pattern> pats(step.pattern_defs.size());
-    const int n = static_cast<int>(pats.size());
-    for (int k = 0; k < n; k++) {
-        pats[static_cast<size_t>(k)].def = step.pattern_defs[static_cast<size_t>(k)];
-        prog.setLabelText(QString("Aligning pattern %1 of %2 (%3)…").arg(k + 1).arg(n)
-                              .arg(QString::fromStdString(pats[static_cast<size_t>(k)].def.name)));
-        std::string e;
-        auto p = [&](int done, int total) {
-            prog.setValue((k * 1000 + (total > 0 ? 1000 * done / total : 0)) / n);
-            QApplication::processEvents();
-            return !prog.wasCanceled();
-        };
-        if (!alignPattern(activeDs().file.get(), activeDs().pipeline, first, count,
-                          pats[static_cast<size_t>(k)].def, pats[static_cast<size_t>(k)].res, p, e)) {
-            err = e == "Cancelled." ? QString("Cancelled.")
-                : QString("Pattern \"%1\": %2").arg(QString::fromStdString(pats[static_cast<size_t>(k)].def.name),
-                                                     QString::fromStdString(e));
-            return false;
-        }
-    }
-    prog.setValue(1000);
-    saveSnapshot();
-    Dataset& ds = activeDs();
-    ds.patterns = std::move(pats);
-    ds.pattern_pipeline.clear();
-    for (const auto& t : ds.pipeline) ds.pattern_pipeline.push_back(t->clone());
-    if (step.pattern_strip && !ds.pipeline.empty()) {
-        ds.pipeline.clear();
-        rebuildTransformList();
-        ds.plot_widget->setTransforms(ds.pipeline);
-        onApplyTraces();
-    }
-    refreshPatternBands(ds);
-    updateStateIndicators();
-    return true;
-}
-
-
-// ---------------------------------------------------------------------------
-// Chain: executes one saved step against the active dataset. Returns false
-// (with err set) on failure — the Chain Editor's Run loop stops there.
-// msg_parent is used for any warning/save-path dialogs a step needs to pop
-// (memory warnings, "no path set" export prompts).
-// ---------------------------------------------------------------------------
-bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QString& err) {
-    if (!hasTraceDs()) {
-        err = "No file loaded.";
-        return false;
-    }
-
-    switch (step.kind) {
-    case ChainStep::Kind::AddTransform: {
-        auto tx = buildTransformFromStep(step);
-        if (!tx) { err = "Unknown transform type in step."; return false; }
-        // Same tail as onAddTransform(), minus the interactive createTransform() call.
-        saveSnapshot();
-        activeDs().pipeline.push_back(tx);
-        pipelineChanged(/*prepare=*/false);
-        return true;
-    }
-
-    case ChainStep::Kind::ClearPipeline: {
-        saveSnapshot();
-        activeDs().pipeline.clear();
-        pipelineChanged(/*prepare=*/false);
-        return true;
-    }
-
-    case ChainStep::Kind::Align: {
-        // Copies: the progress loop below runs the event loop, where the tab
-        // can be closed or its pipeline edited.
-        const auto pipeline_now = clonePipeline(activeDs().pipeline);
-        const std::shared_ptr<TrsFile> file_now = activeDs().file;
-        ModalProgress prog(msg_parent, step.align_method == 0 ? "Finding peaks…" : "Cross-correlating…", 300);
-        AlignResult result;
-        std::string aerr;
-        if (!runAlignStep(file_now.get(), pipeline_now, step, result, prog.fn(), aerr)) {
-            err = QString::fromStdString(aerr);
-            return false;
-        }
-        const int32_t first_tr = step.first_trace;
-        // The progress loop ran the event loop: a finished job may have made
-        // another tab active. Commit to the file the shifts were computed on.
-        if (!returnToFile(file_now, msg_parent)) {
-            err = "The file was closed during alignment.";
-            return false;
-        }
-        return computeAndStoreAlignment(result.shifts, first_tr, step.output_mode,
-                                         step.align_tile_size, step.align_preview_tile, msg_parent, err);
-    }
-
-    case ChainStep::Kind::Reload: {
-        // "Apply the stored shift to the raw traces": drive the reload from
-        // the alignment's own range rather than whatever the sidebar's
-        // First trace/Count spinboxes currently hold (unrelated global
-        // widgets that may be stale from something else entirely) — see the
-        // comment on MainWindow::runChainStep in mainwindow.h.
-        if (activeDs().align_n_samples > 0) {
-            spin_first_->setValue(activeDs().align_first_trace);
-            // align_shifts.size() is the flattened num_traces*n_tiles size
-            // when tiled — divide back down to the real per-trace count.
-            const int32_t n_tiles = activeDs().align_tile_size > 0
-                ? static_cast<int32_t>(activeDs().file->header().num_samples / activeDs().align_tile_size) : 1;
-            spin_count_->setValue(static_cast<int>(activeDs().align_shifts.size()) / std::max(1, n_tiles));
-        }
-        onApplyTraces();
-        return true;
-    }
-
-    case ChainStep::Kind::Export: {
-        QString path = step.path;
-        if (path.isEmpty()) {
-            QString title, filter;
-            switch (step.export_format) {
-            case 0: title = "Export processed TRS";   filter = "TRS files (*.trs)";        break;
-            case 1: title = "Export traces as NPY";    filter = "NumPy files (*.npy)";      break;
-            default: title = "Export traces as NPZ";   filter = "NumPy archives (*.npz)";   break;
-            }
-            path = pickSaveFile(msg_parent, title, recentDir("chain"), filter);
-            if (path.isEmpty()) { err = "Export cancelled."; return false; }
-            updateRecentDir("chain", path);
-        }
-
-        std::vector<int32_t> shifts;
-        int64_t base_sample = 0, window_len = 0, read_lo = 0, read_hi = 0;
-        if (step.use_last_alignment) {
-            // tile_idx < 0 means "unset" (JSON backward compat, or an
-            // untiled step) — default to tile 0, which resolveAlignmentTile
-            // ignores entirely when the dataset's alignment isn't tiled.
-            // Untiled, the stored window is the Align step's (possibly cropped)
-            // preview: export the whole trace, as the Export dialog does; crop
-            // below narrows it when asked.
-            const int64_t n_total = activeDs().file->header().num_samples;
-            ResolvedAlignment resolved = activeDs().align_tile_size > 0
-                ? resolveAlignmentTile(activeDs(), std::max<int32_t>(0, step.tile_idx))
-                : sliceAlignmentTile(activeDs().align_shifts, 0, n_total, 0, 0, n_total);
-            shifts      = resolved.shifts;
-            base_sample = resolved.first_sample;
-            window_len  = resolved.n_samples;
-            // Cropping only applies untiled — see ChainStep::export_crop.
-            if (step.export_crop && activeDs().align_tile_size == 0 && !shifts.empty()) {
-                const int64_t total = activeDs().file->header().num_samples;
-                std::string e;
-                if (!cropRangeForShifts(shifts, activeDs().align_first_trace,
-                                         step.exp_first, step.exp_count, total,
-                                         base_sample, window_len, e)) {
-                    err = QString::fromStdString(e);
-                    return false;
-                }
-                read_lo = 0;
-                read_hi = total;
-            }
-        }
-        // Shifts are looked up by absolute trace index against
-        // align_first_trace, so exp_first need not be the alignment's own
-        // first trace.
-        TraceExportRange range;
-        range.first_trace        = step.exp_first;
-        range.count              = step.exp_count;
-        range.shifts             = shifts;
-        range.shifts_first_trace = activeDs().align_first_trace;
-        range.first_sample       = base_sample;
-        range.num_samples        = window_len;
-        range.read_lo            = read_lo;
-        range.read_hi            = read_hi;
-        // The progress dialog runs the event loop: the file and pipeline as they are now.
-        const std::shared_ptr<TrsFile> exp_file = activeDs().file;
-        const auto exp_pipeline = clonePipeline(activeDs().pipeline);
-        const char* ids[] = {"trs", "npy", "npz"};
-        const FileFormatInfo& fmt = *builtinTraceFormat(ids[std::clamp(step.export_format, 0, 2)]);
-        if (fmt.id == "npz") {
-            // An archive is built in memory: the traces, and its bytes.
-            const int64_t ns = window_len > 0 ? window_len : exp_file->header().num_samples - base_sample;
-            const int64_t bytes = 2 * static_cast<int64_t>(step.exp_count)
-                                * processedCountForRaw(exp_pipeline, ns) * static_cast<int64_t>(sizeof(float));
-            if (!confirmMemory(msg_parent, bytes, "The export")) { err = "Export cancelled."; return false; }
-        }
-        int32_t n_written = 0;
-        QString note;   // a clamped-values note isn't a failure
-        return runExport(msg_parent, "Chain: exporting traces…", fmt, path, exp_file.get(), range,
-                         exp_pipeline, err, n_written, note);
-    }
-
-    case ChainStep::Kind::ExportShifts: {
-        if (activeDs().align_shifts.empty()) {
-            err = "No alignment shifts to export — run an Align step first.";
-            return false;
-        }
-        if (activeDs().align_tile_size > 0) {
-            err = "Export/Load Shifts doesn't support tiled alignment yet.";
-            return false;
-        }
-        QString path = step.path;
-        if (path.isEmpty()) {
-            path = pickSaveFile(msg_parent, "Export alignment shifts",
-                                                 recentDir("chain"), "CSV files (*.csv)");
-            if (path.isEmpty()) { err = "Export cancelled."; return false; }
-            updateRecentDir("chain", path);
-        }
-        return saveShiftsCsv(path, activeDs().align_first_trace, activeDs().align_shifts, err);
-    }
-
-    case ChainStep::Kind::LoadShifts: {
-        QString path = step.path;
-        if (path.isEmpty()) {
-            path = pickOpenFile(msg_parent, "Load alignment shifts",
-                recentDir("chain"), "Shift tables (*.csv *.txt);;All files (*)");
-            if (path.isEmpty()) { err = "Load cancelled."; return false; }
-            updateRecentDir("chain", path);
-        }
-        int32_t first_tr = 0;
-        std::vector<int32_t> shifts;
-        if (!loadShiftsCsv(path, first_tr, shifts, err)) return false;
-
-        saveSnapshot();
-        activeDs().align_first_trace  = first_tr;
-        activeDs().align_first_sample = 0;
-        activeDs().align_n_samples    = activeDs().file->header().num_samples;
-        activeDs().align_shifts       = std::move(shifts);
-        // A loaded CSV is always a flat, untiled shift table — reset in case
-        // a prior tiled alignment's leftover align_tile_size would otherwise
-        // make resolveAlignmentTile() misinterpret it via tiled indexing.
-        activeDs().align_tile_size    = 0;
-        updateUndoButton();
-        return true;
-    }
-
-    case ChainStep::Kind::RunTTest:
-        return runTTestChainStep(*this, step, msg_parent, err);
-
-    case ChainStep::Kind::AlignPatterns:
-        return runAlignPatternsChainStep(step, msg_parent, err);
-
-    case ChainStep::Kind::Module: {
-        const ChainStepInfo* info = ChainStepRegistry::instance().find(step.module_kind);
-        if (!info) {
-            err = QString("This build has no step \"%1\" (a module that is not built in).").arg(step.module_kind);
-            return false;
-        }
-        // A step may leave one of its result tabs active: back to the traces
-        // for the steps after it.
-        const std::shared_ptr<TrsFile> file = activeDs().file;
-        const bool ok = info->run(*this, step.module_params, msg_parent, err);
-        if (ok) activateTraceTab(file);
-        return ok;
-    }
-    }
-    err = "Unknown step kind.";
-    return false;
-}
-
-// ---------------------------------------------------------------------------
-// Chain Editor — build, save/load, and run a saved sequence of the above
-// steps against the active dataset. See inc/chain.h for the step model.
-// ---------------------------------------------------------------------------
-void MainWindow::onChainEditor() {
-    if (!hasTraceDs()) {
-        QMessageBox::information(this, "Chain Editor", "No file loaded.");
-        return;
-    }
-
-    auto* dlg = new QDialog(this);
-    dlg->setWindowTitle("Chain Editor");
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    auto* vl = new QVBoxLayout(dlg);
-
-    auto* lbl_workflow = new QLabel(
-        "Run executes these steps on the active dataset. Save Workflow writes the step settings as JSON.");
-    lbl_workflow->setWordWrap(true);
-    vl->addWidget(lbl_workflow);
-
-    auto* list = new QListWidget;
-    vl->addWidget(list, 1);
-
-    auto steps = std::make_shared<std::vector<ChainStep>>();
-    // Also handed to the Align and t-test dialogs, whose "Add to Chain" can
-    // fire after this editor has been closed: the list may be gone by then.
-    const QPointer<QListWidget> list_guard = list;
-    auto refreshList = [=]() {
-        if (!list_guard) return;
-        list_guard->clear();
-        for (const auto& s : *steps) list_guard->addItem(chainStepLabel(s));
-    };
-
-    // ── Add Transform sub-dialog: reuses combo_transform_'s item list and
-    // createTransformById() itself (fully interactive, unchanged) — the
-    // parameters it reports are stored in the step, so running it later needs
-    // no dialogs. ─────────────────────────────────────────────────────────
-    auto addTransformStep = [=]() {
-        bool ok = false;
-        // Two transforms may share a name: those get their ID appended, so
-        // every entry maps back to exactly one row.
-        QStringList items;
-        for (int i = 0; i < combo_transform_->count(); i++) {
-            const QString text = combo_transform_->itemText(i);
-            const bool shared = combo_transform_->findText(text) != i
-                || [&]() { for (int j = i + 1; j < combo_transform_->count(); j++)
-                               if (combo_transform_->itemText(j) == text) return true;
-                           return false; }();
-            items << (shared ? text + " (" + combo_transform_->itemData(i).toString() + ")" : text);
-        }
-        QString choice = QInputDialog::getItem(dlg, "Add Step — Add Transform",
-            "Transform type:", items, 0, false, &ok);
-        if (!ok) return;
-        const int idx = static_cast<int>(items.indexOf(choice));
-        if (idx < 0) return;
-        const QString id = combo_transform_->itemData(idx).toString();
-        QJsonObject params;
-        auto tx = createTransformById(id, &params);   // interactive per-type parameter dialog
-        if (!tx) return;                              // user cancelled the parameter dialog
-        steps->push_back(makeTransformStep(id, params));
-        refreshList();
-    };
-
-    // ── Align: opens the real, interactive Align Traces dialog (drag-on-plot region,
-    // Run, results table) instead of a blind parameter form — remembering
-    // good region/threshold numbers without seeing them applied is hard, so
-    // adding an Align step means actually running alignment against the
-    // current view first (via that dialog's "Apply to Main View + Add to
-    // Chain" button) and capturing the exact parameters that just worked.
-    auto addAlignStep = [=]() {
-        showAlignDialog(*this, [=](const ChainStep& s) {
-            steps->push_back(s);
-            refreshList();
-        });
-    };
-
-    // ── Export sub-dialog ──────────────────────────────────────────────────
-    auto addExportStep = [=]() {
-        // The Chain Editor stays open while the user switches tabs.
-        if (!hasTraceDs() || !activeDs().file) {
-            QMessageBox::information(dlg, "Add Step — Export",
-                "Select a trace tab first: the export options come from its file.");
-            return;
-        }
-        const TrsHeader& h = activeDs().file->header();
-
-        QDialog d(dlg);
-        d.setWindowTitle("Add Step — Export");
-        auto* fl = new QFormLayout(&d);
-
-        auto* combo_fmt = new QComboBox;
-        combo_fmt->addItems({"TRS", "NPY", "NPZ"});
-        fl->addRow("Format:", combo_fmt);
-
-        const bool ds_tiled_now = activeDs().align_tile_size > 0;
-        const int32_t n_tiles_now = ds_tiled_now
-            ? static_cast<int32_t>(h.num_samples / activeDs().align_tile_size) : 1;
-        const int32_t align_trace_count_now = ds_tiled_now
-            ? static_cast<int32_t>(activeDs().align_shifts.size()) / std::max(1, n_tiles_now)
-            : static_cast<int32_t>(activeDs().align_shifts.size());
-
-        auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces - 1));
-        auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces);
-        if (activeDs().align_n_samples > 0) {
-            sp_first->setValue(activeDs().align_first_trace);
-            sp_count->setValue(align_trace_count_now);
-        } else {
-            sp_first->setValue(0);
-            sp_count->setValue(h.num_traces);
-        }
-        fl->addRow("First trace:", sp_first);
-        fl->addRow("Count:",       sp_count);
-        addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
-
-        // A plain checkbox rather than addAlignmentGroup(): at authoring
-        // time there may be no alignment yet (e.g. an earlier step in this
-        // very chain computes it), so this can't reflect or sync against
-        // *current* alignment state the way the interactive export dialogs'
-        // checkbox does — it just controls what happens when this step runs.
-        auto* lbl_processing = new QLabel("Export uses the pipeline active when this step runs.");
-        lbl_processing->setWordWrap(true);
-        fl->addRow(lbl_processing);
-        auto* chk_align = new QCheckBox("Apply alignment shifts (if any) when this step runs");
-        chk_align->setChecked(true);
-        chk_align->setToolTip("If the dataset has a stored alignment when this step "
-                              "executes (e.g. from an earlier Align step in this chain), "
-                              "discarded traces are skipped and the rest are read with "
-                              "their shift applied. No effect if there is none.");
-        fl->addRow(chk_align);
-
-        // Which tile to export if the alignment turns out to be tiled when
-        // this step actually runs — harmless/ignored if it isn't. Seeded
-        // from the dataset's *current* tiling (if any) purely as a
-        // reasonable authoring-time default.
-        auto* sp_export_tile = new QSpinBox;
-        sp_export_tile->setRange(0, std::max(0, n_tiles_now - 1));
-        sp_export_tile->setValue(ds_tiled_now
-            ? std::clamp(activeDs().align_baked_tile, 0, std::max(0, n_tiles_now - 1)) : 0);
-        sp_export_tile->setToolTip("Which tile's shifts+window to use when this step runs, "
-                                   "if the dataset's alignment is tiled at that time. "
-                                   "Ignored otherwise.");
-        fl->addRow("Tile (if alignment is tiled):", sp_export_tile);
-
-        auto* chk_export_crop = new QCheckBox("Crop to common range (no zero-padded edges)");
-        chk_export_crop->setToolTip(
-            "When this step runs with an alignment applied, narrow the exported "
-            "sample window to the range every exported trace can fill with real "
-            "data at its own shift, instead of padding edges with zeros. Ignored "
-            "if the alignment turns out to be tiled.");
-        fl->addRow(chk_export_crop);
-
-        auto* le_path = new QLineEdit;
-        le_path->setPlaceholderText("(leave blank to prompt for a path each run)");
-        auto* btn_browse = new QPushButton("Browse…");
-        auto* path_row = new QWidget;
-        auto* path_hl  = new QHBoxLayout(path_row);
-        path_hl->setContentsMargins(0, 0, 0, 0);
-        path_hl->addWidget(le_path);
-        path_hl->addWidget(btn_browse);
-        fl->addRow("Output path:", path_row);
-        connect(btn_browse, &QPushButton::clicked, &d, [&]() {
-            QString filter = combo_fmt->currentIndex() == 0 ? "TRS files (*.trs)"
-                            : combo_fmt->currentIndex() == 1 ? "NumPy files (*.npy)"
-                                                               : "NumPy archives (*.npz)";
-            QString p = pickSaveFile(&d, "Output path", recentDir("chain"), filter);
-            if (!p.isEmpty()) le_path->setText(p);
-        });
-
-        addOkCancel(fl, &d);
-        if (d.exec() != QDialog::Accepted) return;
-
-        ChainStep s;
-        s.kind                = ChainStep::Kind::Export;
-        s.export_format       = combo_fmt->currentIndex();
-        s.exp_first            = static_cast<int32_t>(sp_first->value());
-        s.exp_count             = static_cast<int32_t>(sp_count->value());
-        s.use_last_alignment      = chk_align->isChecked();
-        s.path                      = le_path->text();
-        s.tile_idx                    = static_cast<int32_t>(sp_export_tile->value());
-        s.export_crop                   = chk_export_crop->isChecked();
-        steps->push_back(s);
-        refreshList();
-    };
-
-    // ── Export Shifts / Load Shifts sub-dialog: just a path field + browse
-    // button, same "blank = prompt at run time" convention as Export. ─────
-    auto addShiftsStep = [=](bool is_export) {
-        QDialog d(dlg);
-        d.setWindowTitle(is_export ? "Add Step — Export Shifts" : "Add Step — Load Shifts");
-        auto* fl = new QFormLayout(&d);
-
-        auto* le_path = new QLineEdit;
-        le_path->setPlaceholderText("(leave blank to prompt for a path each run)");
-        auto* btn_browse = new QPushButton("Browse…");
-        auto* path_row = new QWidget;
-        auto* path_hl  = new QHBoxLayout(path_row);
-        path_hl->setContentsMargins(0, 0, 0, 0);
-        path_hl->addWidget(le_path);
-        path_hl->addWidget(btn_browse);
-        fl->addRow("File:", path_row);
-        connect(btn_browse, &QPushButton::clicked, &d, [&]() {
-            QString p = is_export
-                ? pickSaveFile(&d, "Shift table path", recentDir("chain"),
-                                                "CSV files (*.csv)")
-                : pickOpenFile(&d, "Shift table path", recentDir("chain"),
-                                                "Shift tables (*.csv *.txt);;All files (*)");
-            if (!p.isEmpty()) le_path->setText(p);
-        });
-
-        addOkCancel(fl, &d);
-        if (d.exec() != QDialog::Accepted) return;
-
-        ChainStep s;
-        s.kind = is_export ? ChainStep::Kind::ExportShifts : ChainStep::Kind::LoadShifts;
-        s.path = le_path->text();
-        steps->push_back(s);
-        refreshList();
-    };
-
-    // ── Run T-test: reuses the real, interactive config dialog (see
-    // showAlignDialog()'s "Use Alignment and Add to Chain" for why) — its
-    // own "Add to Chain" checkbox captures the parameters and actually runs
-    // the t-test, showing the same result tab as the menu action. ─────────
-    auto addRunTTestStep = [=]() {
-        showTTestDialog(*this, [=](const ChainStep& s) {
-            steps->push_back(s);
-            refreshList();
-        });
-    };
-
-    auto* btn_add_step = new QPushButton("Add step ▾");
-    auto* btn_remove   = new QPushButton("Remove");
-    auto* btn_up       = new QPushButton("↑");
-    auto* btn_down     = new QPushButton("↓");
-    auto* btn_load     = new QPushButton("Load…");
-    auto* btn_save     = new QPushButton("Save Workflow (JSON)…");
-    btn_save->setToolTip("Save the listed steps for later. Run executes the workflow.");
-    auto* btn_run      = new QPushButton("Run");
-
-    connect(btn_add_step, &QPushButton::clicked, dlg, [=]() {
-        QMenu menu(dlg);
-        QAction* act_tx      = menu.addAction("Add Transform…");
-        QAction* act_clear   = menu.addAction("Clear Pipeline");
-        QAction* act_align   = menu.addAction("Align Traces…");
-        QAction* act_reload  = menu.addAction("Reload Traces");
-        QAction* act_export  = menu.addAction("Export…");
-        QAction* act_exp_sh  = menu.addAction("Export Shifts…");
-        QAction* act_load_sh = menu.addAction("Load Shifts…");
-        QAction* act_ttest   = menu.addAction("Run T-test…");
-        QAction* act_patterns = menu.addAction("Align Patterns (current patterns)");
-        act_patterns->setEnabled(hasTraceDs() && !activeDs().patterns.empty());
-        // Steps from the chain step registry (modules), by their order.
-        std::vector<std::pair<QAction*, const ChainStepInfo*>> module_acts;
-        const auto module_steps = ChainStepRegistry::instance().sorted();
-        if (!module_steps.empty()) menu.addSeparator();
-        for (const ChainStepInfo* info : module_steps)
-            module_acts.push_back({menu.addAction(info->menu_text), info});
-        QAction* chosen = menu.exec(btn_add_step->mapToGlobal(QPoint(0, btn_add_step->height())));
-        if (chosen == act_tx) {
-            addTransformStep();
-        } else if (chosen == act_clear) {
-            ChainStep s; s.kind = ChainStep::Kind::ClearPipeline;
-            steps->push_back(s);
-            refreshList();
-        } else if (chosen == act_align) {
-            addAlignStep();
-        } else if (chosen == act_reload) {
-            ChainStep s; s.kind = ChainStep::Kind::Reload;
-            steps->push_back(s);
-            refreshList();
-        } else if (chosen == act_export) {
-            addExportStep();
-        } else if (chosen == act_exp_sh) {
-            addShiftsStep(true);
-        } else if (chosen == act_load_sh) {
-            addShiftsStep(false);
-        } else if (chosen == act_ttest) {
-            addRunTTestStep();
-        } else if (chosen == act_patterns) {
-            // Captures the definitions (not the shifts): replaying re-aligns.
-            ChainStep s;
-            s.kind        = ChainStep::Kind::AlignPatterns;
-            // Same traces the patterns were aligned on (templates are stored
-            // relative to that first trace); count 0 = to the end of the file.
-            s.first_trace = 0;
-            for (const auto& p : activeDs().patterns)
-                if (p.res.aligned) { s.first_trace = p.res.first_trace; break; }
-            s.trace_count = 0;
-            for (const auto& p : activeDs().patterns) s.pattern_defs.push_back(p.def);
-            s.pattern_strip = QMessageBox::question(dlg, "Align Patterns",
-                "Remove the pipeline stages after aligning, so the following steps "
-                "analyse the raw traces?") == QMessageBox::Yes;
-            steps->push_back(s);
-            refreshList();
-        } else {
-            for (const auto& [act, info] : module_acts) {
-                if (chosen != act) continue;
-                QJsonObject params;
-                if (info->edit && !info->edit(*this, dlg, params)) break;
-                steps->push_back(makeModuleStep(info->id, params));
-                refreshList();
-                break;
-            }
-        }
-    });
-
-    connect(btn_remove, &QPushButton::clicked, dlg, [=]() {
-        int row = list->currentRow();
-        if (row < 0 || row >= static_cast<int>(steps->size())) return;
-        steps->erase(steps->begin() + row);
-        refreshList();
-    });
-    connect(btn_up, &QPushButton::clicked, dlg, [=]() {
-        int row = list->currentRow();
-        if (row <= 0 || row >= static_cast<int>(steps->size())) return;
-        std::swap((*steps)[static_cast<size_t>(row)], (*steps)[static_cast<size_t>(row - 1)]);
-        refreshList();
-        list->setCurrentRow(row - 1);
-    });
-    connect(btn_down, &QPushButton::clicked, dlg, [=]() {
-        int row = list->currentRow();
-        if (row < 0 || row + 1 >= static_cast<int>(steps->size())) return;
-        std::swap((*steps)[static_cast<size_t>(row)], (*steps)[static_cast<size_t>(row + 1)]);
-        refreshList();
-        list->setCurrentRow(row + 1);
-    });
-
-    connect(btn_load, &QPushButton::clicked, dlg, [=]() {
-        QString path = pickOpenFile(dlg, "Load Chain",
-            recentDir("chain"), "Chain files (*.json);;All files (*)");
-        if (path.isEmpty()) return;
-        updateRecentDir("chain", path);
-        QString err;
-        std::vector<ChainStep> loaded;
-        if (!loadChain(path, loaded, err)) {
-            QMessageBox::critical(dlg, "Load failed", err);
-            return;
-        }
-        *steps = std::move(loaded);
-        refreshList();
-    });
-    connect(btn_save, &QPushButton::clicked, dlg, [=]() {
-        if (steps->empty()) return;
-        QString path = pickSaveFile(dlg, "Save Chain",
-            recentDir("chain"), "Chain files (*.json)");
-        if (path.isEmpty()) return;
-        updateRecentDir("chain", path);
-        QString err;
-        if (!saveChain(path, *steps, err))
-            QMessageBox::critical(dlg, "Save failed", err);
-    });
-
-    connect(btn_run, &QPushButton::clicked, dlg, [=]() {
-        if (steps->empty()) return;
-        if (!hasTraceDs()) {
-            QMessageBox::information(dlg, "Chain Editor", "No file loaded.");
-            return;
-        }
-        int n = static_cast<int>(steps->size());
-        QProgressDialog prog("Running chain…", "Cancel", 0, n, dlg);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(300);
-        for (int i = 0; i < n; i++) {
-            if (prog.wasCanceled()) return;
-            prog.setLabelText(QString("Step %1/%2: %3").arg(i + 1).arg(n).arg(chainStepLabel((*steps)[static_cast<size_t>(i)])));
-            prog.setValue(i);
-            QApplication::processEvents();
-            if (prog.wasCanceled()) return;   // Cancel may arrive during processEvents
-            QString err;
-            if (!runChainStep((*steps)[static_cast<size_t>(i)], dlg, err)) {
-                prog.close();
-                QMessageBox::critical(dlg, "Chain failed",
-                    QString("Step %1/%2 (%3) failed:\n%4")
-                        .arg(i + 1).arg(n).arg(chainStepLabel((*steps)[static_cast<size_t>(i)])).arg(err));
-                return;
-            }
-        }
-        prog.setValue(n);
-        QMessageBox::information(dlg, "Chain complete", QString("Ran %1 step(s).").arg(n));
-    });
-
-    auto* btns_l = new QHBoxLayout;
-    btns_l->addWidget(btn_add_step);
-    btns_l->addWidget(btn_remove);
-    btns_l->addWidget(btn_up);
-    btns_l->addWidget(btn_down);
-    btns_l->addStretch();
-    btns_l->addWidget(btn_load);
-    btns_l->addWidget(btn_save);
-    btns_l->addWidget(btn_run);
-    vl->addLayout(btns_l);
-
-    dlg->resize(560, 420);
-    dlg->show();
-}
 
 
 // ---------------------------------------------------------------------------

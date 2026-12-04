@@ -791,7 +791,7 @@ struct GuiTestAccess {
             return true;
         });
         drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onExportTrs(); });
+        drv.then([this]() { w.onExportFormat("trs"); });
         drv.step([this]() { return drv.dialogsAnswered(); });
         drv.then([this, out]() {
             auto src = w.activeDs().file;
@@ -823,7 +823,7 @@ struct GuiTestAccess {
 
         // Labels of another length are not used, and that is said
         const QString other = capture_dir + "/other/traces.npy";
-        drv.onDialog("Labels not loaded", [](QDialog* d) { return clickOk(d); });
+        drv.onDialog("Opened with notes", [](QDialog* d) { return clickOk(d); });
         drv.then([this, other]() {
             w.openAnyFile(other);
             if (w.activeDs().file->header().data_length != 0) drv.fail("labels of the wrong length were used");
@@ -1018,11 +1018,11 @@ struct GuiTestAccess {
         });
         drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
         useFileTab();
-        drv.then([this]() { w.onExportNpz(); });
+        drv.then([this]() { w.onExportFormat("npz"); });
         drv.step([this]() { return drv.dialogsAnswered(); });
         drv.then([this, out]() {
             const int before = tabs();
-            w.openNpyTraces(out);
+            w.openFile(out);
             if (tabs() != before + 1) { drv.fail("the exported .npz did not open"); return; }
             const TrsHeader& h = w.datasets_.back().file->header();
             if (h.num_traces != 400 || h.num_samples != 4000)
@@ -1186,12 +1186,12 @@ struct GuiTestAccess {
             });
             drv.onDialog("Export traces as NPZ", setFile(out));
             drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
-            drv.then([this]() { w.onExportNpz(); });
+            drv.then([this]() { w.onExportFormat("npz"); });
             drv.step([this]() { return drv.dialogsAnswered(); });
             drv.then([this, aligned, out]() {
                 const auto source = w.activeDs().file;
                 const int before = tabs();
-                w.openNpyTraces(out);
+                w.openFile(out);
                 if (tabs() != before + 1) {
                     drv.fail("could not reopen exported NPZ");
                     return;

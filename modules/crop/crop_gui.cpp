@@ -259,7 +259,7 @@ void runCropMerge(Workspace& ws) {
         shape.source      = &h;
         shape.keeps_sample_positions = false;
         QString err;
-        auto writer = builtinTraceFormat("trs")->create(path, shape, err);
+        auto writer = FileFormatRegistry::instance().find("trs")->create(path, shape, err);
         if (!writer) { QMessageBox::critical(dlg, "Export failed", err); return; }
 
         QProgressDialog prog("Exporting traces…", "Cancel", 0, n_src_traces, dlg);
@@ -324,7 +324,10 @@ void runCropMerge(Workspace& ws) {
 const RegisterAnalysis reg([] {
     AnalysisInfo a;
     a.id     = "crop_merge";
-    a.listed = false;          // the main window has it in its Process menu
+    a.menu_text = "&Range Editor…";
+    a.tooltip   = "Crop the traces to sample ranges, or merge ranges of several traces into one.";
+    a.menu      = AnalysisInfo::Menu::Process;
+    a.order     = 20;
     a.run    = runCropMerge;
     return a;
 }());

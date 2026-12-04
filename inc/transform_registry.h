@@ -102,8 +102,8 @@ struct TransformInfo {
     // read with paramInt() and friends and clamp. nullptr = cannot be built.
     std::function<std::shared_ptr<ITransform>(const Params&)> make;
 
-    // The Params that make() would rebuild `tx` from. Only needed when a stage
-    // is created by an editor that returns the ITransform itself.
+    // The Params that make() would rebuild `tx` from. Needed when the stage
+    // has its own GUI editor (transform_editor.h), which returns the stage.
     std::function<Params(const ITransform& tx)> describe;
 
     // The text in brackets after the name in a chain step list; unset =
@@ -116,11 +116,6 @@ struct TransformInfo {
 
     // Finds this entry for a stage name; unset = starts with stage_prefix.
     std::function<bool(const QString& stage_name)> matches;
-
-    // The built-in frequency-domain cleaners only: which of the GUI's own
-    // editors makes this stage (MainWindow::createTransform). Every other
-    // stage leaves it unset and gets the ParamSpec editor.
-    int editor_index = -1;
 
     QString shortName() const { return short_name.isEmpty() ? name : short_name; }
 };

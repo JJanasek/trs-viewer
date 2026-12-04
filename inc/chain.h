@@ -142,5 +142,5 @@ ChainStep makeTransformStep(const QString& id, const QJsonObject& params);
 // The reverse of buildTransformFromStep: an AddTransform step that rebuilds
 // `tx`, read back out of it by the registry entry's describe(). `id` must be
 // the entry that built tx. Used when a stage comes from an editor that returns
-// the ITransform itself (MainWindow::createTransform).
+// the ITransform itself (transform_editor.h).
 ChainStep describeTransformStep(const QString& id, const ITransform& tx);

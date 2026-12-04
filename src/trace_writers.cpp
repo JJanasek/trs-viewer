@@ -5,6 +5,7 @@
 #include "file_format.h"
 #include "npz.h"
 
+#include <QFileInfo>
 #include <QSaveFile>
 
 #include <algorithm>
@@ -238,20 +239,59 @@ std::vector<uint8_t> buildTrsHeader(const TrsHeader& h, int32_t n_traces, int64_
     return v;
 }
 
-const FileFormatInfo* builtinTraceFormat(const QString& id) {
-    static const std::vector<FileFormatInfo> kFormats = [] {
-        std::vector<FileFormatInfo> f(3);
-        f[0].id = "trs";  f[0].name = "TRS";        f[0].extensions = {"trs"};
-        f[0].create = startWriter<TrsTraceWriter>;
-        f[1].id = "npy";  f[1].name = "NPY"; f[1].extensions = {"npy"};
-        f[1].create = startWriter<NpyTraceWriter>;
-        f[2].id = "npz";  f[2].name = "NPZ"; f[2].extensions = {"npz"};
-        f[2].create = startWriter<NpzTraceWriter>;
-        return f;
-    }();
-    for (const auto& f : kFormats)
-        if (f.id == id) return &f;
-    return nullptr;
+void addBuiltinTraceFormats(FileFormatRegistry& reg) {
+    FileFormatInfo trs;
+    trs.id = "trs";  trs.name = "TRS";  trs.extensions = {"trs"};
+    trs.open = [](TrsFile& f, const std::string& path, std::string& err) { return f.open(path, err); };
+    trs.create = startWriter<TrsTraceWriter>;
+    reg.add(std::move(trs));
+
+    FileFormatInfo list;
+    list.id = "trslist";  list.name = "Trace list";  list.extensions = {"trslist"};
+    list.open = [](TrsFile& f, const std::string& path, std::string& err) {
+        std::vector<std::string> parts;
+        return readTraceList(path, parts, err) && f.openCombined(parts, err, path, &openTraceFile);
+    };
+    list.open_memory = [](const QString& path) {
+        std::vector<std::string> parts;
+        std::string err;
+        int64_t bytes = 0;
+        if (readTraceList(path.toStdString(), parts, err))
+            for (const std::string& p : parts)
+                if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(QString::fromStdString(p));
+                    fmt && fmt->open_memory)
+                    bytes += fmt->open_memory(QString::fromStdString(p));
+        return bytes;
+    };
+    reg.add(std::move(list));
+
+    FileFormatInfo npy;
+    npy.id = "npy";  npy.name = "NPY";  npy.extensions = {"npy"};
+    npy.open = [](TrsFile& f, const std::string& path, std::string& err) {
+        // Memory-mapped; labels.npz / data.npy next to it give the labels.
+        if (!f.openNpy(path, err)) return false;
+        QString note, problem;
+        attachLabelsNextTo(f, QString::fromStdString(path), note, problem);
+        // What was found shows as the tab's labels; only a refusal is a note.
+        if (!problem.isEmpty()) f.addNote((problem + " The traces open without labels.").toStdString());
+        return true;
+    };
+    npy.open_memory = [](const QString& path) -> int64_t {
+        // The labels are read whole: about three times their file.
+        const QString labels = findLabelsNextTo(path);
+        return labels.isEmpty() ? 0 : 3 * QFileInfo(labels).size();
+    };
+    npy.create = startWriter<NpyTraceWriter>;
+    reg.add(std::move(npy));
+
+    FileFormatInfo npz;
+    npz.id = "npz";  npz.name = "NPZ";  npz.extensions = {"npz"};
+    npz.open = openNpzTraces;
+    // Read whole: the archive's entries, the traces taken from them and the
+    // trace set made of those, about three times the file (more compressed).
+    npz.open_memory = [](const QString& path) { return 3 * QFileInfo(path).size(); };
+    npz.create = startWriter<NpzTraceWriter>;
+    reg.add(std::move(npz));
 }
 
 bool saveTrsMatrix(const QString& path, const float* data, int32_t n_traces, int64_t n_samples,

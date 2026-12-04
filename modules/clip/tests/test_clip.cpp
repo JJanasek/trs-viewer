@@ -12,7 +12,6 @@
 TEST(ClipModule, IsRegisteredAfterTheBuiltins) {
     const TransformInfo* t = TransformRegistry::instance().find("clip");
     ASSERT_NE(t, nullptr) << "modules/ is not linked into this test";
-    EXPECT_EQ(t->editor_index, -1);
     EXPECT_GE(t - TransformRegistry::instance().all().data(), 15);
 }
 

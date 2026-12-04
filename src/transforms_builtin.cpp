@@ -4,8 +4,8 @@
 //
 // Most list their params, and the GUI asks for them with the generic
 // parameter dialog. The frequency-domain cleaners (Harmonic Notch onwards)
-// take frequencies in Hz through their own editors instead, picked by
-// editor_index (MainWindow::createTransform), which return the stage itself.
+// take frequencies in Hz through their own editors instead
+// (src/transform_editors_gui.cpp), which return the stage itself.
 // describe() reads a stage's parameters back either way.
 
 #include "transform_registry.h"
@@ -372,7 +372,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 .arg(paramBool(p, "odd_only") ? " odd" : "").arg(paramReal(p, "q"))
                 .arg(paramBool(p, "zero_phase") ? "zero-phase" : "causal");
         };
-        t.editor_index = 11;
         r.add(std::move(t));
     }
     // ---- 12: Spectral Excise ----
@@ -412,7 +411,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 .arg(b.size()).arg(b.size() == 1 ? "" : "s")
                 .arg(paramInt(p, "phase") == 1 ? "random" : "keep");
         };
-        t.editor_index = 12;
         r.add(std::move(t));
     }
     // ---- 13: Periodic Subtract ----
@@ -447,7 +445,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 : QString("auto T in [%1, %2]")
                       .arg(paramInt(p, "period_min", 8)).arg(paramInt(p, "period_max", 100000));
         };
-        t.editor_index = 13;
         r.add(std::move(t));
     }
     // ---- 14: Demodulate ----
@@ -483,7 +480,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                 .arg(paramReal(p, "center")).arg(paramReal(p, "bandwidth"))
                 .arg(paramInt(p, "output") == 1 ? "baseband" : "envelope");
         };
-        t.editor_index = 14;
         r.add(std::move(t));
     }
 }

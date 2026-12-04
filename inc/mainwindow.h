@@ -219,13 +219,10 @@ private slots:
     void onMeasurementUpdated(int64_t s1, double v1,
                                int64_t s2, double v2, bool has_p2);
     void onThemeChanged(int index);
-    void onExportTrs();
     void onAlignTraces();
     void onLoadNpyHeatmap();
     void onLoadSpectrumNpz();
     void onOpenNpyTraces();
-    void onExportNpy();
-    void onExportNpz();
     void onExportFormat(const QString& format_id);
     void onExportDataset();
     void onDragAlignChanged();
@@ -240,25 +237,15 @@ private:
     void updateTraceDataDisplay();
     void rebuildTransformList();
     void pipelineChanged(bool prepare = true);
-    // A new stage of transform-registry entry `id`, with its parameter dialog;
-    // nullptr when cancelled. params_out (if given) receives the parameters, as
-    // a chain step stores them.
+    // A new stage of transform-registry entry `id`, with its own editor
+    // (transform_editor.h) or the parameter dialog, starting from `initial`;
+    // nullptr when cancelled. params_out (if given) receives the parameters,
+    // as a chain step stores them.
     std::shared_ptr<ITransform> createTransformById(const QString& id,
-                                                    QJsonObject* params_out = nullptr);
-    // The built-in stages' own editors, by their original number
-    // (TransformInfo::editor_index).
-    std::shared_ptr<ITransform> createTransform(int editor_index);
+                                                    QJsonObject* params_out = nullptr,
+                                                    const QJsonObject& initial = {});
     // File › Export in `fmt`, for every format (file_format.h).
     void exportTraces(const FileFormatInfo& fmt);
-    // Split out of createTransform()'s switch because, unlike the other
-    // stages, these two are configured in real frequency units and so need
-    // the sample-rate plumbing (and, for excision, a band table) that would
-    // otherwise bloat that switch past reading.
-    std::shared_ptr<ITransform> createHarmonicNotchTransform();
-    std::shared_ptr<ITransform> createSpectralExciseTransform(
-        const std::vector<SpectralBand>& initial = {});
-    std::shared_ptr<ITransform> createPeriodicSubtractTransform();
-    std::shared_ptr<ITransform> createDemodulateTransform();
 
     // Shared tail of onAddTransform() — see its definition.
     void addTransformToPipeline(std::shared_ptr<ITransform> tx);
@@ -275,7 +262,6 @@ private:
     void onDiscardAlignment();
     void refreshPatternBands(Dataset& ds);
     Dataset* datasetOf(const std::shared_ptr<TrsFile>& file);
-    void openNpyTraces(const QString& path);
     // The t-test on every bit of a label: heatmap, table, saving.
     // Shows an opened trace file in a new tab; recent_path (if not empty)
     // goes to Recent files.

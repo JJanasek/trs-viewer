@@ -89,10 +89,10 @@ TEST(ModuleContract, NoRegistryRefusedAnEntry) {
 }
 
 TEST(ModuleContract, StagesBuildFromTheirDefaults) {
-    // Only a stage with its own GUI editor may lack ParamSpecs and so not
-    // build from an empty parameter set.
+    // A stage that lists ParamSpecs builds from their defaults. One without
+    // may need its own GUI editor (test_gui_contract checks it has one).
     for (const TransformInfo& t : TransformRegistry::instance().all())
-        if (t.editor_index < 0)
+        if (!t.params.empty())
             EXPECT_NE(TransformRegistry::instance().make(t.id, {}), nullptr) << t.id.toStdString();
     EXPECT_GE(stages().size(), 10u);
 }

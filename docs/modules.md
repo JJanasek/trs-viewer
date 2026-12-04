@@ -110,8 +110,23 @@ That entry gives the stage:
 | `detail` | Text in brackets in a chain step list. Defaults to `key=value, …`. |
 | `matches` | Finds the entry from a stage's `name()`. Defaults to "starts with `short_name`". |
 
-`describe` and `editor_index` exist for the built-in stages only (they have
-their own editors in the GUI). A module leaves them unset.
+`describe` reads a stage's `Params` back off the stage. It is needed only by
+a stage with its own GUI editor: one whose parameters the generic dialog
+can't ask for well (frequencies in Hz against the sample rate, a table of
+bands). Such an editor is registered next to the stage, in a `_gui.cpp`:
+
+```cpp
+#include "transform_editor.h"
+
+static const RegisterTransformEditor reg_editor({"my_stage",
+    [](QWidget* parent, const TrsHeader& h, const Params& initial)
+        -> std::shared_ptr<ITransform> {
+        // ask, using h.sample rate; nullptr when cancelled
+    }});
+```
+
+The built-in frequency-domain cleaners do this, in
+`src/transform_editors_gui.cpp`. Every other stage just lists `params`.
 
 ### Parameters
 
@@ -206,12 +221,19 @@ const RegisterAnalysis reg([] {
     AnalysisInfo a;
     a.id        = "peak";
     a.menu_text = "&Peak of all traces…";
+    a.tooltip   = "The largest |sample| of each trace, as a curve.";
     a.run       = runPeak;
     return a;
 }());
 
 }  // namespace
 ```
+
+`menu` picks the menu: `Analyze` (the default), `Process` for a tool that
+changes the traces, `LoadResult` for File › Load Result, or `None` for one
+run only by its id. `order` places it in that menu (in Analyze a separator
+falls before 90 and before 150). An entry in a menu needs `menu_text` and a
+`tooltip`; the GUI contract test checks both.
 
 What the `Workspace` offers:
 
@@ -269,8 +291,9 @@ stays open while a range is drawn on the plot, and a matrix result view.
 `modules/align/` changes the tab (it stores an alignment).
 `modules/patterns/` edits a tab's state in place (its pattern list), with
 undo, from a dialog bound to one file while other tabs come and go.
-`modules/crop/` is not in the Analyze menu (`listed = false`): the main
-window runs it by its id from the Process menu.
+`modules/crop/` and `modules/patterns/` change the traces, so they go in
+the Process menu (`menu = AnalysisInfo::Menu::Process`); the t-test's curve
+loader goes in File › Load Result (`Menu::LoadResult`).
 `modules/ttest/` is split over several files (the dialog and its runs, the
 result views, a header between them) and also serves a built-in chain step.
 
@@ -417,8 +440,11 @@ Rules:
   the header of the file they come from, for its scale and field names.
 - **`finish()` is not called** after a failure or a cancelled export: clean up
   in the destructor.
-- **Extensions are unique**: `trs`, `trslist`, `npy`, `npz` and any extension
-  another format has are refused.
+- **Extensions are unique**: the built-in formats (`trs`, `trslist`, `npy`,
+  `npz`, registered the same way in `src/trace_writers.cpp`) are there first,
+  and an extension another format has is refused.
+- **A format read whole** sets `open_memory(path)` to the bytes it will hold,
+  so the GUI asks before a large file opens.
 - From code, `exportTracesWith(format, path, file, range, pipeline, progress,
   err)` runs the same export, and `openTraceFile()` (`inc/npz.h`) opens any
   registered format.

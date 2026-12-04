@@ -504,17 +504,11 @@ void attachLabelsNextTo(TrsFile& f, const QString& npy_path, QString& note, QStr
 }
 
 bool openTraceFile(TrsFile& f, const std::string& path, std::string& error) {
-    const QString qpath = QString::fromStdString(path);
-    if (qpath.endsWith(".npz", Qt::CaseInsensitive)) return openNpzTraces(f, path, error);
-    // A format a module added (file_format.h), by the file's extension.
-    if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(qpath); fmt && fmt->open)
+    // By the file's extension (file_format.h); anything else is tried as TRS.
+    if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(QString::fromStdString(path));
+        fmt && fmt->open)
         return fmt->open(f, path, error);
-    if (!qpath.endsWith(".npy", Qt::CaseInsensitive)) return f.open(path, error);
-    if (!f.openNpy(path, error)) return false;
-    QString note, problem;
-    attachLabelsNextTo(f, qpath, note, problem);
-    f.addNote(problem.toStdString());
-    return true;
+    return f.open(path, error);
 }
 
 QStringList traceFilesInFolder(const QString& folder) {

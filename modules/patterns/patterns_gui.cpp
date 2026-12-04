@@ -620,7 +620,10 @@ void runPatternEditor(Workspace& ws) {
 const RegisterAnalysis reg([] {
     AnalysisInfo a;
     a.id     = "patterns";
-    a.listed = false;          // the main window has it in its Process menu
+    a.menu_text = "&Patterns…";
+    a.tooltip   = "Mark several regions, align each on its own and keep the shifts for the t-test";
+    a.menu      = AnalysisInfo::Menu::Process;
+    a.order     = 10;
     a.run    = runPatternEditor;
     return a;
 }());

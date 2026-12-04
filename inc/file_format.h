@@ -1,8 +1,9 @@
 #pragma once
 
 // ---------------------------------------------------------------------------
-// File format registry: trace file formats that live outside the core, by a
-// stable id.
+// File format registry: every trace file format, by a stable id. The
+// built-in ones (trs, trslist, npy, npz) are registered first, the
+// modules' after them.
 //
 // A format registers itself with a file-level
 //
@@ -75,6 +76,11 @@ struct FileFormatInfo {
     // a read-only format.
     std::function<std::unique_ptr<TraceWriter>(const QString& path, const TraceSetShape& shape,
                                                QString& err)> create;
+
+    // Bytes that opening `path` holds in memory (a format read whole, the
+    // labels read with it), for a warning before a large one opens. Unset:
+    // the file is mapped, nothing to warn about.
+    std::function<int64_t(const QString& path)> open_memory;
 };
 
 class FileFormatRegistry : public Registry<FileFormatInfo> {
@@ -82,7 +88,7 @@ public:
     static FileFormatRegistry& instance();
 
     // False (and nothing added) if the id is empty or taken, an extension is
-    // built in or taken, or the format can neither read nor write.
+    // taken (the built-in ones are), or the format can neither read nor write.
     bool add(FileFormatInfo info);
 
     // By the extension of `path`; nullptr if no registered format has it.
@@ -111,11 +117,12 @@ struct TraceExportRange {
     int64_t read_lo = 0, read_hi = 0;
 };
 
-// The built-in export formats, by id: "trs" (the source file's sample coding
-// and header fields), "npy" (a float32 matrix, one row per trace) and "npz"
-// (traces.npy, and data.npy with the data bytes). They are not in the
-// registry, which is for the formats modules add; nullptr for another id.
-const FileFormatInfo* builtinTraceFormat(const QString& id);
+// The built-in formats, added to `reg` by FileFormatRegistry::instance():
+// "trs" (writes the source file's sample coding and header fields),
+// "trslist" (a list of trace files opened as one; read only), "npy" (a
+// float32 matrix, one row per trace, with labels found next to it) and "npz"
+// (traces.npy, and data.npy with the data bytes).
+void addBuiltinTraceFormats(FileFormatRegistry& reg);
 
 // A TRS header for n_traces traces of n_samples samples in `source`'s sample
 // coding, with its description, data field definitions and set parameters;

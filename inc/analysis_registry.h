@@ -1,8 +1,8 @@
 #pragma once
 
 // ---------------------------------------------------------------------------
-// Analysis registry: the analyses in the Analyze menu that live outside the
-// main window, by a stable id.
+// Analysis registry: the analyses, tools and result loaders the menus run,
+// by a stable id.
 //
 // An analysis registers itself with a file-level
 //
@@ -24,14 +24,17 @@
 struct AnalysisInfo {
     // Stable identifier, lower_snake_case.
     QString id;
-    // The Analyze menu entry, with its mnemonic: "&SNR…".
+    // The menu entry, with its mnemonic: "&SNR…".
     QString menu_text;
     QString tooltip;
-    // Position in the menu: lower first; the same order sorts by id.
+    // Which menu has the entry: Analyze (compute a result), Process (change
+    // the traces: Patterns, Range Editor), File › Load Result (open a saved
+    // result), or None (run only by id, Workspace::runAnalysis()).
+    enum class Menu { Analyze, Process, LoadResult, None };
+    Menu menu = Menu::Analyze;
+    // Position in its menu: lower first; the same order sorts by id. In
+    // Analyze, a separator falls before 90 and before 150.
     int order = 1000;
-    // False: not in the Analyze menu. The main window runs it by its id from
-    // a place of its own (Crop & Merge, in the Process menu).
-    bool listed = true;
     // Runs the analysis, on the GUI thread, when its menu entry is chosen.
     std::function<void(Workspace&)> run;
 };
