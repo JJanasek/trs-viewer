@@ -60,24 +60,29 @@ bool openTraces(const std::vector<std::string>& inputs, TrsFile& f, std::string&
     return f.openCombined(paths, err, list, &openTraceFile);
 }
 
+bool pipelineFromSteps(const std::vector<ChainStep>& steps, const std::string& where,
+                       std::vector<std::shared_ptr<ITransform>>& out, std::string& err) {
+    out.clear();
+    for (const ChainStep& s : steps) {
+        if (s.kind == ChainStep::Kind::ClearPipeline) { out.clear(); continue; }
+        if (s.kind != ChainStep::Kind::AddTransform) {
+            err = where + ": only Add Transform and Clear Pipeline steps can be used as a pipeline ("
+                + s.summary().toStdString() + ")";
+            return false;
+        }
+        auto t = buildTransformFromStep(s);
+        if (!t) { err = where + ": a transform this build doesn't know"; return false; }
+        out.push_back(std::move(t));
+    }
+    return true;
+}
+
 bool pipelineFromChain(const std::string& path, std::vector<std::shared_ptr<ITransform>>& out,
                        std::string& err) {
     std::vector<ChainStep> steps;
     QString qerr;
     if (!loadChain(QString::fromStdString(path), steps, qerr)) { err = qerr.toStdString(); return false; }
-    out.clear();
-    for (const ChainStep& s : steps) {
-        if (s.kind == ChainStep::Kind::ClearPipeline) { out.clear(); continue; }
-        if (s.kind != ChainStep::Kind::AddTransform) {
-            err = path + ": only Add Transform and Clear Pipeline steps can be used as a pipeline ("
-                + s.summary().toStdString() + ")";
-            return false;
-        }
-        auto t = buildTransformFromStep(s);
-        if (!t) { err = path + ": a transform this build doesn't know"; return false; }
-        out.push_back(std::move(t));
-    }
-    return true;
+    return pipelineFromSteps(steps, path, out, err);
 }
 
 void shuffleTraces(std::vector<int32_t>& v, uint64_t seed) {

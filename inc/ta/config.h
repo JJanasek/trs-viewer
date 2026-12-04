@@ -95,8 +95,6 @@ KeyResult applyCrossfitKey(CrossfitStep& c, const std::string& key, const std::s
 // "4G", "512M", "1000000" → bytes; false if malformed.
 bool parseSize(const std::string& s, int64_t& bytes);
 
-// MemAvailable from /proc/meminfo, 0 if unknown.
-int64_t memAvailable();
 // The memory budget: the setting, or min(4 GiB, half of what is free).
 int64_t memBudget(const RunSettings& s);
 std::string formatBytes(int64_t b);

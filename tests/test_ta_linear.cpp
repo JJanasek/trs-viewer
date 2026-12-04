@@ -141,12 +141,8 @@ QString writeCapture(const QTemporaryDir& dir, int n, uint32_t seed) {
             x[static_cast<size_t>(t) * ns + s] = static_cast<int16_t>(val);
         }
     }
-    const auto bytes = buildNpy("<i2", {n, ns}, x.data(), x.size() * 2);
-    QFile f(cap + "/traces.npy");
-    f.open(QIODevice::WriteOnly);
-    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()));
-    f.close();
     QString err;
+    EXPECT_TRUE(saveNpy(cap + "/traces.npy", "<i2", {n, ns}, x.data(), x.size() * 2, err)) << err.toStdString();
     saveNpz(cap + "/labels.npz", {{"v.npy", buildNpy("<i2", {n}, v.data(), v.size() * 2)},
                                   {"k.npy", buildNpy("|u1", {n}, k.data(), k.size())}}, err);
     return cap;

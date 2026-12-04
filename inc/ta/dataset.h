@@ -6,6 +6,8 @@
 #include "processing.h"
 #include "trs_file.h"
 
+struct ChainStep;
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -53,7 +55,12 @@ bool parseRange(const std::string& s, int64_t n, int64_t& lo, int64_t& hi);
 // Files, folders and lists as the GUI opens them (one file, or one combined set).
 bool openTraces(const std::vector<std::string>& inputs, TrsFile& f, std::string& err);
 
-// A pipeline from a Chain file: its transform steps only.
+// A pipeline from Chain steps: Add Transform and Clear Pipeline only, anything
+// else is an error (never run without the whole pipeline). `where` prefixes errors.
+bool pipelineFromSteps(const std::vector<ChainStep>& steps, const std::string& where,
+                       std::vector<std::shared_ptr<ITransform>>& out, std::string& err);
+
+// The same from a Chain file.
 bool pipelineFromChain(const std::string& path, std::vector<std::shared_ptr<ITransform>>& out,
                        std::string& err);
 

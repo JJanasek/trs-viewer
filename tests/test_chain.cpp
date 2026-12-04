@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "chain.h"
 #include "processing.h"
+#include "ta/dataset.h"
 
 #include <QFile>
 #include <QJsonDocument>
@@ -475,4 +476,76 @@ TEST(Chain, ModuleStepNeedsItsId) {
     QString err;
     EXPECT_FALSE(chainStepFromJson(QJsonObject{{"kind", "module"}}, back, err));
     EXPECT_FALSE(err.isEmpty());
+}
+
+// Align and Export steps keep every field, with values that are none of the
+// defaults (chain.cpp's field table).
+TEST(Chain, AlignAndExportRoundTripEveryField) {
+    ChainStep a;
+    a.kind = ChainStep::Kind::Align;
+    a.align_method = 1;  a.first_trace = 7;  a.trace_count = 90;  a.ref_offset = 3;
+    a.ref_count = 4;     a.ref_first = 5'000'000'000LL;  a.ref_len = 321;  a.search_half = 55;
+    a.peak_use_abs = false;  a.discard_enabled = true;  a.min_corr = 0.83;  a.output_mode = 2;
+    a.align_tile_size = 400;  a.align_preview_tile = 2;
+    const ChainStep b = roundTrip(a);
+    EXPECT_EQ(b.kind, ChainStep::Kind::Align);
+    EXPECT_EQ(b.align_method, 1);       EXPECT_EQ(b.first_trace, 7);   EXPECT_EQ(b.trace_count, 90);
+    EXPECT_EQ(b.ref_offset, 3);         EXPECT_EQ(b.ref_count, 4);     EXPECT_EQ(b.ref_first, 5'000'000'000LL);
+    EXPECT_EQ(b.ref_len, 321);          EXPECT_EQ(b.search_half, 55);  EXPECT_FALSE(b.peak_use_abs);
+    EXPECT_TRUE(b.discard_enabled);     EXPECT_DOUBLE_EQ(b.min_corr, 0.83);
+    EXPECT_EQ(b.output_mode, 2);        EXPECT_EQ(b.align_tile_size, 400);  EXPECT_EQ(b.align_preview_tile, 2);
+
+    ChainStep e;
+    e.kind = ChainStep::Kind::Export;
+    e.export_format = 2;  e.exp_first = 11;  e.exp_count = 22;  e.use_last_alignment = false;
+    e.path = "/tmp/x.npz";  e.tile_idx = 3;  e.export_crop = true;
+    const ChainStep f = roundTrip(e);
+    EXPECT_EQ(f.kind, ChainStep::Kind::Export);
+    EXPECT_EQ(f.export_format, 2);  EXPECT_EQ(f.exp_first, 11);  EXPECT_EQ(f.exp_count, 22);
+    EXPECT_FALSE(f.use_last_alignment);  EXPECT_EQ(f.path, "/tmp/x.npz");
+    EXPECT_EQ(f.tile_idx, 3);  EXPECT_TRUE(f.export_crop);
+}
+
+// A step as files store it: the keys are fixed, and a missing one gives the
+// ChainStep default.
+TEST(Chain, StepsReadByTheirFileKeys) {
+    QString err;
+    ChainStep s;
+    ASSERT_TRUE(chainStepFromJson(QJsonObject{{"kind", "run_ttest"}, {"ttest_bit_mask", 4},
+                                              {"ttest_first_sample", 1e10}, {"ttest_abs", true}},
+                                  s, err)) << err.toStdString();
+    EXPECT_EQ(s.kind, ChainStep::Kind::RunTTest);
+    EXPECT_EQ(s.ttest_bit_mask, 4);
+    EXPECT_EQ(s.ttest_first_sample, 10'000'000'000LL);
+    EXPECT_TRUE(s.ttest_abs);
+    EXPECT_EQ(s.tile_idx, -1);           // missing: the default
+    EXPECT_TRUE(s.use_last_alignment);
+    EXPECT_EQ(s.ttest_order, 1);
+
+    const QJsonObject o = chainStepToJson(s);
+    EXPECT_EQ(o.value("kind").toString(), "run_ttest");
+    EXPECT_EQ(o.value("ttest_bit_mask").toInt(), 4);
+    EXPECT_FALSE(o.contains("align_method"));   // only the kind's own fields
+
+    EXPECT_FALSE(chainStepFromJson(QJsonObject{{"kind", "no_such_step"}}, s, err));
+}
+
+// The CLI's pipeline from Chain steps: transforms in order, Clear Pipeline
+// restarts, any other step refuses (never run a model without its pipeline).
+TEST(ChainPipeline, TransformStepsOnly) {
+    std::vector<ChainStep> steps;
+    steps.push_back(makeTransformStep("abs", {}));
+    ChainStep clear; clear.kind = ChainStep::Kind::ClearPipeline;
+    steps.push_back(clear);
+    steps.push_back(makeTransformStep("abs", {}));
+    steps.push_back(makeTransformStep("negate", {}));
+    std::vector<std::shared_ptr<ITransform>> out;
+    std::string err;
+    ASSERT_TRUE(ta::pipelineFromSteps(steps, "here", out, err)) << err;
+    EXPECT_EQ(out.size(), 2u);
+
+    ChainStep align; align.kind = ChainStep::Kind::Align;
+    steps.push_back(align);
+    EXPECT_FALSE(ta::pipelineFromSteps(steps, "here", out, err));
+    EXPECT_EQ(err.rfind("here: only Add Transform", 0), 0u) << err;
 }

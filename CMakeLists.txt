@@ -174,6 +174,8 @@ add_library(trs-core STATIC
     src/align.cpp
     src/spectral.cpp
     src/chain.cpp
+    src/label_def.cpp
+    src/memory_info.cpp
     src/ta/dataset.cpp
     src/ta/target.cpp
     src/ta/class_stats.cpp

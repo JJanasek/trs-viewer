@@ -1,4 +1,5 @@
 #include "xcorr.h"
+#include "memory_info.h"
 #include "dsp.h"
 #include "trace_window.h"
 
@@ -45,19 +46,6 @@ struct WelfordColumns {
 
 }  // namespace
 
-// Returns available system memory in MB, or -1 if unknown.
-static double availableMemMB() {
-#ifdef __linux__
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    long val;
-    while (f >> key >> val) {
-        if (key == "MemAvailable:") return val / 1024.0;
-        std::string unit; f >> unit;
-    }
-#endif
-    return -1.0;  // unknown — fall back to fixed limit
-}
 
 #ifdef _OPENMP
 #  include <omp.h>
@@ -167,7 +155,8 @@ bool computeXCorr(
             peak_mb = std::max({phase_G, phase_AV, phase_C}) / (1024.0 * 1024.0);
         }
         // Use 80% of actual available memory as limit; fall back to 4 GB on unknown platforms.
-        double avail = availableMemMB();
+        const int64_t avail_b = memoryAvailableBytes();
+        const double avail = avail_b > 0 ? static_cast<double>(avail_b) / (1024.0 * 1024.0) : -1.0;
         double limit = (avail > 0) ? avail * 0.80 : 4096.0;
         if (peak_mb > limit) {
             int peak_i  = static_cast<int>(peak_mb);
@@ -633,4 +622,24 @@ bool computeTemplateMatch(
     out.tm_traces.reserve(kept.size());
     for (const KeptTrace& kt : kept) out.tm_traces.push_back(kt.trace);
     return true;
+}
+
+std::vector<std::pair<int64_t, int64_t>> findMatchRanges(const XCorrResult& r, int32_t row, float thr) {
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    if (row < 0 || row >= r.rows || r.cols <= 0) return ranges;
+    const float* v = r.matrix.data() + static_cast<size_t>(row) * static_cast<size_t>(r.cols);
+    const int64_t stride  = std::max<int32_t>(1, r.tm_lag_stride);
+    const int64_t min_sep = std::max<int64_t>(1, r.tm_template_len / stride);   // in lag columns
+    int64_t lag = 0;
+    while (lag < r.cols) {
+        if (!(v[lag] >= thr)) { lag++; continue; }
+        int64_t best = lag;
+        const int64_t end = std::min<int64_t>(r.cols, lag + min_sep);
+        for (int64_t j = lag + 1; j < end; j++)
+            if (v[j] > v[best]) best = j;
+        const int64_t start = r.tm_search_first_sample + best * stride;
+        ranges.push_back({start, start + r.tm_template_len});
+        lag = best + min_sep;
+    }
+    return ranges;
 }

@@ -1209,6 +1209,32 @@ struct GuiTestAccess {
             if (!w.activeDs().pipeline.empty()) drv.fail("the Clip stage was not removed");
         });
         drv.step([this]() { return drv.dialogsAnswered(); });
+
+        // A built-in stage through the same ParamSpec dialog, with its live
+        // output line: STFT of 4000 samples, window 64, hop 32.
+        drv.onDialog("STFT Magnitude — parameters", [this](QDialog* d) {
+            const auto spins = d->findChildren<QSpinBox*>();
+            if (spins.size() != 2) return false;
+            spins[0]->setValue(64);
+            spins[1]->setValue(32);
+            bool shown = false;
+            for (auto* l : d->findChildren<QLabel*>())
+                shown |= l->text().startsWith("124 windows × 33 bins");
+            if (!shown) drv.fail("the STFT dialog doesn't show the output size");
+            return clickOk(d);
+        });
+        drv.then([this]() {
+            w.combo_transform_->setCurrentIndex(w.combo_transform_->findData("stft_magnitude"));
+            w.onAddTransform();
+            const auto& pl = w.activeDs().pipeline;
+            if (pl.size() != 1 || pl[0]->transformedCount(4000) != 124 * 33) {
+                drv.fail("the pipeline is not one STFT stage of 124 × 33");
+                return;
+            }
+            w.list_transforms_->setCurrentRow(0);
+            w.onRemoveTransform();
+        });
+        drv.step([this]() { return drv.dialogsAnswered(); });
     }
 
     // The Pattern editor (modules/patterns) changes the tab through the

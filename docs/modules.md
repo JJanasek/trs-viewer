@@ -22,7 +22,8 @@ A module can add:
 `modules/clip/clip.cpp` is the complete example. To add your own stage:
 
 1. Create `modules/<your_module>/<anything>.cpp`.
-2. Write a class that implements `ITransform` (`inc/processing.h`).
+2. Write a class that implements `ITransform` (`inc/processing.h`). Deriving
+   from `CopyableTransform<YourClass>` gives it a `clone()` that copies it.
 3. Register it with a file-level `RegisterTransform`.
 4. Rebuild. No other file changes: CMake picks up every `.cpp` under `modules/`.
 
@@ -31,16 +32,13 @@ A module can add:
 
 namespace {
 
-class GainTransform : public ITransform {
+class GainTransform : public CopyableTransform<GainTransform> {
 public:
     explicit GainTransform(float gain) : gain_(gain) {}
     std::string name() const override { return "Gain ×" + std::to_string(gain_); }
     int64_t apply(float* buf, int64_t count, int64_t) override {
         for (int64_t i = 0; i < count; i++) buf[i] *= gain_;
         return count;
-    }
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<GainTransform>(*this);
     }
 private:
     float gain_;
@@ -109,7 +107,8 @@ The full contract is in the comments of `inc/processing.h`. The parts that
 matter most:
 
 - **`clone()` must be a deep copy.** Analyses run on worker threads, each
-  with its own clone of every stage.
+  with its own clone of every stage. `CopyableTransform`'s copy is one as long
+  as the members are values (not raw pointers or shared buffers).
 - **`apply()` may be called on a piece of a trace.** If your stage keeps
   state between samples, return `true` from `requiresSequential()` and clear
   the state in `reset()`. If it only works on a whole trace at once (a

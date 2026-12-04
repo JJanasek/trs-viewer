@@ -20,6 +20,13 @@ using AlignProgress = std::function<bool(int done, int total)>;
 // offset.
 inline constexpr int32_t kAlignDiscardShift = INT32_MIN;
 
+// How many of `shifts` keep their trace (are not kAlignDiscardShift).
+inline int32_t keptTraceCount(const std::vector<int32_t>& shifts) {
+    int32_t n = 0;
+    for (int32_t s : shifts) n += s != kAlignDiscardShift;
+    return n;
+}
+
 struct AlignResult {
     // shifts[i]: the feature in trace i is shifts[i] samples later than in the
     // reference trace.  Positive → advance read pointer (skip first shifts[i]

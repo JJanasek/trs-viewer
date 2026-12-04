@@ -21,6 +21,7 @@
 #include "param_dialog.h"
 #include "gui_common.h"
 #include "freq_entry.h"
+#include "label_def.h"
 #include "heatmap_window.h"
 #include "analysis_registry.h"
 #include "chain_step_registry.h"
@@ -3448,9 +3449,9 @@ std::shared_ptr<ITransform> MainWindow::createDemodulateTransform() {
 // ---------------------------------------------------------------------------
 
 // A new pipeline stage of registry entry `id`, asking the user for its
-// parameters. The built-in stages have their own editors (createTransform()
-// below); any other entry gets the generic dialog built from its ParamSpecs,
-// or none when it has no parameters.
+// parameters: with the generic dialog built from its ParamSpecs (none when it
+// has no parameters), or with its own editor (createTransform() below) for
+// the frequency-domain cleaners.
 std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
                                                             QJsonObject* params_out) {
     const TransformInfo* info = TransformRegistry::instance().find(id);
@@ -3463,9 +3464,15 @@ std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
     }
 
     Params params = normalizedParams(info->params, {});
+    std::function<QString(const Params&)> preview;
+    if (info->preview && hasTraceDs() && activeDs().file) {
+        // The stage sees the output of the pipeline before it.
+        const int64_t n = processedCountForRaw(activeDs().pipeline, activeDs().file->header().num_samples);
+        preview = [info, n](const Params& p) { return info->preview(p, n); };
+    }
     if (!info->params.empty()
         && !editParams(this, info->shortName() + " — parameters", info->summary,
-                       info->params, params))
+                       info->params, params, preview))
         return nullptr;
     auto tx = info->make(params);
     if (!tx) {
@@ -3479,230 +3486,6 @@ std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
 
 std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
     switch (idx) {
-    case 0: return std::make_shared<AbsTransform>();
-    case 1: return std::make_shared<NegateTransform>();
-    case 2: {
-        bool ok;
-        int w = QInputDialog::getInt(this, "Moving Average",
-                                     "Window size (samples):",
-                                     64, 2, 1'000'000, 1, &ok);
-        if (!ok) return nullptr;
-        return std::make_shared<MovingAverageTransform>(w);
-    }
-    case 3: {
-        QDialog d(this);
-        d.setWindowTitle("Window Resample — parameters");
-        auto* fl = new QFormLayout(&d);
-
-        auto* sp_win = new QSpinBox; sp_win->setRange(2, 1'000'000); sp_win->setValue(64);
-        sp_win->setToolTip("Samples averaged into each output point.");
-        auto* sp_overlap = new QDoubleSpinBox;
-        sp_overlap->setRange(0.0, 1.0);
-        sp_overlap->setSingleStep(0.05);
-        sp_overlap->setDecimals(2);
-        sp_overlap->setValue(0.0);
-        sp_overlap->setToolTip("Fraction of each window reused by the next one (0 = "
-                               "non-overlapping blocks, closer to 1 = windows slide by "
-                               "just a few samples at a time).");
-
-        fl->addRow("Window size (samples):", sp_win);
-        fl->addRow("Overlap (0-1):",          sp_overlap);
-
-        // Show approximate output size as the user adjusts parameters.
-        auto* lbl_out = new QLabel;
-        fl->addRow("Output samples/trace:", lbl_out);
-        int n_samples = activeDs().file ? activeDs().file->header().num_samples : 0;
-        auto updateOut = [&]() {
-            int W = sp_win->value();
-            int hop = std::max(1, static_cast<int>(
-                std::llround(W * (1.0 - sp_overlap->value()))));
-            if (n_samples >= W) {
-                int64_t nw = (n_samples - W) / hop + 1;
-                lbl_out->setText(QString("%1  (hop = %2 samples)").arg(nw).arg(hop));
-            } else {
-                lbl_out->setText("Window larger than trace — no output");
-            }
-        };
-        updateOut();
-        connect(sp_win, QOverload<int>::of(&QSpinBox::valueChanged), [&](int){ updateOut(); });
-        connect(sp_overlap, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                [&](double){ updateOut(); });
-
-        addOkCancel(fl, &d);
-        if (d.exec() != QDialog::Accepted) return nullptr;
-
-        return std::make_shared<WindowResampleTransform>(
-            sp_win->value(), static_cast<float>(sp_overlap->value()));
-    }
-    case 4: {
-        bool ok;
-        int s = QInputDialog::getInt(this, "Stride Resample",
-                                     "Stride (keep every Nth sample):",
-                                     4, 2, 1'000'000, 1, &ok);
-        if (!ok) return nullptr;
-        return std::make_shared<StrideResampleTransform>(s);
-    }
-    case 5: {
-        bool ok;
-        double v = QInputDialog::getDouble(this, "Offset",
-                                           "Value added to every sample:",
-                                           0.0, -1e9, 1e9, 6, &ok);
-        if (!ok) return nullptr;
-        return std::make_shared<OffsetTransform>(static_cast<float>(v));
-    }
-    case 6: {
-        bool ok;
-        double v = QInputDialog::getDouble(this, "Scale",
-                                           "Factor multiplied with every sample:",
-                                           1.0, -1e9, 1e9, 6, &ok);
-        if (!ok) return nullptr;
-        return std::make_shared<ScaleTransform>(static_cast<float>(v));
-    }
-    case 7: {
-        const QStringList wins = windowNameList();
-        bool ok;
-        QString choice = QInputDialog::getItem(this, "FFT Magnitude",
-                                               "Window function:", wins, 1, false, &ok);
-        if (!ok) return nullptr;
-        using W = FFTMagnitudeTransform::Window;
-        W win = W::Hann;
-        if      (choice == "Rectangular") win = W::Rectangular;
-        else if (choice == "Hamming")     win = W::Hamming;
-        else if (choice == "Blackman")    win = W::Blackman;
-        return std::make_shared<FFTMagnitudeTransform>(win);
-    }
-    case 8: {
-        QDialog d(this);
-        d.setWindowTitle("STFT Magnitude — parameters");
-        auto* fl = new QFormLayout(&d);
-
-        auto* sp_win = new QSpinBox; sp_win->setRange(4, 1<<20); sp_win->setValue(256);
-        sp_win->setToolTip("Samples per FFT window. Powers of 2 are fastest.");
-        auto* sp_overlap = new QDoubleSpinBox;
-        sp_overlap->setRange(0.0, 1.0);
-        sp_overlap->setSingleStep(0.05);
-        sp_overlap->setDecimals(2);
-        sp_overlap->setValue(0.5);
-        sp_overlap->setToolTip("Fraction of each window reused by the next one "
-                               "(hop = window × (1 - overlap)).");
-        auto* cmb = new QComboBox;
-        cmb->addItems(windowNameList());
-        cmb->setCurrentIndex(1);
-
-        fl->addRow("Window size (samples):", sp_win);
-        fl->addRow("Overlap (0-1):",          sp_overlap);
-        fl->addRow("Window function:",       cmb);
-
-        // Show the derived hop size and approximate output size as the user
-        // adjusts parameters.
-        auto* lbl_out = new QLabel;
-        fl->addRow("Output bins/trace:", lbl_out);
-        int n_samples = activeDs().file ? activeDs().file->header().num_samples : 0;
-        auto hopFromOverlap = [&]() {
-            int W = sp_win->value();
-            return std::max(1, static_cast<int>(std::llround(W * (1.0 - sp_overlap->value()))));
-        };
-        auto updateOut = [&]() {
-            int W = sp_win->value(), H = hopFromOverlap();
-            if (n_samples >= W) {
-                int64_t nw = (n_samples - W) / H + 1;
-                int64_t nb = W / 2 + 1;
-                lbl_out->setText(QString("%1 windows × %2 bins = %3 total  (hop = %4 samples)")
-                                     .arg(nw).arg(nb).arg(nw * nb).arg(H));
-            } else {
-                lbl_out->setText("Window larger than trace — no output");
-            }
-        };
-        updateOut();
-        connect(sp_win, QOverload<int>::of(&QSpinBox::valueChanged), [&](int){ updateOut(); });
-        connect(sp_overlap, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                [&](double){ updateOut(); });
-
-        addOkCancel(fl, &d);
-        if (d.exec() != QDialog::Accepted) return nullptr;
-
-        using W2 = STFTMagnitudeTransform::Window;
-        W2 win = W2::Hann;
-        switch (cmb->currentIndex()) {
-            case 0: win = W2::Rectangular; break;
-            case 2: win = W2::Hamming;     break;
-            case 3: win = W2::Blackman;    break;
-            default: break;
-        }
-        return std::make_shared<STFTMagnitudeTransform>(sp_win->value(), hopFromOverlap(), win);
-    }
-    case 9: {
-        bool ok;
-        double ns = QInputDialog::getDouble(this, "Gaussian Noise",
-                                            "Noise level (fraction of per-trace std):\n"
-                                            "e.g. 0.1 adds noise with σ = 10 % of the trace's own std",
-                                            0.1, 0.0, 1e6, 4, &ok);
-        if (!ok) return nullptr;
-        return std::make_shared<GaussianNoiseTransform>(static_cast<float>(ns));
-    }
-    case 10: {
-        QDialog d(this);
-        d.setWindowTitle("Filter — parameters");
-        auto* fl = new QFormLayout(&d);
-
-        auto* cmb_type = new QComboBox;
-        cmb_type->addItems({ "Lowpass", "Highpass", "Bandpass", "Notch" });
-        fl->addRow("Type:", cmb_type);
-
-        auto* sp_cutoff = new QDoubleSpinBox;
-        sp_cutoff->setRange(0.001, 0.999);
-        sp_cutoff->setSingleStep(0.01);
-        sp_cutoff->setDecimals(3);
-        sp_cutoff->setValue(0.1);
-        sp_cutoff->setToolTip("Fraction of Nyquist (half the sample rate) — TRS files "
-                              "don't reliably carry a real sample rate, so cutoff is "
-                              "expressed relative to it instead of Hz.\n"
-                              "0.1 = 10% of Nyquist. Lower = more smoothing (lowpass) "
-                              "or more high-frequency content removed (highpass).");
-        fl->addRow("Cutoff (× Nyquist, 0-1):", sp_cutoff);
-
-        auto* sp_q = new QDoubleSpinBox;
-        sp_q->setRange(0.05, 20.0);
-        sp_q->setSingleStep(0.1);
-        sp_q->setDecimals(2);
-        sp_q->setValue(0.707);
-        sp_q->setToolTip("Lowpass/Highpass: 0.707 (1/√2) is the maximally-flat "
-                         "response; higher peaks near the cutoff.\n"
-                         "Bandpass/Notch: higher Q = narrower band/notch.");
-        fl->addRow("Q:", sp_q);
-
-        auto* chk_zp = new QCheckBox("Zero-phase (filter forwards then backwards)");
-        chk_zp->setChecked(false);
-        chk_zp->setToolTip(
-            "A causal filter does not merely attenuate — it delays different "
-            "frequencies by different amounts, and a high-Q notch's delay "
-            "spikes right at the notch. Since the t-test, CPA, SNR and "
-            "alignment are all indexed by sample, that smears leakage along "
-            "the time axis and can look like a real change in where the "
-            "device leaks.\n\n"
-            "Running the filter forwards and then backwards cancels the phase "
-            "exactly: no delay, no smearing. Two things change:\n"
-            "  • the stop band gets twice as deep in dB, so design for half\n"
-            "  • the whole trace is needed at once, so a chunked export "
-            "switches to whole-trace reads");
-        fl->addRow("", chk_zp);
-
-        addOkCancel(fl, &d);
-        if (d.exec() != QDialog::Accepted) return nullptr;
-
-        using FT = BiquadFilterTransform::FilterType;
-        FT type = FT::Lowpass;
-        switch (cmb_type->currentIndex()) {
-            case 1: type = FT::Highpass; break;
-            case 2: type = FT::Bandpass; break;
-            case 3: type = FT::Notch;    break;
-            default: break;
-        }
-        auto filt = std::make_shared<BiquadFilterTransform>(
-            type, static_cast<float>(sp_cutoff->value()), static_cast<float>(sp_q->value()));
-        filt->setZeroPhase(chk_zp->isChecked());
-        return filt;
-    }
     case 11: return createHarmonicNotchTransform();
     case 12: return createSpectralExciseTransform();
     case 13: return createPeriodicSubtractTransform();
@@ -3762,7 +3545,7 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment
     // on how many traces it builds. Warn before allocating instead of
     // crashing partway through.
     const int to_build = static_cast<int>(std::min<int64_t>(max_display,
-        std::count_if(shifts.begin(), shifts.end(), [](int32_t shift) { return shift != kAlignDiscardShift; })));
+        keptTraceCount(shifts)));
     const int64_t bytes_per_trace = buf_len * static_cast<int64_t>(sizeof(float));
     if (!confirmMemory(msg_parent, bytes_per_trace * to_build,
                        QString("Building %1 aligned trace(s)").arg(to_build)))
@@ -4528,110 +4311,6 @@ void MainWindow::onChainEditor() {
 // Dataset export
 // ---------------------------------------------------------------------------
 
-struct LabelDef {
-    enum Type { RawValue, HammingWeight, Bit, BitRange };
-
-    QString name;
-    Type    type     = RawValue;
-    int     byte_off = 0;
-    int     byte_cnt = 1;    // bytes to read (RawValue, HW, BitRange)
-    bool    big_end  = false; // endianness (RawValue, BitRange)
-    int     bit_lo   = 0;    // Bit: bit index (0=LSB); BitRange: low bit (inclusive)
-    int     bit_hi   = 0;    // BitRange: high bit (inclusive)
-
-    static size_t bitsToElemSize(int bits) {
-        if (bits <=  8) return 1;
-        if (bits <= 16) return 2;
-        if (bits <= 32) return 4;
-        return 8;
-    }
-    static std::string bitsToNpyDtype(int bits) {
-        if (bits <=  8) return "|u1";
-        if (bits <= 16) return "<u2";
-        if (bits <= 32) return "<u4";
-        return "<u8";
-    }
-
-    std::string dtype() const {
-        switch (type) {
-            case HammingWeight: case Bit: return "|u1";
-            case BitRange:  return bitsToNpyDtype(bit_hi - bit_lo + 1);
-            case RawValue:
-                switch (byte_cnt) {
-                    case 1: return "|u1"; case 2: return "<u2";
-                    case 3: case 4: return "<u4"; default: return "<u8";
-                }
-        }
-        return "|u1";
-    }
-    size_t elem_size() const {
-        switch (type) {
-            case HammingWeight: case Bit: return 1;
-            case BitRange:  return bitsToElemSize(bit_hi - bit_lo + 1);
-            case RawValue:
-                switch (byte_cnt) {
-                    case 1: return 1; case 2: return 2;
-                    case 3: case 4: return 4; default: return 8;
-                }
-        }
-        return 1;
-    }
-
-    uint64_t readInt(const std::vector<uint8_t>& data, int off, int cnt, bool be) const {
-        int avail = static_cast<int>(data.size());
-        int n = std::min(cnt, avail - off);
-        if (n <= 0) return 0;
-        uint64_t val = 0;
-        if (be)
-            for (int i = 0; i < n; i++)      val = (val << 8) | data[off + i];
-        else
-            for (int i = n - 1; i >= 0; i--) val = (val << 8) | data[off + i];
-        return val;
-    }
-
-    uint64_t compute(const std::vector<uint8_t>& data) const {
-        int avail = static_cast<int>(data.size());
-        if (byte_off >= avail) return 0;
-        switch (type) {
-            case Bit:
-                return (data[byte_off] >> bit_lo) & 1u;
-            case HammingWeight: {
-                int cnt = std::min(byte_cnt, avail - byte_off);
-                uint32_t hw = 0;
-                for (int i = 0; i < cnt; i++)
-                    hw += static_cast<uint32_t>(__builtin_popcount(data[byte_off + i]));
-                return hw;
-            }
-            case BitRange: {
-                uint64_t val  = readInt(data, byte_off, byte_cnt, big_end);
-                int      width = bit_hi - bit_lo + 1;
-                uint64_t mask  = (width >= 64) ? ~0ULL : ((1ULL << width) - 1);
-                return (val >> bit_lo) & mask;
-            }
-            case RawValue:
-                return readInt(data, byte_off, byte_cnt, big_end);
-        }
-        return 0;
-    }
-
-    QString summary() const {
-        switch (type) {
-            case RawValue:
-                return QString("[raw %1B %2] %3  @  byte %4")
-                    .arg(byte_cnt).arg(big_end?"BE":"LE").arg(name).arg(byte_off);
-            case HammingWeight:
-                return QString("[HW %1B] %2  @  byte %3").arg(byte_cnt).arg(name).arg(byte_off);
-            case Bit:
-                return QString("[bit%1] %2  @  byte %3").arg(bit_lo).arg(name).arg(byte_off);
-            case BitRange:
-                return QString("[bits %1:%2, %3B %4] %5  @  byte %6")
-                    .arg(bit_hi).arg(bit_lo).arg(byte_cnt)
-                    .arg(big_end?"BE":"LE").arg(name).arg(byte_off);
-        }
-        return name;
-    }
-};
-
 static bool runAddLabelDialog(QWidget* parent, int max_byte, LabelDef& def)
 {
     QDialog d(parent);
@@ -4931,15 +4610,8 @@ void MainWindow::onExportDataset() {
                  static_cast<size_t>(written) * static_cast<size_t>(eff_ns) * sizeof(float))});
 
     for (int li = 0; li < labels.size(); li++) {
-        const LabelDef& ld = labels[li];
-        size_t es = ld.elem_size();
-        std::vector<uint8_t> buf(static_cast<size_t>(written) * es);
-        for (int32_t ti = 0; ti < written; ti++) {
-            uint64_t v = label_vals[li][ti];
-            std::memcpy(buf.data() + static_cast<size_t>(ti) * es, &v, es);
-        }
-        entries.push_back({ld.name.toStdString() + ".npy",
-            buildNpy(ld.dtype(), {written}, buf.data(), buf.size())});
+        label_vals[li].resize(static_cast<size_t>(written));   // the traces that were read
+        entries.push_back({labels[li].name.toStdString() + ".npy", labelColumnNpy(labels[li], label_vals[li])});
     }
 
     QString err;

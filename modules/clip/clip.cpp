@@ -11,7 +11,7 @@
 
 namespace {
 
-class ClipTransform : public ITransform {
+class ClipTransform : public CopyableTransform<ClipTransform> {
 public:
     ClipTransform(float low, float high) : low_(std::min(low, high)), high_(std::max(low, high)) {}
 
@@ -28,9 +28,6 @@ public:
         return count;
     }
 
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<ClipTransform>(*this);
-    }
 
 private:
     float low_, high_;

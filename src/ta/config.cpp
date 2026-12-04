@@ -1,4 +1,5 @@
 #include "ta/config.h"
+#include "memory_info.h"
 
 #include <cstdio>
 #include <fstream>
@@ -223,19 +224,9 @@ bool parseSize(const std::string& s, int64_t& bytes) {
     return true;
 }
 
-int64_t memAvailable() {
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    int64_t kb = 0;
-    std::string unit;
-    while (f >> key >> kb >> unit)
-        if (key == "MemAvailable:") return kb * 1024;
-    return 0;
-}
-
 int64_t memBudget(const RunSettings& s) {
     if (s.mem > 0) return s.mem;
-    const int64_t avail = memAvailable();
+    const int64_t avail = memoryAvailableBytes();
     const int64_t four = int64_t(4) << 30;
     return avail > 0 ? std::min(four, avail / 2) : int64_t(1) << 30;
 }

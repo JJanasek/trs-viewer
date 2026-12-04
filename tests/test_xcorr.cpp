@@ -492,3 +492,33 @@ TEST(ComputeTemplateMatch, DiscardedTracesGetNoRow) {
     const std::vector<int32_t> all_out(NT, kAlignDiscardShift);
     EXPECT_FALSE(computeTemplateMatch(&f, 0, 30, 10, 0, NT, 0, NS, 1, {}, all_out, res, noProgress(), err));
 }
+
+// The Template Match peak finder behind "Show on main plot".
+TEST(XCorrMatchRanges, OneRangePerRecurrenceAtTheBestLag) {
+    XCorrResult r;
+    r.method = XCorrMethod::TemplateMatch;
+    r.rows = 2; r.cols = 40;
+    r.tm_template_len = 8; r.tm_lag_stride = 2; r.tm_search_first_sample = 1000;
+    r.matrix.assign(80, 0.0f);
+    // Row 1: a run above 0.8 at lags 5..7 peaking at 6, one at lag 30.
+    float* v = r.matrix.data() + 40;
+    v[5] = 0.85f; v[6] = 0.95f; v[7] = 0.9f; v[30] = 0.81f; v[31] = 0.5f;
+    const auto m = findMatchRanges(r, 1, 0.8f);
+    ASSERT_EQ(m.size(), 2u);
+    EXPECT_EQ(m[0].first, 1012); EXPECT_EQ(m[0].second, 1020);   // lag 6: 1000 + 6·2
+    EXPECT_EQ(m[1].first, 1060); EXPECT_EQ(m[1].second, 1068);   // lag 30
+    EXPECT_TRUE(findMatchRanges(r, 0, 0.8f).empty());
+    EXPECT_TRUE(findMatchRanges(r, 2, 0.8f).empty());                // no such row
+    EXPECT_EQ(findMatchRanges(r, 1, 0.9f).size(), 1u);
+}
+
+TEST(XCorrMatchRanges, PeaksCloserThanATemplateCountOnce) {
+    XCorrResult r;
+    r.rows = 1; r.cols = 20;
+    r.tm_template_len = 10; r.tm_lag_stride = 1;
+    r.matrix.assign(20, 0.0f);
+    r.matrix[2] = 0.9f; r.matrix[8] = 0.95f;   // within one template of each other
+    const auto m = findMatchRanges(r, 0, 0.8f);
+    ASSERT_EQ(m.size(), 1u);
+    EXPECT_EQ(m[0].first, 8);
+}

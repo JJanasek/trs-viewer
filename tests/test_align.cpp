@@ -559,3 +559,8 @@ TEST(AlignmentState, RunAlignStepUntiledAndTiled) {
     EXPECT_FALSE(runAlignStep(&f, {}, s, res, [](int, int) { return false; }, err));
     EXPECT_EQ(err, "Cancelled.");
 }
+
+TEST(Align, KeptTraceCount) {
+    EXPECT_EQ(keptTraceCount({}), 0);
+    EXPECT_EQ(keptTraceCount({0, kAlignDiscardShift, -3, kAlignDiscardShift, 7}), 3);
+}

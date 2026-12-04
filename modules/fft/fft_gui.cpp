@@ -4,6 +4,7 @@
 
 #include "align.h"
 #include "analysis_registry.h"
+#include "fft_spectrum.h"
 #include "figure_dialog.h"
 #include "freq_entry.h"
 #include "gui_common.h"
@@ -331,43 +332,6 @@ void showSpectralLineDialog(Workspace& ws, QWidget* parent, PlotWidget* pw,
 // FFT Spectrum
 // ---------------------------------------------------------------------------
 
-// Smallest power of two >= n (n <= 1 -> 1).
-static int64_t nextPow2(int64_t n) {
-    if (n <= 1) return 1;
-    int64_t p = 1;
-    while (p < n) p <<= 1;
-    return p;
-}
-
-// The one-sided spectrum of x[0..n) as the FFT tab shows it: windowed, then
-// zero-padded to fft_in_n (padding after windowing never changes what the
-// window tapered), as amplitude (out_mode 0), dB (1) or phase (2). The window
-// (dialog index = WindowKind), FFT and amplitude scaling are the ones the
-// FFT Magnitude pipeline stage uses (dsp.h).
-static void spectrumOf(const float* x, int64_t n, const std::vector<float>& window,
-                       int64_t fft_in_n, int out_mode, Fft& fft, std::vector<float>& out)
-{
-    std::vector<float> in(static_cast<size_t>(fft_in_n), 0.0f);
-    const int64_t m = std::min<int64_t>({n, fft_in_n, static_cast<int64_t>(window.size())});
-    for (int64_t s = 0; s < m; ++s) in[static_cast<size_t>(s)] = x[s] * window[static_cast<size_t>(s)];
-    std::vector<std::complex<float>> f;
-    fft.forwardReal(in, f);
-    const int64_t bins = fft_in_n / 2 + 1;
-    out.assign(static_cast<size_t>(bins), 0.0f);
-    if (static_cast<int64_t>(f.size()) < bins) return;
-    if (out_mode == 2) {
-        for (int64_t k = 0; k < bins; ++k) out[static_cast<size_t>(k)] = std::arg(f[static_cast<size_t>(k)]);
-        return;
-    }
-    oneSidedAmplitude(f.data(), fft_in_n, out.data());
-    // Amplitude of the n samples, not of the zero-padded length.
-    const float rescale = static_cast<float>(fft_in_n) / static_cast<float>(std::max<int64_t>(1, n));
-    for (float& v : out) {
-        v *= rescale;
-        if (out_mode == 1) v = v > 0.0f ? 20.0f * std::log10(v) : -200.0f;
-    }
-}
-
 void runFft(Workspace& ws) {
     Workspace* const wsp = &ws;      // by value into the dialog's lambdas
     QWidget* const win = ws.window();
@@ -647,7 +611,7 @@ void runFft(Workspace& ws) {
                     auto spec = std::make_shared<std::vector<float>>();
                     spectrumOf(info->mean_trace.data(), static_cast<int64_t>(info->mean_trace.size()),
                                windowCoeffs(static_cast<WindowKind>(info->window_mode), info->win_n), info->fft_in_n,
-                               info->out_mode, fft, *spec);
+                               static_cast<SpectrumOut>(info->out_mode), fft, *spec);
                     info->spectrum = spec;
                     return true;
                 },
@@ -672,11 +636,8 @@ void runFft(Workspace& ws) {
         wsp->submitJob(QString("FFT of each trace — %1 traces of %2").arg(info->count).arg(now.name),
             [info, show_env, fft_out_n, out](JobContext& ctx) {
                 const std::vector<float> window = windowCoeffs(static_cast<WindowKind>(info->window_mode), info->win_n);
-                std::vector<double> acc_sum(static_cast<size_t>(fft_out_n), 0.0);
-                std::vector<float>  acc_min(static_cast<size_t>(fft_out_n),  std::numeric_limits<float>::max());
-                std::vector<float>  acc_max(static_cast<size_t>(fft_out_n), -std::numeric_limits<float>::max());
+                SpectrumAverage avg(fft_out_n);
                 std::vector<double> mean_sum(static_cast<size_t>(info->win_n), 0.0);
-                int64_t n_ok = 0;
 
                 std::vector<float> trace_buf;
                 Fft                fft_engine;
@@ -692,31 +653,24 @@ void runFft(Workspace& ws) {
                         continue;
                     for (int64_t s = 0; s < n_out && s < info->win_n; ++s)
                         mean_sum[static_cast<size_t>(s)] += trace_buf[static_cast<size_t>(s)];
-                    spectrumOf(trace_buf.data(), n_out, window, info->fft_in_n, info->out_mode, fft_engine, spec);
-                    for (int64_t k = 0; k < fft_out_n; ++k) {
-                        const float val = spec[static_cast<size_t>(k)];
-                        acc_sum[static_cast<size_t>(k)] += static_cast<double>(val);
-                        acc_min[static_cast<size_t>(k)] = std::min(acc_min[static_cast<size_t>(k)], val);
-                        acc_max[static_cast<size_t>(k)] = std::max(acc_max[static_cast<size_t>(k)], val);
-                    }
-                    ++n_ok;
+                    spectrumOf(trace_buf.data(), n_out, window, info->fft_in_n,
+                               static_cast<SpectrumOut>(info->out_mode), fft_engine, spec);
+                    avg.add(spec);
                 }
+                const int64_t n_ok = avg.count();
                 if (n_ok == 0) {
                     out->err = "No traces could be processed.";
                     return false;
                 }
                 info->n_traces = n_ok;
-                info->spectrum = std::make_shared<std::vector<float>>(static_cast<size_t>(fft_out_n));
-                for (int64_t k = 0; k < fft_out_n; ++k)
-                    (*info->spectrum)[static_cast<size_t>(k)] =
-                        static_cast<float>(acc_sum[static_cast<size_t>(k)] / static_cast<double>(n_ok));
+                info->spectrum = std::make_shared<std::vector<float>>(avg.mean());
                 info->mean_trace.resize(static_cast<size_t>(info->win_n));
                 for (int64_t s = 0; s < info->win_n; ++s)
                     info->mean_trace[static_cast<size_t>(s)] =
                         static_cast<float>(mean_sum[static_cast<size_t>(s)] / static_cast<double>(n_ok));
                 if (show_env && n_ok > 1) {
-                    info->spec_min = std::move(acc_min);
-                    info->spec_max = std::move(acc_max);
+                    info->spec_min = avg.min();
+                    info->spec_max = avg.max();
                 }
                 return true;
             },

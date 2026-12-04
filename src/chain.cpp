@@ -8,6 +8,11 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 
+#include <string>
+#include <type_traits>
+#include <variant>
+#include <vector>
+
 // ---------------------------------------------------------------------------
 // ChainStep::summary()
 // ---------------------------------------------------------------------------
@@ -119,119 +124,136 @@ ChainStep describeTransformStep(const QString& id, const ITransform& tx) {
 
 // ---------------------------------------------------------------------------
 // JSON persistence
+//
+// Every kind of step is a list of fields: its JSON key and the ChainStep
+// member it holds. The same list writes and reads the step, so the two can't
+// disagree. A key that is missing (or a file from before it existed) keeps
+// the member's default. The keys are in chain files on disk: never rename one.
 // ---------------------------------------------------------------------------
-static QString kindToStr(ChainStep::Kind k) {
-    switch (k) {
-    case ChainStep::Kind::AddTransform:  return "add_transform";
-    case ChainStep::Kind::ClearPipeline: return "clear_pipeline";
-    case ChainStep::Kind::Align:         return "align";
-    case ChainStep::Kind::Reload:        return "reload";
-    case ChainStep::Kind::Export:        return "export";
-    case ChainStep::Kind::ExportShifts:  return "export_shifts";
-    case ChainStep::Kind::LoadShifts:    return "load_shifts";
-    case ChainStep::Kind::RunTTest:      return "run_ttest";
-    case ChainStep::Kind::AlignPatterns: return "align_patterns";
-    case ChainStep::Kind::Module:        return "module";
+namespace {
+
+template <class T>
+struct JsonField {
+    const char* key;
+    std::variant<int T::*, int64_t T::*, double T::*, float T::*, bool T::*, uint8_t T::*,
+                 QString T::*, std::string T::*, QJsonObject T::*> member;
+};
+
+template <class T>
+void writeFields(const std::vector<JsonField<T>>& fields, const T& t, QJsonObject& o) {
+    for (const auto& f : fields) {
+        std::visit([&](auto m) {
+            using V = std::decay_t<decltype(t.*m)>;
+            if constexpr (std::is_same_v<V, int64_t> || std::is_same_v<V, float>)
+                o[f.key] = static_cast<double>(t.*m);   // JSON numbers are doubles
+            else if constexpr (std::is_same_v<V, uint8_t>)
+                o[f.key] = static_cast<int>(t.*m);
+            else if constexpr (std::is_same_v<V, std::string>)
+                o[f.key] = QString::fromStdString(t.*m);
+            else
+                o[f.key] = t.*m;
+        }, f.member);
     }
-    return QString();
 }
 
-static bool kindFromStr(const QString& s, ChainStep::Kind& out) {
-    if (s == "add_transform")  { out = ChainStep::Kind::AddTransform;  return true; }
-    if (s == "clear_pipeline") { out = ChainStep::Kind::ClearPipeline; return true; }
-    if (s == "align")          { out = ChainStep::Kind::Align;         return true; }
-    if (s == "reload")         { out = ChainStep::Kind::Reload;        return true; }
-    if (s == "export")         { out = ChainStep::Kind::Export;        return true; }
-    if (s == "export_shifts")  { out = ChainStep::Kind::ExportShifts;  return true; }
-    if (s == "load_shifts")    { out = ChainStep::Kind::LoadShifts;    return true; }
-    if (s == "run_ttest")      { out = ChainStep::Kind::RunTTest;      return true; }
-    if (s == "align_patterns") { out = ChainStep::Kind::AlignPatterns; return true; }
-    if (s == "module")         { out = ChainStep::Kind::Module;        return true; }
-    return false;
+template <class T>
+void readFields(const std::vector<JsonField<T>>& fields, const QJsonObject& o, T& t) {
+    for (const auto& f : fields) {
+        if (!o.contains(f.key)) continue;
+        const QJsonValue v = o.value(f.key);
+        std::visit([&](auto m) {
+            using V = std::decay_t<decltype(t.*m)>;
+            if constexpr (std::is_same_v<V, bool>)              t.*m = v.toBool(t.*m);
+            else if constexpr (std::is_same_v<V, int> || std::is_same_v<V, uint8_t>)
+                t.*m = static_cast<V>(v.toInt(t.*m));
+            else if constexpr (std::is_arithmetic_v<V>)
+                t.*m = static_cast<V>(v.toDouble(static_cast<double>(t.*m)));
+            else if constexpr (std::is_same_v<V, QString>)      t.*m = v.toString(t.*m);
+            else if constexpr (std::is_same_v<V, std::string>)  t.*m = v.toString().toStdString();
+            else                                                t.*m = v.toObject();
+        }, f.member);
+    }
 }
+
+using Kind = ChainStep::Kind;
+using S    = ChainStep;
+
+struct KindFields {
+    Kind kind;
+    const char* name;   // "kind" in the file
+    std::vector<JsonField<ChainStep>> fields;
+};
+
+const std::vector<KindFields>& kindTable() {
+    static const std::vector<KindFields> t = {
+        {Kind::AddTransform, "add_transform", {{"transform", &S::transform_id}, {"params", &S::transform_params}}},
+        {Kind::ClearPipeline, "clear_pipeline", {}},
+        {Kind::Align, "align", {
+            {"align_method", &S::align_method}, {"first_trace", &S::first_trace},
+            {"trace_count", &S::trace_count}, {"ref_offset", &S::ref_offset},
+            {"ref_count", &S::ref_count}, {"ref_first", &S::ref_first}, {"ref_len", &S::ref_len},
+            {"search_half", &S::search_half}, {"peak_use_abs", &S::peak_use_abs},
+            {"discard_enabled", &S::discard_enabled}, {"min_corr", &S::min_corr},
+            {"output_mode", &S::output_mode}, {"align_tile_size", &S::align_tile_size},
+            {"align_preview_tile", &S::align_preview_tile}}},
+        {Kind::Reload, "reload", {}},
+        {Kind::Export, "export", {
+            {"export_format", &S::export_format}, {"exp_first", &S::exp_first},
+            {"exp_count", &S::exp_count}, {"use_last_alignment", &S::use_last_alignment},
+            {"path", &S::path}, {"tile_idx", &S::tile_idx}, {"export_crop", &S::export_crop}}},
+        {Kind::ExportShifts, "export_shifts", {{"path", &S::path}}},
+        {Kind::LoadShifts, "load_shifts", {{"path", &S::path}}},
+        {Kind::RunTTest, "run_ttest", {
+            {"first_trace", &S::first_trace}, {"trace_count", &S::trace_count},
+            {"use_last_alignment", &S::use_last_alignment},
+            {"ttest_first_sample", &S::ttest_first_sample}, {"ttest_n_samples", &S::ttest_n_samples},
+            {"ttest_byte_idx", &S::ttest_byte_idx}, {"ttest_bit_mask", &S::ttest_bit_mask},
+            {"ttest_abs", &S::ttest_abs}, {"tile_idx", &S::tile_idx},
+            {"ttest_order", &S::ttest_order}, {"ttest_integrate", &S::ttest_integrate},
+            {"ttest_sanity", &S::ttest_sanity}, {"ttest_show_first", &S::ttest_show_first},
+            {"ttest_use_patterns", &S::ttest_use_patterns}}},
+        // Plus "patterns", the PatternDefs below.
+        {Kind::AlignPatterns, "align_patterns", {
+            {"first_trace", &S::first_trace}, {"trace_count", &S::trace_count},
+            {"pattern_strip", &S::pattern_strip}}},
+        {Kind::Module, "module", {{"module", &S::module_kind}, {"params", &S::module_params}}},
+    };
+    return t;
+}
+
+const KindFields* kindFields(Kind k) {
+    for (const auto& kf : kindTable()) if (kf.kind == k) return &kf;
+    return nullptr;
+}
+
+// PatternDef::method is an enum, stored as its number, so it is not in here.
+const std::vector<JsonField<PatternDef>>& patternFields() {
+    using P = PatternDef;
+    static const std::vector<JsonField<PatternDef>> f = {
+        {"name", &P::name}, {"raw_start", &P::raw_start}, {"raw_end", &P::raw_end},
+        {"search_half", &P::search_half}, {"peak_abs", &P::peak_abs}, {"min_corr", &P::min_corr},
+        {"ref_offset", &P::ref_offset}, {"ref_count", &P::ref_count}, {"refine_raw", &P::refine_raw},
+    };
+    return f;
+}
+
+}  // namespace
 
 QJsonObject chainStepToJson(const ChainStep& s) {
     QJsonObject o;
-    o["kind"] = kindToStr(s.kind);
-    switch (s.kind) {
-    case ChainStep::Kind::AddTransform:
-        o["transform"] = s.transform_id;
-        o["params"]    = s.transform_params;
-        break;
-    case ChainStep::Kind::ClearPipeline:
-    case ChainStep::Kind::Reload:
-        break; // no parameters
-    case ChainStep::Kind::Align:
-        o["align_method"]    = s.align_method;
-        o["first_trace"]     = s.first_trace;
-        o["trace_count"]     = s.trace_count;
-        o["ref_offset"]      = s.ref_offset;
-        o["ref_count"]       = s.ref_count;
-        o["ref_first"]       = static_cast<double>(s.ref_first);
-        o["ref_len"]         = static_cast<double>(s.ref_len);
-        o["search_half"]     = s.search_half;
-        o["peak_use_abs"]    = s.peak_use_abs;
-        o["discard_enabled"] = s.discard_enabled;
-        o["min_corr"]        = s.min_corr;
-        o["output_mode"]     = s.output_mode;
-        o["align_tile_size"]    = s.align_tile_size;
-        o["align_preview_tile"] = s.align_preview_tile;
-        break;
-    case ChainStep::Kind::Export:
-        o["export_format"]      = s.export_format;
-        o["exp_first"]          = s.exp_first;
-        o["exp_count"]          = s.exp_count;
-        o["use_last_alignment"] = s.use_last_alignment;
-        o["path"]                = s.path;
-        o["tile_idx"]             = s.tile_idx;
-        o["export_crop"]           = s.export_crop;
-        break;
-    case ChainStep::Kind::ExportShifts:
-    case ChainStep::Kind::LoadShifts:
-        o["path"] = s.path;
-        break;
-    case ChainStep::Kind::RunTTest:
-        o["first_trace"]        = s.first_trace;
-        o["trace_count"]        = s.trace_count;
-        o["use_last_alignment"] = s.use_last_alignment;
-        o["ttest_first_sample"] = static_cast<double>(s.ttest_first_sample);
-        o["ttest_n_samples"]    = static_cast<double>(s.ttest_n_samples);
-        o["ttest_byte_idx"]     = s.ttest_byte_idx;
-        o["ttest_bit_mask"]     = s.ttest_bit_mask;
-        o["ttest_abs"]          = s.ttest_abs;
-        o["tile_idx"]            = s.tile_idx;
-        o["ttest_order"]        = s.ttest_order;
-        o["ttest_integrate"]    = s.ttest_integrate;
-        o["ttest_sanity"]       = s.ttest_sanity;
-        o["ttest_show_first"]   = s.ttest_show_first;
-        o["ttest_use_patterns"] = s.ttest_use_patterns;
-        break;
-    case ChainStep::Kind::AlignPatterns: {
-        o["first_trace"]   = s.first_trace;
-        o["trace_count"]   = s.trace_count;
-        o["pattern_strip"] = s.pattern_strip;
+    const KindFields* kf = kindFields(s.kind);
+    if (!kf) return o;
+    o["kind"] = kf->name;
+    writeFields(kf->fields, s, o);
+    if (s.kind == Kind::AlignPatterns) {
         QJsonArray pa;
-        for (const auto& d : s.pattern_defs) {
+        for (const PatternDef& d : s.pattern_defs) {
             QJsonObject po;
-            po["name"]        = QString::fromStdString(d.name);
-            po["raw_start"]   = static_cast<double>(d.raw_start);
-            po["raw_end"]     = static_cast<double>(d.raw_end);
-            po["search_half"] = d.search_half;
-            po["method"]      = static_cast<int>(d.method);
-            po["peak_abs"]    = d.peak_abs;
-            po["min_corr"]    = d.min_corr;
-            po["ref_offset"]  = d.ref_offset;
-            po["ref_count"]   = d.ref_count;
-            po["refine_raw"]  = d.refine_raw;
+            writeFields(patternFields(), d, po);
+            po["method"] = static_cast<int>(d.method);
             pa.append(po);
         }
         o["patterns"] = pa;
-        break;
-    }
-    case ChainStep::Kind::Module:
-        o["module"] = s.module_kind;
-        o["params"] = s.module_params;
-        break;
     }
     return o;
 }
@@ -255,95 +277,40 @@ bool saveChain(const QString& path, const std::vector<ChainStep>& steps, QString
 }
 
 bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err) {
-    if (!kindFromStr(o.value("kind").toString(), s.kind)) {
-        err = "Unknown step kind \"" + o.value("kind").toString() + "\"";
+    const QString kind = o.value("kind").toString();
+    const KindFields* kf = nullptr;
+    for (const auto& k : kindTable()) if (kind == k.name) kf = &k;
+    if (!kf) {
+        err = "Unknown step kind \"" + kind + "\"";
         return false;
     }
+    s = ChainStep{};
+    s.kind = kf->kind;
+    readFields(kf->fields, o, s);
     switch (s.kind) {
-    case ChainStep::Kind::AddTransform:
+    case Kind::AddTransform:
         if (!o.value("transform").isString()) {
             err = "Add Transform step without a \"transform\" id (chain files from before "
                   "the transform registry are no longer read: rebuild and save the chain again)";
             return false;
         }
-        s.transform_id     = o.value("transform").toString();
-        s.transform_params = o.value("params").toObject();
         break;
-    case ChainStep::Kind::ClearPipeline:
-    case ChainStep::Kind::Reload:
-        break;
-    case ChainStep::Kind::Align:
-        s.align_method    = o.value("align_method").toInt();
-        s.first_trace     = o.value("first_trace").toInt();
-        s.trace_count     = o.value("trace_count").toInt();
-        s.ref_offset      = o.value("ref_offset").toInt();
-        s.ref_count       = o.value("ref_count").toInt(1); // pre-averaging chains: 1 trace
-        s.ref_first       = static_cast<int64_t>(o.value("ref_first").toDouble());
-        s.ref_len         = static_cast<int64_t>(o.value("ref_len").toDouble());
-        s.search_half     = o.value("search_half").toInt();
-        s.peak_use_abs    = o.value("peak_use_abs").toBool(true);
-        s.discard_enabled = o.value("discard_enabled").toBool(false);
-        s.min_corr        = o.value("min_corr").toDouble(0.5);
-        s.output_mode     = o.value("output_mode").toInt();
-        s.align_tile_size    = o.value("align_tile_size").toInt(0);
-        s.align_preview_tile = o.value("align_preview_tile").toInt(0);
-        break;
-    case ChainStep::Kind::Export:
-        s.export_format      = o.value("export_format").toInt();
-        s.exp_first           = o.value("exp_first").toInt();
-        s.exp_count            = o.value("exp_count").toInt();
-        s.use_last_alignment    = o.value("use_last_alignment").toBool(true);
-        s.path                    = o.value("path").toString();
-        s.tile_idx                 = o.value("tile_idx").toInt(-1);
-        s.export_crop               = o.value("export_crop").toBool(false);
-        break;
-    case ChainStep::Kind::ExportShifts:
-    case ChainStep::Kind::LoadShifts:
-        s.path = o.value("path").toString();
-        break;
-    case ChainStep::Kind::RunTTest:
-        s.first_trace        = o.value("first_trace").toInt();
-        s.trace_count        = o.value("trace_count").toInt();
-        s.use_last_alignment = o.value("use_last_alignment").toBool(true);
-        s.ttest_first_sample = static_cast<int64_t>(o.value("ttest_first_sample").toDouble());
-        s.ttest_n_samples    = static_cast<int64_t>(o.value("ttest_n_samples").toDouble());
-        s.ttest_byte_idx     = o.value("ttest_byte_idx").toInt();
-        s.ttest_bit_mask     = static_cast<uint8_t>(o.value("ttest_bit_mask").toInt(0xFF));
-        s.ttest_abs          = o.value("ttest_abs").toBool(false);
-        s.tile_idx           = o.value("tile_idx").toInt(-1);
-        s.ttest_order        = o.value("ttest_order").toInt(1);
-        s.ttest_integrate    = o.value("ttest_integrate").toInt(1);
-        s.ttest_sanity       = o.value("ttest_sanity").toBool(false);
-        s.ttest_show_first   = o.value("ttest_show_first").toBool(true);
-        s.ttest_use_patterns = o.value("ttest_use_patterns").toBool(false);
-        break;
-    case ChainStep::Kind::AlignPatterns:
-        s.first_trace   = o.value("first_trace").toInt();
-        s.trace_count   = o.value("trace_count").toInt();
-        s.pattern_strip = o.value("pattern_strip").toBool(true);
+    case Kind::AlignPatterns:
         for (const auto& v : o.value("patterns").toArray()) {
             const QJsonObject po = v.toObject();
             PatternDef d;
-            d.name        = po.value("name").toString().toStdString();
-            d.raw_start   = static_cast<int64_t>(po.value("raw_start").toDouble());
-            d.raw_end     = static_cast<int64_t>(po.value("raw_end").toDouble());
-            d.search_half = po.value("search_half").toInt(100);
-            d.method      = static_cast<PatternDef::Method>(po.value("method").toInt(0));
-            d.peak_abs    = po.value("peak_abs").toBool(true);
-            d.min_corr    = static_cast<float>(po.value("min_corr").toDouble(-2.0));
-            d.ref_offset  = po.value("ref_offset").toInt(0);
-            d.ref_count   = po.value("ref_count").toInt(1);
-            d.refine_raw  = po.value("refine_raw").toBool(true);
+            readFields(patternFields(), po, d);
+            d.method = static_cast<PatternDef::Method>(po.value("method").toInt(0));
             s.pattern_defs.push_back(d);
         }
         break;
-    case ChainStep::Kind::Module:
-        s.module_kind   = o.value("module").toString();
-        s.module_params = o.value("params").toObject();
+    case Kind::Module:
         if (s.module_kind.isEmpty()) {
             err = "A module step without its \"module\" id";
             return false;
         }
+        break;
+    default:
         break;
     }
     return true;

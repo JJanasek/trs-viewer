@@ -301,3 +301,25 @@ TEST(SnrRun, PipelinesThatExpandThenShrinkOrLeaveNothing) {
     EXPECT_FALSE(computeSNR(&f.file, shrink, 0, f.kN, 0, 1, 0, 1, true, false, 0, 9, nullptr,
                             snr, total, skipped, err));
 }
+
+TEST(SnrRun, SboxClassesArePermutedValuesButNotTheirWeights) {
+    SnrRunFixture f;
+    std::vector<float> plain, sbox, sbox_hw, hw;
+    int64_t total = 0;
+    int32_t skipped = 0;
+    std::string err;
+    // The S-box is a permutation of the 256 values: the classes are the same
+    // sets of traces, so the SNR is the same.
+    ASSERT_TRUE(computeSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, 1, false, false, 0, 256, nullptr,
+                           plain, total, skipped, err)) << err;
+    ASSERT_TRUE(computeSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, 1, false, true, 0x2B, 256, nullptr,
+                           sbox, total, skipped, err)) << err;
+    ASSERT_EQ(plain.size(), sbox.size());
+    for (size_t s = 0; s < plain.size(); s++) EXPECT_FLOAT_EQ(plain[s], sbox[s]) << s;
+    // The weight of S-box(byte ^ key) is not the weight the traces leak.
+    ASSERT_TRUE(computeSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, 1, true, false, 0, 9, nullptr,
+                           hw, total, skipped, err)) << err;
+    ASSERT_TRUE(computeSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, 1, true, true, 0x2B, 9, nullptr,
+                           sbox_hw, total, skipped, err)) << err;
+    EXPECT_GT(hw[f.kLeakAt], 10.0f * sbox_hw[f.kLeakAt]);
+}

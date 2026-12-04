@@ -617,9 +617,7 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         updateRecentDir("align_shifts", path);
 
         const int32_t first_tr = draft->settings.first_trace;
-        int32_t n_written = static_cast<int32_t>(std::count_if(
-            draft->result.shifts.begin(), draft->result.shifts.end(),
-            [](int32_t s) { return s != kAlignDiscardShift; }));
+        const int32_t n_written = keptTraceCount(draft->result.shifts);
         QString err;
         if (!saveShiftsCsv(path, first_tr, draft->result.shifts, err)) {
             QMessageBox::critical(dlg, "Export failed", err);
@@ -642,9 +640,7 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         int32_t tile_idx = tsz > 0 ? static_cast<int32_t>(sp_result_tile->value()) : 0;
         ResolvedAlignment resolved = sliceAlignmentTile(draft->result.shifts, tsz, h.num_samples,
                                                           tile_idx, 0, h.num_samples);
-        int32_t num_tr = static_cast<int32_t>(std::count_if(
-            resolved.shifts.begin(), resolved.shifts.end(),
-            [](int32_t s) { return s != kAlignDiscardShift; }));
+        const int32_t num_tr = keptTraceCount(resolved.shifts);
 
         auto* vdlg = new QDialog(dlg);
         vdlg->setWindowTitle(QString("Aligned traces — %1 traces%2").arg(num_tr)

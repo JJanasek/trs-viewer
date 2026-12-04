@@ -54,7 +54,7 @@ The four interference stages have a dedicated guide with a worked example:
 | [Offset](#offset) | constant | no |
 | [Scale](#scale) | factor | no |
 | [FFT Magnitude](#fft-magnitude) | window function | `N/2 + 1` bins |
-| [STFT Magnitude](#stft-magnitude) | window, overlap, window function | `windows × (window/2 + 1)` |
+| [STFT Magnitude](#stft-magnitude) | window, hop, window function | `windows × (window/2 + 1)` |
 | [Gaussian Noise](#gaussian-noise) | relative σ | no |
 | [Filter](#filter) | type, cutoff, Q, zero-phase | no |
 | [Harmonic Notch](#harmonic-notch) | f0, harmonics, odd-only, Q, zero-phase | no |
@@ -150,8 +150,8 @@ concatenated, giving `num_windows × (window/2 + 1)` samples per trace.
 - **Use for:** frequency-domain t-test or CPA that keeps coarse timing and
   tolerates jitter smaller than one window.
 - **Watch out:** size the window for the **jitter**, not for the frequency
-  resolution you would like, and use overlap ≈ 0.75 so an event near a window
-  edge is still inside some window. See
+  resolution you would like, and use a hop of about a quarter of the window
+  (75 % overlap) so an event near a window edge is still inside some window. See
   [Misaligned traces](interference.md#misaligned-traces) for measurements.
 
 ### Gaussian Noise

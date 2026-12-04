@@ -199,23 +199,14 @@ void gather(const float* row, const std::vector<int32_t>& idx, std::vector<float
 
 // The model's pipeline, from its Chain steps.
 bool modelPipeline(const QJsonObject& mm, std::vector<std::shared_ptr<ITransform>>& out, std::string& err) {
-    out.clear();
+    std::vector<ChainStep> steps;
     for (const QJsonValue& j : mm.value("pipeline").toArray()) {
         ChainStep s;
         QString qerr;
         if (!chainStepFromJson(j.toObject(), s, qerr)) { err = "model pipeline: " + qerr.toStdString(); return false; }
-        if (s.kind == ChainStep::Kind::ClearPipeline) { out.clear(); continue; }
-        if (s.kind != ChainStep::Kind::AddTransform) {
-            // as pipelineFromChain: never run a model without its whole pipeline
-            err = "model pipeline: only Add Transform and Clear Pipeline steps can be used ("
-                + s.summary().toStdString() + ")";
-            return false;
-        }
-        auto t = buildTransformFromStep(s);
-        if (!t) { err = "model pipeline: a transform this build doesn't know"; return false; }
-        out.push_back(std::move(t));
+        steps.push_back(std::move(s));
     }
-    return true;
+    return pipelineFromSteps(steps, "model pipeline", out, err);
 }
 
 }  // namespace

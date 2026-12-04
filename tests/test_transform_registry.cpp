@@ -11,15 +11,36 @@
 // entry to a chain step and back.
 
 TEST(TransformRegistry, BuiltinsComeFirstInTheirOriginalOrder) {
-    // The first fifteen entries are the drop-down as it always was, and their
-    // editor_index is their position (MainWindow::createTransform's switch).
+    // The first fifteen entries are the drop-down as it always was. The
+    // frequency-domain cleaners (11-14) keep their own editors, picked by
+    // their position (MainWindow::createTransform's switch); the rest use the
+    // ParamSpec dialog.
     const auto& all = TransformRegistry::instance().all();
     ASSERT_GE(all.size(), 15u);
     for (int i = 0; i < 15; i++) {
-        EXPECT_EQ(all[static_cast<size_t>(i)].editor_index, i) << all[static_cast<size_t>(i)].id.toStdString();
+        const TransformInfo& t = all[static_cast<size_t>(i)];
+        EXPECT_EQ(t.editor_index, i < 11 ? -1 : i) << t.id.toStdString();
     }
     EXPECT_EQ(all[0].id, "abs");
     EXPECT_EQ(all[14].id, "demodulate");
+}
+
+TEST(TransformRegistry, ParamSpecStagesReadTheirParametersBack) {
+    // What the dialog stores is what describe() reads off the stage it built,
+    // so a chain step written from a live pipeline matches one written from
+    // the dialog.
+    for (const TransformInfo& t : TransformRegistry::instance().all()) {
+        if (t.params.empty() || !t.describe) continue;
+        const std::string id = t.id.toStdString();
+        const Params p = normalizedParams(t.params, {});
+        auto tx = t.make(p);
+        ASSERT_TRUE(tx) << id;
+        const Params back = t.describe(*tx);
+        for (const ParamSpec& s : t.params) {
+            ASSERT_TRUE(back.contains(s.key)) << id << " " << s.key.toStdString();
+            EXPECT_NEAR(back[s.key].toVariant().toDouble(), p[s.key].toVariant().toDouble(), 1e-6) << id << " " << s.key.toStdString();
+        }
+    }
 }
 
 TEST(TransformRegistry, EveryEntryIsComplete) {

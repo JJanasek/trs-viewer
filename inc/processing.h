@@ -67,6 +67,17 @@ public:
     virtual std::shared_ptr<ITransform> clone() const = 0;
 };
 
+// The clone() of a stage that can simply be copied (most of them; a stage
+// with large work buffers rebuilds itself from its parameters instead):
+//     class MyTransform : public CopyableTransform<MyTransform> { … };
+template <class Derived>
+class CopyableTransform : public ITransform {
+public:
+    std::shared_ptr<ITransform> clone() const override {
+        return std::make_shared<Derived>(static_cast<const Derived&>(*this));
+    }
+};
+
 // ---------------------------------------------------------------------------
 // True when any stage must see a whole trace per apply() call — see
 // ITransform::requiresWholeTrace(). Chunking callers check this once per run
@@ -141,46 +152,34 @@ inline int64_t rawCountForProcessedCount(
 // Point-wise transforms  (no inter-sample state, safe for strided sampling)
 // ---------------------------------------------------------------------------
 
-class AbsTransform : public ITransform {
+class AbsTransform : public CopyableTransform<AbsTransform> {
 public:
     std::string name() const override { return "Absolute Value"; }
     int64_t apply(float* buf, int64_t count, int64_t) override;
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<AbsTransform>(*this);
-    }
 };
 
-class NegateTransform : public ITransform {
+class NegateTransform : public CopyableTransform<NegateTransform> {
 public:
     std::string name() const override { return "Negate"; }
     int64_t apply(float* buf, int64_t count, int64_t) override;
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<NegateTransform>(*this);
-    }
 };
 
-class OffsetTransform : public ITransform {
+class OffsetTransform : public CopyableTransform<OffsetTransform> {
 public:
     explicit OffsetTransform(float offset = 0.0f) : offset_(offset) {}
     std::string name() const override;
     int64_t apply(float* buf, int64_t count, int64_t) override;
     float offset() const    { return offset_; }
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<OffsetTransform>(*this);
-    }
 private:
     float offset_;
 };
 
-class ScaleTransform : public ITransform {
+class ScaleTransform : public CopyableTransform<ScaleTransform> {
 public:
     explicit ScaleTransform(float scale = 1.0f) : scale_(scale) {}
     std::string name() const override;
     int64_t apply(float* buf, int64_t count, int64_t) override;
     float scale() const    { return scale_; }
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<ScaleTransform>(*this);
-    }
 private:
     float scale_;
 };
@@ -192,7 +191,7 @@ private:
 // Causal moving average over a sliding window of `window_size` samples.
 // Output has the same number of samples as input (smoothing filter).
 // The first window_size-1 output samples are a startup transient.
-class MovingAverageTransform : public ITransform {
+class MovingAverageTransform : public CopyableTransform<MovingAverageTransform> {
 public:
     explicit MovingAverageTransform(int window_size = 64);
 
@@ -205,9 +204,6 @@ public:
     void setWindowSize(int w);
     int  windowSize() const { return window_size_; }
 
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<MovingAverageTransform>(*this);
-    }
 
 private:
     int   window_size_;
@@ -225,7 +221,7 @@ private:
 // consecutive windows nearly identical (hop clamped to >= 1 sample).
 // Output has num_windows = (N - window_size) / hop_size + 1 samples.
 // ---------------------------------------------------------------------------
-class WindowResampleTransform : public ITransform {
+class WindowResampleTransform : public CopyableTransform<WindowResampleTransform> {
 public:
     explicit WindowResampleTransform(int window_size = 64, float overlap = 0.0f);
 
@@ -244,9 +240,6 @@ public:
     // hop = window_size * (1 - overlap), rounded, clamped to >= 1.
     int   hopSize()     const;
 
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<WindowResampleTransform>(*this);
-    }
 
 private:
     int    window_size_;
@@ -267,7 +260,7 @@ private:
 // Stride Resample: keep every stride-th sample.
 // Output has ceil(N / stride) samples — identical to XCorr's stride method.
 // ---------------------------------------------------------------------------
-class StrideResampleTransform : public ITransform {
+class StrideResampleTransform : public CopyableTransform<StrideResampleTransform> {
 public:
     explicit StrideResampleTransform(int stride = 4);
 
@@ -280,9 +273,6 @@ public:
 
     int  stride() const { return stride_; }
 
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<StrideResampleTransform>(*this);
-    }
 
 private:
     int stride_;
@@ -339,7 +329,7 @@ private:
 // relative: the noise is N(0, (noise_std × trace_std)²), so the effect does
 // not depend on the trace amplitude.
 // ---------------------------------------------------------------------------
-class GaussianNoiseTransform : public ITransform {
+class GaussianNoiseTransform : public CopyableTransform<GaussianNoiseTransform> {
 public:
     explicit GaussianNoiseTransform(float noise_std = 0.1f)
         : noise_std_(noise_std), rng_(std::random_device{}()), dist_(0.f, 1.f) {}
@@ -350,9 +340,6 @@ public:
     void  setNoiseStd(float s) { noise_std_ = s; }
     float noiseStd()     const { return noise_std_; }
 
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<GaussianNoiseTransform>(*this);
-    }
 
 private:
     float noise_std_;
@@ -391,7 +378,7 @@ struct BiquadCoeffs {
     }
 };
 
-class BiquadFilterTransform : public ITransform {
+class BiquadFilterTransform : public CopyableTransform<BiquadFilterTransform> {
 public:
     enum class FilterType { Lowpass, Highpass, Bandpass, Notch };
 
@@ -433,9 +420,6 @@ public:
     bool zeroPhase() const     { return zero_phase_; }
     bool requiresWholeTrace() const override { return zero_phase_; }
 
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<BiquadFilterTransform>(*this);
-    }
 
 private:
     void computeCoeffs();
@@ -689,7 +673,7 @@ void applyBiquadCascadeZeroPhase(const std::vector<BiquadCoeffs>& sections,
 // the harmonics (Wouters et al., CARDIS 2023). A comb is a blunt instrument;
 // measure SNR or NICV before and after rather than assuming it helped.
 // ---------------------------------------------------------------------------
-class HarmonicNotchTransform : public ITransform {
+class HarmonicNotchTransform : public CopyableTransform<HarmonicNotchTransform> {
 public:
     HarmonicNotchTransform(float f0 = 0.1f, int n_harmonics = 5, float q = 20.0f,
                             bool odd_only = false, bool zero_phase = true)
@@ -723,9 +707,6 @@ public:
     // dropped, so this can be shorter than harmonics().
     int   activeNotches() const { return static_cast<int>(sections_.size()); }
 
-    std::shared_ptr<ITransform> clone() const override {
-        return std::make_shared<HarmonicNotchTransform>(*this);
-    }
 
 private:
     void rebuild();

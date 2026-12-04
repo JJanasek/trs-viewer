@@ -110,12 +110,16 @@ struct TransformInfo {
     // describeParams(params, p).
     std::function<QString(const Params&)> detail;
 
+    // A line the parameter dialog keeps up to date under the inputs, e.g.
+    // the output length for traces of n_samples; unset = none.
+    std::function<QString(const Params&, int64_t n_samples)> preview;
+
     // Finds this entry for a stage name; unset = starts with stage_prefix.
     std::function<bool(const QString& stage_name)> matches;
 
-    // Built-in stages only: which of the GUI's own editors makes this stage
-    // (MainWindow::createTransform). New stages leave it unset and get the
-    // ParamSpec editor.
+    // The built-in frequency-domain cleaners only: which of the GUI's own
+    // editors makes this stage (MainWindow::createTransform). Every other
+    // stage leaves it unset and gets the ParamSpec editor.
     int editor_index = -1;
 
     QString shortName() const { return short_name.isEmpty() ? name : short_name; }

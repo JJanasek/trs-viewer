@@ -726,29 +726,7 @@ void runXCorr(Workspace& ws) {
             }
             int32_t ti = sp_peak_trace->value();
             if (ti < 0 || ti >= result_ptr->rows) return;
-            const float* row = result_ptr->matrix.data()
-                             + static_cast<size_t>(ti) * static_cast<size_t>(result_ptr->cols);
-            float   thr     = static_cast<float>(sp_peak_thr->value());
-            // Minimum spacing between accepted peaks, in lag columns: one
-            // template length, so a single true hit isn't reported many times.
-            int64_t min_sep = std::max<int64_t>(1, result_ptr->tm_template_len / result_ptr->tm_lag_stride);
-
-            std::vector<std::pair<int64_t,int64_t>> ranges;
-            int64_t lag = 0;
-            while (lag < result_ptr->cols) {
-                if (row[lag] >= thr) {
-                    int64_t best = lag;
-                    int64_t end  = std::min<int64_t>(result_ptr->cols, lag + min_sep);
-                    for (int64_t j = lag + 1; j < end; j++)
-                        if (row[j] > row[best]) best = j;
-                    int64_t abs_start = result_ptr->tm_search_first_sample
-                                       + best * result_ptr->tm_lag_stride;
-                    ranges.push_back({abs_start, abs_start + result_ptr->tm_template_len});
-                    lag = best + min_sep;
-                } else {
-                    lag++;
-                }
-            }
+            const auto ranges = findMatchRanges(*result_ptr, ti, static_cast<float>(sp_peak_thr->value()));
             marked_plot->setMatchMarkers(ranges);
             lbl_peak_count->setText(QString("%1 match%2 found")
                 .arg(ranges.size()).arg(ranges.size() == 1 ? "" : "es"));

@@ -5,6 +5,7 @@
 // the tab: the editor changes them in place through the workspace.
 
 #include "analysis_registry.h"
+#include "pattern_edit.h"
 #include "gui_common.h"
 #include "heatmap_window.h"
 #include "movable_dialog.h"
@@ -205,18 +206,9 @@ void runPatternEditor(Workspace& ws) {
         return t.stages.empty() ? t.pattern_stages : t.stages;
     };
     // Raw <-> displayed units (see cmb_units).
-    struct Units { bool pipe = false; std::vector<std::shared_ptr<ITransform>> pl; int64_t step = 1; };
     auto currentUnits = [=]() {
-        Units u;
-        const int i = dsIndex();
-        if (i < 0) return u;
-        u.pl = alignmentPipeline();
-        u.step = std::max<int64_t>(1, rawStartForProcessedIndex(u.pl, 1, h.num_samples));
-        u.pipe = cmb_units->currentIndex() == 0 && u.step > 1;
-        return u;
-    };
-    auto toDisplay = [=](const Units& u, int64_t raw) {
-        return u.pipe ? processedCountForRaw(u.pl, raw) : raw;
+        if (dsIndex() < 0) return PatternUnits{};
+        return PatternUnits::make(alignmentPipeline(), h.num_samples, cmb_units->currentIndex() == 0);
     };
     // ---- model <-> table ----
     auto refreshing = std::make_shared<bool>(false);
@@ -236,25 +228,20 @@ void runPatternEditor(Workspace& ws) {
                 auto* it_name = new QTableWidgetItem(QString::fromStdString(p.def.name));
                 it_name->setForeground(themeTraceColor(r));
                 tbl->setItem(r, CName,   it_name);
-                const Units un = currentUnits();
-                const int64_t ds_ = toDisplay(un, p.def.raw_start), de_ = toDisplay(un, p.def.raw_end);
+                const PatternUnits un = currentUnits();
+                const int64_t ds_ = un.toDisplay(p.def.raw_start), de_ = un.toDisplay(p.def.raw_end);
                 tbl->setItem(r, CStart,  new QTableWidgetItem(QString::number(ds_)));
                 tbl->setItem(r, CEnd,    new QTableWidgetItem(QString::number(de_)));
                 tbl->setItem(r, CLen,    new QTableWidgetItem(QString::number(de_ - ds_)));
                 for (int c : {CStart, CEnd, CLen})
                     tbl->item(r, c)->setToolTip(QString("raw samples: %1 – %2 (length %3)")
                         .arg(p.def.raw_start).arg(p.def.raw_end).arg(p.def.raw_end - p.def.raw_start));
-                auto* it_search = new QTableWidgetItem(QString::number(
-                    un.pipe ? static_cast<int64_t>(std::llround(static_cast<double>(p.def.search_half) / un.step))
-                            : static_cast<int64_t>(p.def.search_half)));
+                auto* it_search = new QTableWidgetItem(QString::number(un.searchShown(p.def.search_half)));
                 {
                     // In units of the signal alignment runs on: a window of a
                     // couple of resampled samples can't catch real jitter.
-                    const auto& pl = alignmentPipeline();
-                    const int64_t L = std::max<int64_t>(1, p.def.raw_end - p.def.raw_start);
-                    const int64_t pl_len = processedCountForRaw(pl, L);
-                    const double step = pl_len > 0 ? static_cast<double>(L) / pl_len : 1.0;
-                    const double in_steps = p.def.search_half / step;
+                    double step = 1.0;
+                    const double in_steps = searchInAlignedSamples(p.def, alignmentPipeline(), &step);
                     if (step > 1.5) {
                         it_search->setToolTip(QString("±%1 raw samples = ±%2 samples of the resampled "
                                                       "signal it is aligned on").arg(p.def.search_half)
@@ -287,23 +274,10 @@ void runPatternEditor(Workspace& ws) {
                     }
                 });
                 tbl->setCellWidget(r, CMinCorr, sp_mc);
-                QString res = "not aligned";
-                QColor res_col;
-                if (p.res.aligned) {
-                    const int64_t total = static_cast<int64_t>(p.res.shifts.size());
-                    const int64_t kept  = total - p.res.discarded;
-                    const int pct = total > 0 ? static_cast<int>(std::lround(100.0 * kept / total)) : 0;
-                    res = QString("kept %1 / %2 (%3%)").arg(kept).arg(total).arg(pct);
-                    if (!std::isnan(p.res.median_score))
-                        res += QString(" · median r %1").arg(p.res.median_score, 0, 'f', 2);
-                    if (p.res.at_limit > 0)
-                        res += QString(" · %1 at search limit").arg(p.res.at_limit);
-                    // Few traces kept usually means the region or template is off:
-                    // redraw it and align it again.
-                    if (pct < 25)      res_col = currentTheme().danger;
-                    else if (pct < 50 || p.res.at_limit > total / 10) res_col = currentTheme().warn;
-                }
-                auto* it_res = new QTableWidgetItem(res);
+                const PatternVerdict verdict = judgePattern(p.res);
+                const QColor res_col = verdict.level == PatternVerdict::Bad  ? currentTheme().danger
+                                     : verdict.level == PatternVerdict::Warn ? currentTheme().warn : QColor();
+                auto* it_res = new QTableWidgetItem(QString::fromStdString(verdict.text));
                 if (res_col.isValid()) {
                     it_res->setForeground(res_col);
                     it_res->setToolTip("Few traces matched well, or many matched only at the edge of "
@@ -378,27 +352,19 @@ void runPatternEditor(Workspace& ws) {
         const int r = it->row();
         if (r < 0 || r >= static_cast<int>(pats.size())) return;
         auto& d = pats[static_cast<size_t>(r)].def;
-        bool ok = true;
-        // Typed values are in the displayed units; store raw positions.
-        const Units un = currentUnits();
-        auto rawStart = [&](qlonglong v) { return un.pipe ? rawStartForProcessedIndex(un.pl, v, h.num_samples) : static_cast<int64_t>(v); };
-        auto rawEnd   = [&](qlonglong v) { return un.pipe ? rawCountForProcessedCount(un.pl, v, h.num_samples) : static_cast<int64_t>(v); };
-        switch (it->column()) {
-        case CName:   d.name = it->text().toStdString(); break;
-        case CStart:  { const qlonglong v = it->text().toLongLong(&ok); if (ok) d.raw_start = std::clamp<int64_t>(rawStart(v), 0, h.num_samples); } break;
-        case CEnd:    { const qlonglong v = it->text().toLongLong(&ok); if (ok) d.raw_end = std::clamp<int64_t>(rawEnd(v), 0, h.num_samples); } break;
-        case CLen:    { const qlonglong v = it->text().toLongLong(&ok);
-                        if (ok && v >= 1) {
-                            const int64_t end = un.pipe ? rawEnd(toDisplay(un, d.raw_start) + v) : d.raw_start + v;
-                            if (end - d.raw_start >= 4) d.raw_end = std::clamp<int64_t>(end, 0, h.num_samples);
-                        } } break;
-        case CSearch: { const qlonglong v = it->text().toLongLong(&ok);
-                        if (ok) d.search_half = static_cast<int32_t>(std::clamp<int64_t>(
-                            un.pipe ? v * un.step : v, 1, h.num_samples)); } break;
-        default: return;
+        // Typed values are in the displayed units; the pattern keeps raw positions.
+        if (it->column() == CName) {
+            d.name = it->text().toStdString();
+        } else {
+            const PatternField field = it->column() == CStart ? PatternField::Start
+                                     : it->column() == CEnd   ? PatternField::End
+                                     : it->column() == CLen   ? PatternField::Length
+                                     : it->column() == CSearch ? PatternField::Search : PatternField(-1);
+            if (static_cast<int>(field) < 0) return;
+            bool ok = false;
+            const qlonglong v = it->text().toLongLong(&ok);
+            if (ok && applyPatternEdit(d, field, v, currentUnits())) pats[static_cast<size_t>(r)].res = PatternResult{};
         }
-        if (d.raw_end < d.raw_start) std::swap(d.raw_start, d.raw_end);
-        if (it->column() != CName) pats[static_cast<size_t>(r)].res = PatternResult{};
         QTimer::singleShot(0, dlg, rebuild);   // re-render (also reverts unparsable input)
     });
 
@@ -407,15 +373,7 @@ void runPatternEditor(Workspace& ws) {
         if (i < 0 || b - a < 4) return;
         auto& pats = tabPatterns();
         Pattern p;
-        p.def.name = "P" + std::to_string(pats.size() + 1);
-        p.def.raw_start = std::min(a, b);
-        p.def.raw_end   = std::max(a, b);
-        // ±¼ of the pattern: wide enough for the jitter a resampled view
-        // shows (no fixed cap — at a 2000× resample even 100k raw samples
-        // are only 50 steps of the signal being aligned).
-        p.def.search_half = static_cast<int32_t>(std::clamp<int64_t>((p.def.raw_end - p.def.raw_start) / 4,
-                                                                     8, std::max<int64_t>(8, h.num_samples / 2)));
-        p.def.min_corr    = 0.7f;   // keep only traces that clearly match the template
+        if (!newPattern(a, b, pats.size() + 1, h.num_samples, p.def)) return;
         pats.push_back(std::move(p));
         rebuild();
     };
@@ -518,13 +476,9 @@ void runPatternEditor(Workspace& ws) {
         addOkCancel(f, &d, "Add");
         if (d.exec() != QDialog::Accepted) return;
         auto& pats = tabPatterns();
-        for (int k = 1; k <= sp_n->value(); k++) {
+        for (PatternDef& d : repeatPattern(base, sp_n->value(), sp_p->value(), h.num_samples)) {
             Pattern p;
-            p.def = base;
-            p.def.raw_start = base.raw_start + static_cast<int64_t>(k) * sp_p->value();
-            p.def.raw_end   = base.raw_end   + static_cast<int64_t>(k) * sp_p->value();
-            if (p.def.raw_end > h.num_samples) break;
-            p.def.name = base.name + " #" + std::to_string(k + 1);
+            p.def = std::move(d);
             pats.push_back(std::move(p));
         }
         rebuild();

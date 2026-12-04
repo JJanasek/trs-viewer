@@ -2,15 +2,38 @@
 //
 // Their order is the order of the pipeline drop-down.
 //
-// None of them lists params: each has its own editor in the GUI, picked by
-// editor_index (MainWindow::createTransform), which returns the stage itself;
-// describe() reads its parameters back.
+// Most list their params, and the GUI asks for them with the generic
+// parameter dialog. The frequency-domain cleaners (Harmonic Notch onwards)
+// take frequencies in Hz through their own editors instead, picked by
+// editor_index (MainWindow::createTransform), which return the stage itself.
+// describe() reads a stage's parameters back either way.
 
 #include "transform_registry.h"
+
+#include "dsp.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace {
 
 Params noParams(const ITransform&) { return {}; }
+
+QStringList windowChoices() {
+    QStringList names;
+    for (int k = 0; k < kWindowKinds; k++) names << windowName(static_cast<WindowKind>(k));
+    return names;
+}
+
+// "123 samples/trace (hop = 4)" for `window` and `hop` over n input samples.
+QString windowsOut(int64_t n, int64_t window, int64_t hop, int64_t per_window) {
+    if (n < window) return "Window larger than trace — no output";
+    const int64_t nw = (n - window) / std::max<int64_t>(1, hop) + 1;
+    return per_window == 1
+        ? QString("%1 samples/trace  (hop = %2)").arg(nw).arg(hop)
+        : QString("%1 windows × %2 bins = %3 samples/trace  (hop = %4)")
+              .arg(nw).arg(per_window).arg(nw * per_window).arg(hop);
+}
 
 template <class T>
 const T& as(const ITransform& tx) {
@@ -39,7 +62,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.make = [](const Params&) { return std::make_shared<AbsTransform>(); };
         t.describe = noParams;
         t.detail = [](const Params&) { return QString(); };
-        t.editor_index = 0;
         r.add(std::move(t));
     }
     // ---- 1: Negate ----
@@ -54,7 +76,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.make = [](const Params&) { return std::make_shared<NegateTransform>(); };
         t.describe = noParams;
         t.detail = [](const Params&) { return QString(); };
-        t.editor_index = 1;
         r.add(std::move(t));
     }
     // ---- 2: Moving Average ----
@@ -69,6 +90,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             "Delays features by about w/2 samples, and the first w−1 output samples are a "
             "start-up transient. A large w blurs short leakage peaks.";
         t.doc_anchor = "moving-average";
+        t.params = {ParamSpec::integer("window", "Window size (samples)", 64, 2, 1'000'000)};
         t.make = [](const Params& p) {
             return std::make_shared<MovingAverageTransform>(static_cast<int>(paramInt(p, "window")));
         };
@@ -76,7 +98,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"window", as<MovingAverageTransform>(tx).windowSize()}};
         };
         t.detail = [](const Params& p) { return QString("window=%1").arg(paramInt(p, "window")); };
-        t.editor_index = 2;
         r.add(std::move(t));
     }
     // ---- 3: Window Resample ----
@@ -91,6 +112,17 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             "needs less memory.";
         t.watch_out = "Lowers time resolution; averaging also acts as a low-pass filter.";
         t.doc_anchor = "window-resample";
+        t.params = {
+            ParamSpec::integer("window", "Window size (samples)", 64, 2, 1'000'000,
+                               "Samples averaged into each output point."),
+            ParamSpec::real("overlap", "Overlap (0-1)", 0.0, 0.0, 1.0, 2,
+                            "Fraction of each window reused by the next one (0 = non-overlapping "
+                            "blocks, closer to 1 = windows slide by just a few samples at a time)."),
+        };
+        t.preview = [](const Params& p, int64_t n) {
+            const int64_t w = paramInt(p, "window");
+            return windowsOut(n, w, std::max<int64_t>(1, std::llround(w * (1.0 - paramReal(p, "overlap")))), 1);
+        };
         t.make = [](const Params& p) {
             return std::make_shared<WindowResampleTransform>(
                 static_cast<int>(paramInt(p, "window")),
@@ -104,7 +136,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return QString("window=%1, overlap=%2")
                 .arg(paramInt(p, "window")).arg(paramReal(p, "overlap"), 0, 'f', 2);
         };
-        t.editor_index = 3;
         r.add(std::move(t));
     }
     // ---- 4: Stride Resample ----
@@ -119,6 +150,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             "No averaging, so high-frequency noise aliases (folds down) into the result. "
             "Prefer Window Resample, or a lowpass Filter first.";
         t.doc_anchor = "stride-resample";
+        t.params = {ParamSpec::integer("stride", "Stride (keep every Nth sample)", 4, 2, 1'000'000)};
         t.make = [](const Params& p) {
             return std::make_shared<StrideResampleTransform>(static_cast<int>(paramInt(p, "stride")));
         };
@@ -126,7 +158,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"stride", as<StrideResampleTransform>(tx).stride()}};
         };
         t.detail = [](const Params& p) { return QString("stride=%1").arg(paramInt(p, "stride")); };
-        t.editor_index = 4;
         r.add(std::move(t));
     }
     // ---- 5: Offset ----
@@ -139,6 +170,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.use_for = "Removing a DC level or lining up baselines for display.";
         t.watch_out = "Has no effect on t-test, SNR or correlation results.";
         t.doc_anchor = "offset";
+        t.params = {ParamSpec::real("value", "Value added to every sample", 0.0, -1e9, 1e9, 6)};
         t.make = [](const Params& p) {
             return std::make_shared<OffsetTransform>(static_cast<float>(paramReal(p, "value")));
         };
@@ -146,7 +178,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"value", as<OffsetTransform>(tx).offset()}};
         };
         t.detail = [](const Params& p) { return QString("+%1").arg(paramReal(p, "value")); };
-        t.editor_index = 5;
         r.add(std::move(t));
     }
     // ---- 6: Scale ----
@@ -160,6 +191,7 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.watch_out =
             "Has no effect on t-test or correlation results (a negative factor only flips the sign).";
         t.doc_anchor = "scale";
+        t.params = {ParamSpec::real("factor", "Factor multiplied with every sample", 1.0, -1e9, 1e9, 6)};
         t.make = [](const Params& p) {
             return std::make_shared<ScaleTransform>(static_cast<float>(paramReal(p, "factor")));
         };
@@ -167,7 +199,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"factor", as<ScaleTransform>(tx).scale()}};
         };
         t.detail = [](const Params& p) { return QString("×%1").arg(paramReal(p, "factor")); };
-        t.editor_index = 6;
         r.add(std::move(t));
     }
     // ---- 7: FFT Magnitude ----
@@ -181,6 +212,8 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             "shifts, so a t-test or CPA then shows which frequencies leak.";
         t.watch_out = "All timing is lost. To see when and at which frequency, use STFT Magnitude.";
         t.doc_anchor = "fft-magnitude";
+        t.params = {ParamSpec::choice("window_fn", "Window function", windowChoices(),
+                                      static_cast<int>(WindowKind::Hann))};
         t.make = [](const Params& p) {
             return std::make_shared<FFTMagnitudeTransform>(
                 static_cast<FFTMagnitudeTransform::Window>(paramInt(p, "window_fn")));
@@ -188,10 +221,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.describe = [](const ITransform& tx) {
             return Params{{"window_fn", static_cast<int>(as<FFTMagnitudeTransform>(tx).window())}};
         };
-        t.detail = [](const Params& p) {
-            return QString("window fn #%1").arg(paramInt(p, "window_fn"));
-        };
-        t.editor_index = 7;
         r.add(std::move(t));
     }
     // ---- 8: STFT Magnitude ----
@@ -207,6 +236,19 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             "Size the window for the jitter, not the frequency resolution. The output is "
             "windows × bins long, window after window.";
         t.doc_anchor = "stft-magnitude";
+        t.params = {
+            ParamSpec::integer("window", "Window size (samples)", 256, 4, 1 << 20,
+                               "Samples per FFT window. Powers of 2 are fastest."),
+            ParamSpec::integer("hop", "Hop (samples)", 128, 1, 1 << 20,
+                               "How far each window moves on from the last one; half the window "
+                               "size is the usual choice."),
+            ParamSpec::choice("window_fn", "Window function", windowChoices(),
+                              static_cast<int>(WindowKind::Hann)),
+        };
+        t.preview = [](const Params& p, int64_t n) {
+            const int64_t w = paramInt(p, "window");
+            return windowsOut(n, w, paramInt(p, "hop"), w / 2 + 1);
+        };
         t.make = [](const Params& p) {
             return std::make_shared<STFTMagnitudeTransform>(
                 static_cast<int>(paramInt(p, "window")), static_cast<int>(paramInt(p, "hop")),
@@ -221,7 +263,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.detail = [](const Params& p) {
             return QString("window=%1, hop=%2").arg(paramInt(p, "window")).arg(paramInt(p, "hop"));
         };
-        t.editor_index = 8;
         r.add(std::move(t));
     }
     // ---- 9: Gaussian Noise ----
@@ -233,6 +274,8 @@ void registerBuiltinTransforms(TransformRegistry& r) {
         t.use_for = "Robustness checks: how much extra noise before the leakage disappears.";
         t.watch_out = "Never leave it in for a real assessment — it is random on every run.";
         t.doc_anchor = "gaussian-noise";
+        t.params = {ParamSpec::real("std", "Noise level (× the trace's std)", 0.1, 0.0, 1e6, 4,
+                                    "0.1 adds noise with σ = 10 % of each trace's own standard deviation.")};
         t.make = [](const Params& p) {
             return std::make_shared<GaussianNoiseTransform>(static_cast<float>(paramReal(p, "std")));
         };
@@ -240,7 +283,6 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             return Params{{"std", as<GaussianNoiseTransform>(tx).noiseStd()}};
         };
         t.detail = [](const Params& p) { return QString("σ=%1").arg(paramReal(p, "std")); };
-        t.editor_index = 9;
         r.add(std::move(t));
     }
     // ---- 10: Filter ----
@@ -257,6 +299,23 @@ void registerBuiltinTransforms(TransformRegistry& r) {
             "A causal filter shifts features in time. Tick Zero-phase to avoid that "
             "(the filter then needs the whole trace at once).";
         t.doc_anchor = "filter";
+        t.params = {
+            ParamSpec::choice("type", "Type", {"Lowpass", "Highpass", "Bandpass", "Notch"}),
+            ParamSpec::real("cutoff", "Cutoff (× Nyquist, 0-1)", 0.1, 0.001, 0.999, 3,
+                            "Fraction of Nyquist (half the sample rate) — TRS files don't reliably "
+                            "carry a real sample rate, so the cutoff is relative to it instead of Hz.\n"
+                            "0.1 = 10% of Nyquist. Lower = more smoothing (lowpass) or more "
+                            "high-frequency content removed (highpass)."),
+            ParamSpec::real("q", "Q", 0.707, 0.05, 20.0, 3,
+                            "Lowpass/Highpass: 0.707 (1/√2) is the maximally-flat response; higher "
+                            "peaks near the cutoff.\nBandpass/Notch: higher Q = narrower band/notch."),
+            ParamSpec::boolean("zero_phase", "Zero-phase (forwards, then backwards)", false,
+                               "A causal filter delays different frequencies by different amounts, "
+                               "which smears leakage along the time axis. Running it forwards and "
+                               "then backwards cancels the phase exactly. The stop band gets twice "
+                               "as deep in dB, and the whole trace is needed at once, so a chunked "
+                               "export switches to whole-trace reads."),
+        };
         t.make = [](const Params& p) {
             auto f = std::make_shared<BiquadFilterTransform>(
                 static_cast<BiquadFilterTransform::FilterType>(paramInt(p, "type")),
@@ -272,13 +331,14 @@ void registerBuiltinTransforms(TransformRegistry& r) {
                           {"zero_phase", f.zeroPhase()}};
         };
         t.detail = [](const Params& p) {
-            return QString("type#%1, cutoff=%2, Q=%3%4")
-                .arg(paramInt(p, "type")).arg(paramReal(p, "cutoff")).arg(paramReal(p, "q"))
+            static const char* const kTypes[] = {"Lowpass", "Highpass", "Bandpass", "Notch"};
+            return QString("%1, cutoff=%2, Q=%3%4")
+                .arg(kTypes[std::clamp<int64_t>(paramInt(p, "type"), 0, 3)])
+                .arg(paramReal(p, "cutoff")).arg(paramReal(p, "q"))
                 .arg(paramBool(p, "zero_phase") ? ", zero-phase" : "");
         };
         // The stage is called "<Type> Filter (…)".
         t.matches = [](const QString& n) { return n.contains(" Filter ("); };
-        t.editor_index = 10;
         r.add(std::move(t));
     }
     // ---- 11: Harmonic Notch ----

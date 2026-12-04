@@ -36,6 +36,14 @@ function(add_trs_test name)
     gtest_discover_tests(${name})
 endfunction()
 
+# A module's core (modules/<module>/, the files not named *_gui): linked with
+# every module's core objects, its headers on the include path.
+function(add_module_test name module)
+    add_trs_test(${name})
+    trs_link_modules(${name})
+    target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/modules/${module})
+endfunction()
+
 add_trs_test(test_processing)
 add_trs_test(test_snr)
 add_trs_test(test_dsp)
@@ -68,8 +76,12 @@ add_trs_test(test_align)
 add_trs_test(test_xcorr)
 add_trs_test(test_spectral)
 add_trs_test(test_chain)
+add_trs_test(test_label_def)
 add_trs_test(test_transform_registry)
 trs_link_modules(test_transform_registry)   # the modules' stages are checked too
+add_module_test(test_ttest_threshold ttest)
+add_module_test(test_fft_spectrum fft)
+add_module_test(test_pattern_edit patterns)
 add_trs_test(test_file_format)
 trs_link_modules(test_file_format)          # modules/csv is the format tested
 

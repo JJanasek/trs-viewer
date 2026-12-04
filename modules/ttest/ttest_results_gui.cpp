@@ -21,6 +21,7 @@
 #include "ttest_gui.h"
 #include "ttest_results_gui.h"
 #include "ttest_run.h"
+#include "ttest_threshold.h"
 #include "workspace.h"
 
 #include <algorithm>
@@ -561,26 +562,21 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
         // one the result brought). Without one — a curve loaded without
         // df.npy — the group sizes are asked for and ν approximated from
         // them as if both groups had the same variance.
-        std::vector<double> df_sorted;
-        if (acc_ptr) acc_ptr->computeWelchDf(df_sorted);
-        else         df_sorted = *df_orig;
-        std::sort(df_sorted.begin(), df_sorted.end());
-        const bool have_df = !df_sorted.empty();
-        const double median_nu = have_df ? df_sorted[df_sorted.size() / 2] : 0.0;
+        std::vector<double> df;
+        if (acc_ptr) acc_ptr->computeWelchDf(df);
+        else         df = *df_orig;
+        const bool have_df = !df.empty();
+        const double median_nu = medianDf(std::move(df));
         auto* sp_nA = new QSpinBox; sp_nA->setRange(2, 1000000000); sp_nA->setValue(n0 >= 2 ? int(n0) : 100);
         auto* sp_nB = new QSpinBox; sp_nB->setRange(2, 1000000000); sp_nB->setValue(n1 >= 2 ? int(n1) : 100);
         sp_nA->setEnabled(!have_df);
         sp_nB->setEnabled(!have_df);
         auto nu = [=]() {
-            if (have_df) return median_nu;
-            const double a = sp_nA->value(), b = sp_nB->value();
-            const double num = (1.0 / a + 1.0 / b) * (1.0 / a + 1.0 / b);
-            const double den = 1.0 / (a * a * (a - 1.0)) + 1.0 / (b * b * (b - 1.0));
-            return den > 0.0 ? num / den : a + b - 2.0;
+            return have_df ? median_nu : welchDfEqualVariance(sp_nA->value(), sp_nB->value());
         };
         auto threshold = [=]() {
-            const double a_th = 1.0 - std::pow(1.0 - sp_alpha->value(), 1.0 / static_cast<double>(n_L));
-            return std::make_pair(a_th, invTCdf(1.0 - a_th / 2.0, nu()));
+            const double a = sp_alpha->value();
+            return std::make_pair(sidakAlpha(a, n_L), ttestThreshold(a, n_L, nu()));
         };
         auto recalc = [=]() {
             const auto [a_th, th] = threshold();

@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 enum class XCorrMethod {
@@ -40,6 +41,11 @@ struct XCorrResult {
 inline int32_t tmRowTrace(const XCorrResult& r, int32_t row) {
     return row >= 0 && row < static_cast<int32_t>(r.tm_traces.size()) ? r.tm_traces[static_cast<size_t>(row)] : row;
 }
+
+// Every recurrence of the template in Template Match row `row`: the best
+// placement of each run at or above `thr`, at least one template length
+// apart (so one hit isn't reported many times), as [start, end) in samples.
+std::vector<std::pair<int64_t, int64_t>> findMatchRanges(const XCorrResult& r, int32_t row, float thr);
 
 // progress(done, total) → return false to cancel
 using XCorrProgress = std::function<bool(int32_t, int32_t)>;

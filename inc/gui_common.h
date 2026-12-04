@@ -8,6 +8,7 @@
 // ---------------------------------------------------------------------------
 
 #include "alignment_state.h"
+#include "memory_info.h"
 #include "npz.h"
 #include "processing.h"
 #include "trs_file.h"
@@ -326,22 +327,6 @@ inline double fileSampleInterval(const TrsHeader& h) {
 inline double fileValueScale(const TrsHeader& h) {
     return (!h.label_y.empty() || h.scale_y != 1.0f) && h.scale_y > 0 ? static_cast<double>(h.scale_y) : 0.0;
 }
-// Memory free right now: MemAvailable from /proc/meminfo — what can be
-// allocated without pushing other programs into swap. 0 if unknown.
-inline int64_t memoryAvailableBytes() {
-    // For tests: pretend this much is free (the soak test's low-memory paths).
-    if (const int mb = qEnvironmentVariableIntValue("TRS_MEMORY_AVAILABLE_MB"); mb > 0)
-        return static_cast<int64_t>(mb) << 20;
-    QFile f("/proc/meminfo");
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
-    while (!f.atEnd()) {
-        const QByteArray line = f.readLine();
-        if (line.startsWith("MemAvailable:"))
-            return line.mid(13).trimmed().split(' ').value(0).toLongLong() * 1024;
-    }
-    return 0;
-}
-
 inline QString gigabytes(int64_t bytes) {
     return QString("%1 GB").arg(static_cast<double>(bytes) / (1024.0 * 1024 * 1024), 0, 'f', 1);
 }
@@ -500,42 +485,6 @@ QCheckBox* addAlignmentRows(QFormLayout* fl, const TraceAlignment& al, int64_t n
                             QSpinBox* sp_first, QSpinBox* sp_count,
                             QSpinBox** sp_tile_out = nullptr,
                             QCheckBox** chk_crop_out = nullptr);
-
-// ---------------------------------------------------------------------------
-// Threshold formula follows:
-//   Zhang, Ding, Durvaux, Standaert, Fei — "Towards Sound and Optimal Leakage
-//   Detection Procedure", IACR ePrint 2017/287 (EuroS&P 2018).
-//
-// The correct per-sample significance level for an overall type I error rate α
-// over n_L independent tests is the Šidák correction (Section 3.1):
-//   α_TH = 1 − (1 − α)^(1/n_L)
-// The t-test threshold is then TH = CDF_t^{−1}(1 − α_TH/2, ν_s), where ν_s
-// are the Welch degrees of freedom.  For large ν_s this converges to the
-// standard normal quantile.
-// ---------------------------------------------------------------------------
-
-// Rational approximation for Φ^{-1}(p) — Abramowitz & Stegun 26.2.17
-// Max |error| ≤ 4.5×10^{-4}.
-inline double invNormCdf(double p) {
-    if (p <= 0.0) return -1e300;
-    if (p >= 1.0) return  1e300;
-    bool upper = (p > 0.5);
-    double q = upper ? 1.0 - p : p;
-    double t = std::sqrt(-2.0 * std::log(q));
-    double z = t - (2.515517 + t * (0.802853 + t * 0.010328))
-                   / (1.0 + t * (1.432788 + t * (0.189269 + t * 0.001308)));
-    return upper ? z : -z;
-}
-
-// Inverse t-distribution CDF using Cornish-Fisher expansion (accurate for df > 5).
-// Falls back to normal approximation for df >= 200.
-inline double invTCdf(double p, double df) {
-    double z = invNormCdf(p);
-    if (df >= 200.0) return z;
-    double g = (z*z*z + z) / (4.0 * df);
-    double h = (5.0*z*z*z*z*z + 16.0*z*z*z + 3.0*z) / (96.0 * df * df);
-    return z + g + h;
-}
 
 // What a split is, for result titles: "lam[3] bit 1", "ok", "byte 2 bit 0".
 // Empty for the usual flag byte of a file without names.
