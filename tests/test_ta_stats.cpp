@@ -116,6 +116,25 @@ TEST(TaTarget, BitNumberingMatchesLittleEndianWords) {
     EXPECT_FALSE(ta::buildVariables({"lam[0:3]:hw32"}, s.file, s.all(), bad, err));
 }
 
+// Byte-wise targets read one byte: the last byte of a wider label (w, an
+// int16 ending at the end of the data) is still there.
+TEST(TaTarget, ByteTargetsOnTheLastByteOfAWideLabel) {
+    Synthetic s(4);
+    ta::VariableSet vs;
+    std::string err;
+    ASSERT_TRUE(ta::buildVariables({"w:byte", "w:hw"}, s.file, s.all(), vs, err)) << err;
+    const size_t V = vs.vars.size();
+    ASSERT_EQ(V, 4u);   // two bytes of w, each as byte and as HW
+    for (int t = 0; t < s.n; t++) {
+        const uint8_t* d = s.data.data() + static_cast<size_t>(t) * Synthetic::dl;
+        const uint16_t* c = vs.classes.data() + static_cast<size_t>(t) * V;
+        EXPECT_EQ(c[0], d[8]);
+        EXPECT_EQ(c[1], d[9]);
+        EXPECT_EQ(c[2], __builtin_popcount(d[8]));
+        EXPECT_EQ(c[3], __builtin_popcount(d[9]));
+    }
+}
+
 TEST(TaStats, MatchesDirectComputationForAnyBlocksAndThreads) {
     Synthetic s(300);
     ta::VariableSet vs;

@@ -139,7 +139,7 @@ void runSpectralLeakage(Workspace& ws) {
                                                    h.num_samples);
 
     const int32_t first  = sp_first->value();
-    const int32_t count  = sp_count->value();
+    const int32_t count  = std::min(sp_count->value(), h.num_traces - first);
     const GroupBy group_by = picker->groupBy();
     const int     wlen   = sp_win->value();
     const int     hop    = std::max(1, static_cast<int>(
@@ -153,7 +153,7 @@ void runSpectralLeakage(Workspace& ws) {
         : std::min<int64_t>(sp_s_count->value(), h.num_samples - eff_first_sample);
 
     const std::shared_ptr<TrsFile> job_file = src.file;
-    const std::vector<std::shared_ptr<ITransform>> job_pipeline = src.pipeline;
+    const std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(src.pipeline);
 
     {
         // Every window's spectrum per trace: the t-test sums (32 bytes per

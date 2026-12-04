@@ -457,7 +457,7 @@ void runXCorr(Workspace& ws) {
     // Copies: the progress loops below run the event loop, where the tab can
     // be closed or its pipeline edited.
     const TraceSource now = wsp->activeTraces();
-    const auto xc_pipeline = now.pipeline;
+    const auto xc_pipeline = clonePipeline(now.pipeline);
 
     int32_t first_trace  = static_cast<int32_t>(sp_first->value());
     int32_t num_traces   = static_cast<int32_t>(sp_count->value());

@@ -2,7 +2,7 @@
 
 **Analyze → SNR…**
 
-Per-sample SNR — `SNR[s] = Var(E[T[s] | class]) / E[Var(T[s] | class)]` — computed with an online accumulator, so trace count is not bounded by RAM.
+Per-sample SNR — `SNR[s] = Var(E[T[s] | class]) / E[Var(T[s] | class)]` — computed with an online accumulator, so trace count is not bounded by RAM. The noise term averages the variance of the classes that have at least two traces; a class with a single trace counts towards the signal only, so many sparse classes don't inflate the SNR.
 
 Class labels are derived from one auxiliary data byte:
 

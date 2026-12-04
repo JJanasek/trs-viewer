@@ -52,7 +52,9 @@ template <class T>
 void toInt(const float* in, int64_t n, uint8_t* out, int64_t& clipped) {
     for (int64_t i = 0; i < n; i++) {
         const double r = std::round(static_cast<double>(in[i]));
-        const double c = std::clamp<double>(r, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
+        // NaN has no integer: written as 0 and counted with the clipped.
+        const double c = std::isnan(r) ? 0.0
+            : std::clamp<double>(r, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
         if (c != r) clipped++;
         const T v = static_cast<T>(c);
         std::memcpy(out + i * static_cast<int64_t>(sizeof(T)), &v, sizeof(T));

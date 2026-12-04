@@ -692,7 +692,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         const std::vector<int32_t> traces = cpaTraces(count, shifts);
         const int64_t first_sample = sp_s_first->value();
         const int64_t n_samples = sp_s_count->value();
-        const auto job_pipeline = at_run.pipeline;
+        const auto job_pipeline = clonePipeline(at_run.pipeline);
         const int64_t raw_ns = n_samples == 0 ? h.num_samples - first_sample
                                               : std::min<int64_t>(n_samples, h.num_samples - first_sample);
         const int32_t first_byte = picker->scanFirstByte(), n_bytes = picker->scanBytes();
@@ -795,8 +795,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         const bool standardize = chk_mv_unit->isChecked();
         const bool sanity = chk_sanity->isChecked();
         std::shared_ptr<TrsFile> job_file = at_run.file;
-        std::vector<std::shared_ptr<ITransform>> job_pipeline;
-        for (const auto& t : at_run.pipeline) job_pipeline.push_back(t->clone());
+        std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(at_run.pipeline);
         const QString fname = at_run.name + group_suffix;
         struct DcOut {
             std::vector<DcorCurveResult> curves;   // per sample: one per range
@@ -963,8 +962,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             ? resolved.first_sample + resolved.n_samples : h.num_samples;
 
         std::shared_ptr<TrsFile> job_file = at_run.file;
-        std::vector<std::shared_ptr<ITransform>> job_pipeline;
-        for (const auto& t : at_run.pipeline) job_pipeline.push_back(t->clone());
+        std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(at_run.pipeline);
         const bool abs_value = chk_abs->isChecked();
         const bool sanity    = chk_sanity->isChecked();
         struct BiOut { BivariateResult r; QString warn, err; };
@@ -1045,8 +1043,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             return;
         }
         std::shared_ptr<TrsFile> job_file = at_run.file;
-        std::vector<std::shared_ptr<ITransform>> job_pipeline;
-        for (const auto& t : at_run.pipeline) job_pipeline.push_back(t->clone());
+        std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(at_run.pipeline);
         int64_t longest = 0;
         for (const auto& p : pats) longest = std::max(longest, p.def.raw_end - p.def.raw_start);
         if (!confirmTTestMemory(win, job_pipeline, longest, wsp->plannedThreadBudget(), topt.order))
@@ -1114,13 +1111,9 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     const int64_t eff_first_sample = static_cast<int64_t>(sp_s_first->value());
     const int64_t eff_n_samples    = static_cast<int64_t>(sp_s_count->value()); // 0 = all
     const int32_t tile_idx = sp_tile ? sp_tile->value() : 0;
-    ResolvedAlignment resolved_tt = at_run.alignment.tile(tile_idx, h.num_samples);
-    const std::vector<int32_t> use_shifts = use_alignment ? resolved_tt.shifts : std::vector<int32_t>{};
-    const int32_t shifts_first_trace = at_run.alignment.first_trace;
-    // Valid raw-sample bounds for the shift-adjusted read — one tile's own
-    // bounds when tiled, the whole file otherwise (see computeTTest()).
-    const int64_t read_lo = ds_tiled ? resolved_tt.first_sample : 0;
-    const int64_t read_hi = ds_tiled ? resolved_tt.first_sample + resolved_tt.n_samples : h.num_samples;
+    // One tile's shifts and, tiled, reads kept inside that tile; nothing of
+    // either when the alignment isn't used.
+    const ShiftedReads reads = at_run.alignment.reads(use_alignment, tile_idx, h.num_samples);
 
     const bool abs_value = chk_abs->isChecked();
 
@@ -1149,8 +1142,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     // run sees). Nothing inside the job may touch activeDs() — by the time
     // it finishes the user may well be on a different tab.
     std::shared_ptr<TrsFile> job_file = at_run.file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : at_run.pipeline) job_pipeline.push_back(t->clone());
+    std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(at_run.pipeline);
 
     const int64_t prompt_ns = (eff_n_samples == 0)
         ? (h.num_samples - eff_first_sample)
@@ -1211,8 +1203,8 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         [=](JobContext& ctx) {
             return computeTTest(job_file.get(), job_pipeline,
                                 eff_first, eff_count, eff_first_sample, eff_n_samples,
-                                group_by, use_shifts, shifts_first_trace,
-                                read_lo, read_hi, abs_value, topt,
+                                group_by, reads.shifts, reads.shifts_first_trace,
+                                reads.read_lo, reads.read_hi, abs_value, topt,
                                 [&ctx](int64_t done, int64_t total) {
                                     ctx.setProgress(done, total);
                                     return !ctx.cancelled();
@@ -1319,14 +1311,8 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
     }
 
     const bool use_alignment = step.use_last_alignment && at_run.alignment.n_samples > 0;
-    const bool ds_tiled = at_run.alignment.tile_size > 0;
     const int32_t tile_idx = std::max<int32_t>(0, step.tile_idx);
-    ResolvedAlignment resolved_tt = at_run.alignment.tile(tile_idx, h.num_samples);
-    const std::vector<int32_t> use_shifts = use_alignment ? resolved_tt.shifts
-                                                             : std::vector<int32_t>{};
-    const int32_t shifts_first_trace = at_run.alignment.first_trace;
-    const int64_t read_lo = ds_tiled ? resolved_tt.first_sample : 0;
-    const int64_t read_hi = ds_tiled ? resolved_tt.first_sample + resolved_tt.n_samples : h.num_samples;
+    const ShiftedReads reads = at_run.alignment.reads(use_alignment, tile_idx, h.num_samples);
 
     // Deliberately synchronous, unlike the menu action: chain steps run in
     // order and a later one may depend on this result, so the Run loop has
@@ -1348,7 +1334,7 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
     QString warn;
     if (!computeTTest(at_run.file.get(), at_run.pipeline,
                       eff_first, eff_count, step.ttest_first_sample, step.ttest_n_samples,
-                      group_by, use_shifts, shifts_first_trace, read_lo, read_hi,
+                      group_by, reads.shifts, reads.shifts_first_trace, reads.read_lo, reads.read_hi,
                       step.ttest_abs, topt, prog.fn(),
                       acc_ptr, tstat, n0, n1, warn, err, nullptr,
                       show_first ? &tstat1 : nullptr))

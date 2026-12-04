@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QTemporaryDir>
 
+#include <cmath>
 #include <vector>
 
 // The file format registry, the generic export loop, and a module's format
@@ -291,6 +292,33 @@ TEST(BuiltinFormats, TrsKeepsAnIntegerCodingAndSaysWhatWasClamped) {
     const auto r = row(back, 0);
     EXPECT_EQ(r[2], 600.0f);
     EXPECT_EQ(r[3], 32767.0f);
+}
+
+// NaN has no integer: an integer-coded export writes 0 and counts it.
+TEST(BuiltinFormats, TrsIntegerCodingWritesNanAsZero) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    TrsHeader h;
+    h.sample_type = SampleType::INT16;
+    TraceSetShape shape;
+    shape.num_traces = 1;
+    shape.num_samples = 3;
+    shape.source = &h;
+    const QString path = dir.filePath("nan.trs");
+    QString err;
+    auto w = builtinTraceFormat("trs")->create(path, shape, err);
+    ASSERT_TRUE(w) << err.toStdString();
+    const float samples[3] = {4.0f, std::nanf(""), -5.0f};
+    ASSERT_TRUE(w->write(samples, nullptr, err)) << err.toStdString();
+    ASSERT_TRUE(w->finish(err)) << err.toStdString();
+    EXPECT_TRUE(w->note().contains("1 sample")) << w->note().toStdString();
+    TrsFile back;
+    std::string oerr;
+    ASSERT_TRUE(openTraceFile(back, path.toStdString(), oerr)) << oerr;
+    const auto r = row(back, 0);
+    EXPECT_EQ(r[0], 4.0f);
+    EXPECT_EQ(r[1], 0.0f);
+    EXPECT_EQ(r[2], -5.0f);
 }
 
 // Cancelled (at the first or last trace) or failing: no file is left behind.

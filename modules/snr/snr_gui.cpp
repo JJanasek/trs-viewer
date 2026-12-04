@@ -127,7 +127,7 @@ void runSnr(Workspace& ws) {
     // tab can't unmap it mid-run, and the pipeline as clones so later edits
     // don't change what win run sees.
     const std::shared_ptr<TrsFile> job_file = src.file;
-    const std::vector<std::shared_ptr<ITransform>> job_pipeline = src.pipeline;
+    const std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(src.pipeline);
 
     struct SNROut {
         std::vector<float> snr;
@@ -240,7 +240,7 @@ void runStaticSnr(Workspace& ws) {
         return;
 
     const std::shared_ptr<TrsFile> job_file = src.file;
-    const std::vector<std::shared_ptr<ITransform>> job_pipeline = src.pipeline;
+    const std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(src.pipeline);
 
     struct StaticSNROut { std::vector<float> snr; int64_t total = 0; std::string err; };
     auto out = std::make_shared<StaticSNROut>();

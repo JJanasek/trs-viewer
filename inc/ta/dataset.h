@@ -26,6 +26,7 @@ struct DataSpec {
     std::string split_file;           // .npy of trace numbers to use instead of traces/shuffle
     std::string window;               // raw samples "A:B"; empty = whole trace
     std::vector<int32_t> explicit_traces;   // set by crossfit: exactly these, after the filters
+    int32_t     min_traces = 2;       // fewer left after the filters is an error (statistics need 2; an attack 1)
 };
 
 // Rows left out while streaming, and why.

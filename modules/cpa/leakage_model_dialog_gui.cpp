@@ -241,6 +241,13 @@ LeakageModelDialog::LeakageModelDialog(TrsFile* file, int32_t first_trace,
     connect(btn_save,       &QPushButton::clicked, this, &LeakageModelDialog::onSave);
     connect(btn_run_,       &QPushButton::clicked, this, &QDialog::accept);
     connect(btn_cancel,     &QPushButton::clicked, this, &QDialog::reject);
+    // The compiled model is the code as it was at Test: any edit makes it
+    // stale, so Run waits for another Test.
+    connect(editor_, &QPlainTextEdit::textChanged, this, [this]() {
+        if (!model_) return;
+        model_.reset();
+        btn_run_->setEnabled(false);
+    });
 }
 
 void LeakageModelDialog::setCode(const QString& code) {

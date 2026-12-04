@@ -159,6 +159,29 @@ TEST(MovingAverageTransform, OutputSameLength) {
     EXPECT_EQ(out.size(), 10u);
 }
 
+// One NaN or infinity spoils the windows that hold it, and only those.
+TEST(MovingAverageTransform, RecoversOnceANonFiniteValueLeavesTheWindow) {
+    for (float bad : {std::nanf(""), INFINITY}) {
+        MovingAverageTransform t(2);
+        std::vector<float> v = {1, bad, 3, 5, 7};
+        t.apply(v.data(), static_cast<int64_t>(v.size()), 0);
+        EXPECT_FALSE(std::isfinite(v[1]));
+        EXPECT_FALSE(std::isfinite(v[2]));
+        EXPECT_FLOAT_EQ(v[3], 4.0f);
+        EXPECT_FLOAT_EQ(v[4], 6.0f);
+    }
+}
+
+TEST(WindowResampleTransform, RecoversOnceANonFiniteValueLeavesTheWindow) {
+    WindowResampleTransform t(2, 0.0f);   // windows {0,1} {2,3} {4,5}
+    std::vector<float> v = {1, std::nanf(""), 3, 5, 7, 9};
+    const int64_t n = t.apply(v.data(), static_cast<int64_t>(v.size()), 0);
+    ASSERT_EQ(n, 3);
+    EXPECT_FALSE(std::isfinite(v[0]));
+    EXPECT_FLOAT_EQ(v[1], 4.0f);
+    EXPECT_FLOAT_EQ(v[2], 8.0f);
+}
+
 TEST(MovingAverageTransform, RequiresSequential) {
     MovingAverageTransform tx(3);
     EXPECT_TRUE(tx.requiresSequential());

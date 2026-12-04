@@ -269,10 +269,12 @@ void runCropMerge(Workspace& ws) {
 
         std::vector<float> trace(static_cast<size_t>(out_samples));
         bool cancelled = false, failed = false;
-        // Samples [first, end) of source trace ti at trace[at...]; zero on a failed read.
+        // Samples [first, end) of source trace ti at trace[at...]; zero where
+        // the read fell short (not the previous trace's samples).
         auto readRange = [&](int ti, int64_t first, int64_t end, int64_t at) {
             float* dst = trace.data() + at;
-            if (src->readSamples(ti, first, end - first, dst) <= 0) std::fill(dst, dst + (end - first), 0.0f);
+            const int64_t got = std::max<int64_t>(0, src->readSamples(ti, first, end - first, dst));
+            std::fill(dst + std::min(got, end - first), dst + (end - first), 0.0f);
         };
         for (int ti = 0; ti < n_src_traces && !failed; ti++) {
             if (prog.wasCanceled()) { cancelled = true; break; }

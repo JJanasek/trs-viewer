@@ -91,6 +91,18 @@ inline bool pipelineRequiresWholeTrace(
     return false;
 }
 
+// A private copy of a pipeline, for work that runs through processEvents()
+// (a progress dialog), on a worker or per thread: the dataset's own list can change, or
+// go with its tab, while the work is still using it.
+inline std::vector<std::shared_ptr<ITransform>> clonePipeline(
+    const std::vector<std::shared_ptr<ITransform>>& pl)
+{
+    std::vector<std::shared_ptr<ITransform>> out;
+    out.reserve(pl.size());
+    for (const auto& t : pl) out.push_back(t->clone());
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Pipeline-domain <-> raw-domain sample count conversion.
 //

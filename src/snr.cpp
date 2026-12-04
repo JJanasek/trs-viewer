@@ -46,6 +46,13 @@ bool SNRAccumulator::compute(std::vector<float>& out, std::string& error) const 
 
     int64_t N_total = totalTraces();
     double  N_d     = static_cast<double>(N_total);
+    // Noise is the mean variance of the classes that have one: a class of a
+    // single trace adds to the signal but has no variance to add, so it must
+    // not dilute the noise either (that would inflate the SNR).
+    int64_t N_noise = 0;
+    for (int32_t k = 0; k < num_classes_; k++)
+        if (N_[k] >= 2) N_noise += N_[k];
+    const double N_noise_d = static_cast<double>(N_noise);
     out.resize(num_samples_);
 
     for (int32_t s = 0; s < num_samples_; s++) {
@@ -76,7 +83,7 @@ bool SNRAccumulator::compute(std::vector<float>& out, std::string& error) const 
         }
 
         signal /= N_d;
-        noise  /= N_d;
+        noise  /= N_noise_d;
 
         out[s] = (noise > 0.0) ? static_cast<float>(signal / noise) : 0.0f;
     }

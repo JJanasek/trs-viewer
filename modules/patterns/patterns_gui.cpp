@@ -533,8 +533,7 @@ void runPatternEditor(Workspace& ws) {
             defs.push_back(d);
         }
         std::shared_ptr<TrsFile> file = ds.file;
-        std::vector<std::shared_ptr<ITransform>> pipeline;
-        for (const auto& t : alignmentPipeline()) pipeline.push_back(t->clone());
+        std::vector<std::shared_ptr<ITransform>> pipeline = clonePipeline(alignmentPipeline());
         const int32_t first = sp_first->value();
         const int32_t count = std::min(sp_count->value(), n_total - first);
         const bool strip = chk_strip->isChecked();

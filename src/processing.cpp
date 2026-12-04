@@ -97,11 +97,21 @@ void MovingAverageTransform::setWindowSize(int w) {
     reset();
 }
 
+// A running window sum that met NaN or infinity stays non-finite after the
+// value has left the window (inf - inf, NaN - NaN): sum the window afresh.
+// The ring starts zeroed, so the whole ring is the window.
+static double resumRing(const std::vector<float>& ring) {
+    double s = 0.0;
+    for (float x : ring) s += static_cast<double>(x);
+    return s;
+}
+
 int64_t MovingAverageTransform::apply(float* buf, int64_t count, int64_t) {
     for (int64_t i = 0; i < count; i++) {
         ring_sum_ -= static_cast<double>(ring_[ring_pos_]);
         ring_[ring_pos_] = buf[i];
         ring_sum_ += static_cast<double>(buf[i]);
+        if (!std::isfinite(ring_sum_)) ring_sum_ = resumRing(ring_);
         if (++ring_pos_ >= window_size_) ring_pos_ = 0;
         ring_count_++;
 
@@ -231,6 +241,7 @@ int64_t WindowResampleTransform::apply(float* buf, int64_t count, int64_t) {
             ring_sum_ += static_cast<double>(v) - ring_[static_cast<size_t>(ring_pos_)];
             ring_[static_cast<size_t>(ring_pos_)] = v;
         }
+        if (!std::isfinite(ring_sum_)) ring_sum_ = resumRing(ring_);
         ring_pos_ = (ring_pos_ + 1) % window_size_;
 
         if (samples_seen_ == next_emit_at_) {

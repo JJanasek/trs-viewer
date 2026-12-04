@@ -424,9 +424,20 @@ struct GuiTestAccess {
         drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) {
             return clickButton(d, "Run  Test Model");
         });
-        drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) {
+        // An edit after Test makes the compiled model stale: Run waits for
+        // another Test.
+        auto edited = std::make_shared<bool>(false);
+        drv.onDialog("CPA — Leakage Model Editor", [this, edited](QDialog* d) {
             QAbstractButton* run = button(d, "Run CPA");
             if (!run || !run->isEnabled()) return false;   // test still running
+            if (!*edited) {
+                *edited = true;
+                auto* ed = d->findChild<QPlainTextEdit*>();
+                if (ed) ed->appendPlainText("# edited");
+                if (run->isEnabled()) drv.fail("Run CPA stays enabled after the code was edited");
+                clickButton(d, "Run  Test Model");
+                return false;                              // until the new test passes
+            }
             clickLater(run);
             return true;
         });
@@ -707,9 +718,20 @@ struct GuiTestAccess {
                                      "    return ((plaintexts[:, %1] >> key_guess) & 1).astype(np.float32)\n").arg(off + 3));
             return clickButton(d, "Run  Test Model");
         });
-        drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) {
+        // An edit after Test makes the compiled model stale: Run waits for
+        // another Test.
+        auto edited = std::make_shared<bool>(false);
+        drv.onDialog("CPA — Leakage Model Editor", [this, edited](QDialog* d) {
             QAbstractButton* run = button(d, "Run CPA");
             if (!run || !run->isEnabled()) return false;   // test still running
+            if (!*edited) {
+                *edited = true;
+                auto* ed = d->findChild<QPlainTextEdit*>();
+                if (ed) ed->appendPlainText("# edited");
+                if (run->isEnabled()) drv.fail("Run CPA stays enabled after the code was edited");
+                clickButton(d, "Run  Test Model");
+                return false;                              // until the new test passes
+            }
             clickLater(run);
             return true;
         });

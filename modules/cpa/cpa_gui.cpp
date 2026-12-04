@@ -632,7 +632,7 @@ void runCpaDialog(Workspace& ws) {
         mem->save();
         CpaRun run;
         run.file    = cfg_file;
-        run.pipeline = now.pipeline;
+        run.pipeline = clonePipeline(now.pipeline);
         run.first   = static_cast<int32_t>(sp_first->value());
         run.count   = static_cast<int32_t>(std::min(sp_count->value(), n_total - sp_first->value()));
         run.s_first = sp_s_first->value();

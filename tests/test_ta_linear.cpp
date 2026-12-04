@@ -202,6 +202,11 @@ TEST(TaLinear, ProfileAttackTopkCalibrateCrossfit) {
     }
     EXPECT_GT(same_hw, 240);   // about 72 % expected at this noise; chance is about 40 %
 
+    // A single trace is enough to attack (profiling needs two).
+    a.data.traces = "1600:1601";
+    a.out = dir.filePath("one.npz").toStdString();
+    ASSERT_TRUE(ta::runAttack(a, rs, {}, quiet, err)) << err;
+
     // calibrate on 1600:2000, then the validation NLL doesn't get worse
     a.format = "logpmf";
     a.data.traces = "1600:";

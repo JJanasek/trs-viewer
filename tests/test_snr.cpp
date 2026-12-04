@@ -101,6 +101,22 @@ TEST(SNRAccumulator, BasicTwoClassCorrectness) {
     EXPECT_NEAR(out[0], 50.f, 2.f);  // generous tolerance for float arithmetic
 }
 
+// A class of one trace adds to the signal but has no variance: it must not
+// dilute the noise. Class 0: {0, 2} (var 2), class 1: {4, 6} (var 2),
+// class 2: {10} alone. Mean 22/5 = 4.4; signal = (2*3.4² + 2*0.6² + 5.6²)/5
+// = 11.04; noise = (2*2 + 2*2)/4 = 2 (not 8/5), so SNR = 5.52.
+TEST(SNRAccumulator, SingletonClassDoesNotDiluteTheNoise) {
+    SNRAccumulator acc(1, 3);
+    for (float v : {0.f, 2.f}) acc.addTrace(0, &v, 1);
+    for (float v : {4.f, 6.f}) acc.addTrace(1, &v, 1);
+    const float lone = 10.f;
+    acc.addTrace(2, &lone, 1);
+    std::vector<float> out;
+    std::string err;
+    ASSERT_TRUE(acc.compute(out, err)) << err;
+    EXPECT_NEAR(out[0], 5.52f, 1e-4f);
+}
+
 // ---------------------------------------------------------------------------
 // Zero within-class variance → noise = 0 → SNR = 0 (not infinite)
 // ---------------------------------------------------------------------------

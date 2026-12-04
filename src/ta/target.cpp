@@ -309,8 +309,12 @@ bool specColumns(const TargetSpec& s, int32_t spec_idx, const TrsFile& file, con
         const auto d = file.readData(traces[t]);
         uint16_t* row = cols.data() + t * V;
         size_t v = 0;
+        // Bytes this target reads at each position: only a Value reads a
+        // whole element; byte, bit and HW targets read p.width bytes, so they
+        // still work on the last bytes of a wider (SHORT/INT/LONG) label.
+        const int64_t need = s.kind == Kind::Value ? std::max(p.width, src.elem) : p.width;
         for (int64_t at : p.at) {
-            const bool have = at + std::max(p.width, src.elem) <= static_cast<int64_t>(d.size());
+            const bool have = at + need <= static_cast<int64_t>(d.size());
             const uint8_t* q = have ? d.data() + at : nullptr;
             switch (s.kind) {
             case Kind::Bits:

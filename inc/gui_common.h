@@ -361,19 +361,6 @@ inline bool confirmMemory(QWidget* parent, int64_t bytes, const QString& what,
                QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes;
 }
 
-// A private copy of a pipeline, for work that runs through processEvents()
-// (a progress dialog) or on a worker: the dataset's own list can change, or
-// go with its tab, while the work is still using it.
-inline std::vector<std::shared_ptr<ITransform>> clonePipeline(
-    const std::vector<std::shared_ptr<ITransform>>& pl)
-{
-    std::vector<std::shared_ptr<ITransform>> out;
-    out.reserve(pl.size());
-    for (const auto& t : pl) out.push_back(t->clone());
-    return out;
-}
-
-
 // A modal progress dialog for work done on the GUI thread. fn() is the
 // progress callback the core functions take: (done, total), false to cancel.
 // A Cancel is kept even when it arrives on the last step.

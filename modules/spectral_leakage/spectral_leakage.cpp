@@ -18,6 +18,10 @@ bool computeSpectralLeakageCore(
     const std::function<bool(int64_t, int64_t)>& progress,
     SpectralLeakageOut& out)
 {
+    // Traces past the end of the file are not there to read.
+    first = std::max(0, first);
+    count = std::min<int32_t>(count, file->header().num_traces - first);
+    if (count <= 0) { out.err = "No traces in the range."; return false; }
     // Geometry is fixed up front from the *processed* sample count, so every
     // trace contributes the same shape and the flat accumulator can be folded
     // back into a plane at the end.

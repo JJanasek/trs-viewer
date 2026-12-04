@@ -20,6 +20,14 @@ else()
     set(TRS_OPT_FLAGS -O2 -march=native)
 endif()
 
+# No build type given: Release, so NDEBUG turns off Eigen's internal asserts
+# (on in every hot matrix loop otherwise). Sanitizer builds keep them, and
+# -DCMAKE_BUILD_TYPE=Debug (the test build) does too.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES AND NOT TRS_SANITIZE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+    message(STATUS "No CMAKE_BUILD_TYPE given: Release")
+endif()
+
 # Qt 6 only (code paths for Qt < 6.5 are kept: Ubuntu 22.04 and Debian 12
 # ship older Qt 6 releases).
 #

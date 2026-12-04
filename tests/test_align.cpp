@@ -564,3 +564,30 @@ TEST(Align, KeptTraceCount) {
     EXPECT_EQ(keptTraceCount({}), 0);
     EXPECT_EQ(keptTraceCount({0, kAlignDiscardShift, -3, kAlignDiscardShift, 7}), 3);
 }
+
+// What an analysis reads with the tab's alignment: nothing of it when it is
+// off (in particular not a tile's bounds: those would zero every sample
+// outside the tile), one tile's shifts and bounds when tiled.
+TEST(TraceAlignmentReads, OffMeansNoShiftsAndTheWholeTrace) {
+    TraceAlignment al;
+    al.first_trace = 3;
+    al.first_sample = 0;
+    al.n_samples = 100;
+    al.tile_size = 50;                      // 2 tiles of 50 samples
+    al.shifts = {1, 2, 3, 4};               // 2 traces × 2 tiles
+    const ShiftedReads off = al.reads(false, 1, 100);
+    EXPECT_TRUE(off.shifts.empty());
+    EXPECT_LE(off.read_hi, off.read_lo);    // the whole trace
+
+    const ShiftedReads on = al.reads(true, 1, 100);
+    EXPECT_EQ(on.shifts, (std::vector<int32_t>{2, 4}));
+    EXPECT_EQ(on.shifts_first_trace, 3);
+    EXPECT_EQ(on.read_lo, 50);
+    EXPECT_EQ(on.read_hi, 100);
+
+    al.tile_size = 0;                       // untiled: shifts, whole trace
+    al.shifts = {7, 8};
+    const ShiftedReads flat = al.reads(true, 0, 100);
+    EXPECT_EQ(flat.shifts, (std::vector<int32_t>{7, 8}));
+    EXPECT_LE(flat.read_hi, flat.read_lo);
+}

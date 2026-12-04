@@ -236,7 +236,11 @@ bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err) {
         }
         traces.swap(kept);
     }
-    if (traces.size() < 2) { err = "Fewer than 2 traces to use."; return false; }
+    if (traces.size() < static_cast<size_t>(std::max(1, spec.min_traces))) {
+        err = spec.min_traces <= 1 ? "No trace to use."
+                                   : "Fewer than " + std::to_string(spec.min_traces) + " traces to use.";
+        return false;
+    }
     ds.traces = std::move(traces);
     return true;
 }

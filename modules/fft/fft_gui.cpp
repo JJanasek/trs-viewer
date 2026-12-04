@@ -514,7 +514,7 @@ void runFft(Workspace& ws) {
         auto info = std::make_shared<FftResultInfo>();
         const TraceSource now = wsp->activeTraces();   // one snapshot for the run
         info->file        = now.file;
-        info->pipeline = now.pipeline;
+        info->pipeline = clonePipeline(now.pipeline);
         info->first       = sp_first->value();
         info->count       = std::min(sp_count->value(), n_total - info->first);
         info->s_first     = sp_s_first->value();
@@ -940,8 +940,7 @@ void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<
                 ctx.setProgress(0, 2);
                 if (ti >= 0) {
                     // The trace, read the way the spectrum's traces were read.
-                    std::vector<std::shared_ptr<ITransform>> pl;
-                    for (const auto& t : info->pipeline) pl.push_back(t->clone());
+                    std::vector<std::shared_ptr<ITransform>> pl = clonePipeline(info->pipeline);
                     std::vector<float> buf;
                     int64_t n_out = 0;
                     const TraceLoad got = loadProcessedTrace(

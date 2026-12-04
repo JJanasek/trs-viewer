@@ -116,7 +116,7 @@ void runAverage(Workspace& ws) {
                                                    h.num_samples);
 
     const std::shared_ptr<TrsFile> job_file = src.file;
-    const std::vector<std::shared_ptr<ITransform>> job_pipeline = src.pipeline;
+    const std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(src.pipeline);
     const QString fname = src.name;
     {
         // Reading as the t-test does, the per-group sums, and the curves shown.

@@ -283,7 +283,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
             if (step.fit.reduce != Reduce::Samples) {
                 // Enough degrees of freedom for a P×P scatter: about 10 traces per point.
                 const int64_t dof = st.total() - vs.vars[v].n_classes;
-                P = step.pre_k > 0 ? step.pre_k : static_cast<int>(std::clamp<int64_t>(dof / 10, step.k, 200));
+                P = step.pre_k > 0 ? step.pre_k : static_cast<int>(std::max<int64_t>(step.k, std::min<int64_t>(dof / 10, 200)));
                 auto_pre_k = std::max(auto_pre_k, step.pre_k > 0 ? 0 : P);
             }
             std::vector<float> s;
@@ -398,6 +398,7 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
     const int64_t m_L = static_cast<int64_t>(mm.value("samples").toDouble());
 
     DataSpec spec = step.data;
+    spec.min_traces = 1;   // a model scores even a single trace
     if (!spec.chain.empty()) { err = "the pipeline comes from the model; leave --chain out"; return false; }
     if (spec.window.empty()) spec.window = std::to_string(m_first) + ":" + std::to_string(m_first + m_raw);
     if (mm.value("shifts").toBool() && spec.shifts.empty() && !step.allow_unaligned) {

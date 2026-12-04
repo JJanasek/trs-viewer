@@ -60,12 +60,14 @@ bool scoreVariable(const ClassStats& st, size_t v, PoiMethod m, int min_count,
             double gm = 0;
             for (size_t k = 0; k < K; k++) gm += nc[k] * mu[k];
             gm /= N;
-            double sig = 0, noise = 0;
+            // As SNRAccumulator: signal over every class, noise the mean
+            // variance of the classes of two or more traces.
+            double sig = 0, noise = 0, n_noise = 0;
             for (size_t k = 0; k < K; k++) {
                 sig += nc[k] * (mu[k] - gm) * (mu[k] - gm);
-                if (nc[k] >= 2) noise += nc[k] * var[k];
+                if (nc[k] >= 2) { noise += nc[k] * var[k]; n_noise += nc[k]; }
             }
-            score = noise > 0 ? sig / noise : 0;
+            score = noise > 0 ? (sig / N) / (noise / n_noise) : 0;
             break;
         }
         case PoiMethod::SOSD: {
