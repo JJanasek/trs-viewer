@@ -86,8 +86,9 @@ NccTemplate::NccTemplate(const float* t, int64_t m) : t_(static_cast<size_t>(std
         t_[static_cast<size_t>(i)] = v;
         ss += v * v;
     }
-    // flat: no spread beyond rounding of the values themselves
-    flat_ = !(ss > 1e-24 * (mean * mean + 1.0) * static_cast<double>(m));
+    // flat: no spread beyond rounding of the values themselves (relative to
+    // their size, so a template of small values still counts)
+    flat_ = !(ss > 0.0 && ss > 1e-24 * mean * mean * static_cast<double>(m));
     if (flat_) return;
     const double inv = 1.0 / std::sqrt(ss);
     for (double& v : t_) v *= inv;
@@ -98,8 +99,8 @@ namespace {
 // r from the template dot product and the placement's (shifted) sums.
 inline double nccOf(double dot, double s, double ss, int64_t m) {
     const double var = ss - s * s / static_cast<double>(m);   // Σ(x − mean)²
-    // flat placement: no spread beyond rounding
-    if (!(var > 1e-24 * (ss + 1.0))) return 0.0;
+    // flat placement: no spread beyond rounding, relative to its own sums
+    if (!(var > 0.0 && var > 1e-24 * ss)) return 0.0;
     // t is centred, so Σ t·(x − mean) = Σ t·x = Σ t·(x − shift)
     return std::clamp(dot / std::sqrt(var), -1.0, 1.0);
 }
@@ -125,7 +126,7 @@ void NccTemplate::scan(const float* x, int64_t n_offsets, int64_t stride, float*
     if (n_offsets <= 0) return;
     if (flat_ || m < 2) { std::fill(out, out + n_offsets, 0.0f); return; }
     stride = std::max<int64_t>(1, stride);
-    const double shift = x[0];
+    double shift = x[0];
     // Running sums of the placement, updated by `stride` samples per step and
     // summed afresh every kExact placements so rounding can't build up.
     constexpr int64_t kExact = 1024;
@@ -133,6 +134,7 @@ void NccTemplate::scan(const float* x, int64_t n_offsets, int64_t stride, float*
     for (int64_t o = 0; o < n_offsets; o++) {
         const float* w = x + o * stride;
         if (o % kExact == 0) {
+            shift = w[0];
             s = ss = 0;
             for (int64_t i = 0; i < m; i++) {
                 const double v = w[i] - shift;
@@ -142,7 +144,11 @@ void NccTemplate::scan(const float* x, int64_t n_offsets, int64_t stride, float*
         }
         double dot = 0;
         for (int64_t i = 0; i < m; i++) dot += t_[static_cast<size_t>(i)] * (w[i] - shift);
-        out[o] = static_cast<float>(nccOf(dot, s, ss, m));
+        // The sums are about the block's origin. A placement far from it
+        // relative to its own spread has lost its variance to rounding: score
+        // it about its own first sample instead.
+        const double var = ss - s * s / static_cast<double>(m);
+        out[o] = static_cast<float>(var > 1e-8 * ss ? nccOf(dot, s, ss, m) : at(w));
         if (o + 1 < n_offsets && (o + 1) % kExact != 0) {
             for (int64_t q = 0; q < stride; q++) {
                 const double a = w[q] - shift, b = w[m + q] - shift;

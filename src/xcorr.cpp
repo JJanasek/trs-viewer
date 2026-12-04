@@ -817,10 +817,13 @@ bool computeTemplateMatch(
         // Lags whose placement fits in what the pipeline returned; the rest stay 0.
         const int64_t n_fit = n_out < template_eff ? 0
             : std::min<int64_t>(n_lags, (n_out - template_eff) / lag_stride + 1);
-        constexpr int64_t kChunk = 4096;   // lags per thread
+        // Lags per task: a few tasks per thread even for a short search, at
+        // most 4096 so the running sums are refreshed often.
+        const int64_t tasks = 4 * std::max(1, omp_get_max_threads());
+        const int64_t chunk = std::clamp<int64_t>((n_fit + tasks - 1) / tasks, 64, 4096);
         #pragma omp parallel for schedule(static)
-        for (int64_t c0 = 0; c0 < n_fit; c0 += kChunk)
-            tmpl.scan(raw_full.data() + c0 * lag_stride, std::min(kChunk, n_fit - c0), lag_stride, row + c0);
+        for (int64_t c0 = 0; c0 < n_fit; c0 += chunk)
+            tmpl.scan(raw_full.data() + c0 * lag_stride, std::min(chunk, n_fit - c0), lag_stride, row + c0);
     }
 
     if (progress) progress(n, n);

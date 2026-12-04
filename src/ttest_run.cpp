@@ -146,9 +146,9 @@ bool computeTTestCore(TrsFile* file,
         static_cast<size_t>(n_threads));
     for (auto& tp : thread_pipelines)
         for (const auto& t : pipeline) tp.push_back(t->clone());
-    std::vector<std::vector<float>> slot_bufs(
-        static_cast<size_t>(n_threads),
-        std::vector<float>(static_cast<size_t>(peakCountForRaw(pipeline, raw_ns))));
+    // Sized one at a time: a filled prototype would hold one more peak-sized buffer.
+    std::vector<std::vector<float>> slot_bufs(static_cast<size_t>(n_threads));
+    for (auto& b : slot_bufs) b.resize(static_cast<size_t>(peakCountForRaw(pipeline, raw_ns)));
     std::vector<const float*> slot_ptrs(static_cast<size_t>(n_threads));
     for (int k = 0; k < n_threads; k++) slot_ptrs[static_cast<size_t>(k)] = slot_bufs[static_cast<size_t>(k)].data();
     std::vector<int>     slot_group(static_cast<size_t>(n_threads), -1);

@@ -139,3 +139,29 @@ TEST(Dsp, AlignmentAndTemplateMatchAgree) {
         EXPECT_FLOAT_EQ(ar.scores[static_cast<size_t>(t)], r) << t;
     }
 }
+
+// Each placement is scored from its own samples: a distant first sample of
+// the input doesn't wipe out a match (review of PR #4).
+TEST(NccTemplate, AFarAwayFirstSampleDoesntHideAMatch) {
+    const float t[4] = {0, 1, 0, -1};
+    NccTemplate tmpl(t, 4);
+    const float x[5] = {std::ldexp(1.0f, 60), 0, 1, 0, -1};
+    float out[2];
+    tmpl.scan(x, 2, 1, out);
+    EXPECT_NEAR(out[1], 1.0f, 1e-5f);
+    EXPECT_NEAR(tmpl.at(x + 1), 1.0, 1e-9);
+}
+
+// Small values are not flat; a constant placement still scores 0.
+TEST(NccTemplate, SmallAmplitudesMatchAndConstantPlacementsDont) {
+    const float t[4] = {0, 1e-13f, 0, -1e-13f};
+    NccTemplate tmpl(t, 4);
+    EXPECT_FALSE(tmpl.flat());
+    const float x[8] = {0, 2e-13f, 0, -2e-13f, 5, 5, 5, 5};
+    float out[5];
+    tmpl.scan(x, 5, 1, out);
+    EXPECT_NEAR(out[0], 1.0f, 1e-5f);
+    EXPECT_EQ(out[4], 0.0f);
+    const float c[4] = {3, 3, 3, 3};
+    EXPECT_TRUE(NccTemplate(c, 4).flat());
+}
