@@ -212,10 +212,7 @@ void runCpa(Workspace& ws, const CpaRun& run) {
                                 out->err);
         },
         [wsp, win, out, col0](bool ok) {
-            if (!ok) {
-                reportJobError(win, "CPA failed", out->err);
-                return;
-            }
+            if (jobFailed(ok, win, "CPA failed", out->err)) return;
             showCpaResult(*wsp, std::make_shared<CpaResult>(std::move(out->result)), col0);
         });
 }
@@ -626,15 +623,8 @@ void runCpaDialog(Workspace& ws) {
         run.M       = static_cast<int32_t>(sp_m->value());
         // Shifts for exactly these traces, by absolute index; traces the
         // alignment doesn't cover are left out (as discarded ones are).
-        if (chk_shifts->isChecked()) {
-            run.shifts.resize(static_cast<size_t>(run.count));
-            for (int32_t i = 0; i < run.count; i++) {
-                const int64_t a = static_cast<int64_t>(run.first) + i - align_first;
-                const bool in = a >= 0 && a < static_cast<int64_t>(align_shifts.size());
-                run.shifts[static_cast<size_t>(i)] = in ? align_shifts[static_cast<size_t>(a)] : kAlignDiscardShift;
-                if (!in) run.outside_alignment++;
-            }
-        }
+        if (chk_shifts->isChecked())
+            run.shifts = shiftsForRange(align_shifts, align_first, run.first, run.count, &run.outside_alignment);
         cfg->accept();
         runCpa(*wsp, run);
     });

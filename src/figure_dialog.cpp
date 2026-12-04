@@ -121,6 +121,12 @@ void copyFigureToClipboard(PlotWidget* pw) {
     QApplication::clipboard()->setMimeData(mime);
 }
 
+QPushButton* makeFigureExportButton(PlotWidget* pw, QWidget* parent) {
+    auto* b = new QPushButton("Export Figure…");
+    QObject::connect(b, &QPushButton::clicked, pw, [pw, parent]() { showFigureExportDialog(pw, parent); });
+    return b;
+}
+
 void showFigureExportDialog(PlotWidget* pw, QWidget* parent) {
     if (!pw) return;
     auto data = std::make_shared<FigureData>(pw->figureData());

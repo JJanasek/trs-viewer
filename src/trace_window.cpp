@@ -17,6 +17,20 @@ std::optional<int32_t> shiftOf(const std::vector<int32_t>& shifts, int32_t shift
     return s;
 }
 
+std::vector<int32_t> shiftsForRange(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
+                                    int32_t first, int32_t count, int32_t* outside) {
+    if (shifts.empty()) return {};
+    std::vector<int32_t> out(static_cast<size_t>(std::max(0, count)), kAlignDiscardShift);
+    const int64_t base = int64_t(first) - shifts_first_trace;
+    for (int32_t i = 0; i < count; i++) {
+        if (base + i >= 0 && base + i < static_cast<int64_t>(shifts.size()))
+            out[static_cast<size_t>(i)] = shifts[static_cast<size_t>(base + i)];
+        else if (outside)
+            ++*outside;
+    }
+    return out;
+}
+
 std::vector<int32_t> keptTraces(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
                                 int32_t first_trace, int32_t count) {
     std::vector<int32_t> kept;

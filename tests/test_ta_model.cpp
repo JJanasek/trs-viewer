@@ -3,6 +3,7 @@
 #include "ta/io.h"
 #include "ta/model.h"
 #include "ta/run.h"
+#include "ta_capture.h"
 
 #include <QDir>
 #include <QFile>
@@ -326,14 +327,7 @@ TEST(TaRun, ProfileAndAttackACapture) {
             x[static_cast<size_t>(t) * ns + s] = static_cast<int16_t>(v);
         }
     }
-    {
-        const auto bytes = buildNpy("<i2", {n, ns}, x.data(), x.size() * 2);
-        QFile f(cap + "/traces.npy");
-        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
-        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()));
-    }
-    QString qerr;
-    ASSERT_TRUE(saveNpz(cap + "/labels.npz", {{"key.npy", buildNpy("|u1", {n, 4}, key.data(), key.size())}}, qerr));
+    trs_test::writeCaptureFiles(cap, n, ns, x, {{"key.npy", buildNpy("|u1", {n, 4}, key.data(), key.size())}});
 
     ta::RunSettings rs;
     rs.threads = 2;

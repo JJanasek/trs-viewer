@@ -124,6 +124,22 @@ struct LiveTTestView {
     bool posted = false;
 };
 
+// "Welch t-test" and what kind of run it was: the group note, the order,
+// its window, a sanity split.
+QString ttestRunKind(const TTestOptions& o, const QString& group_note);
+
+// The 1st-order curve, faded, behind a 2nd-order result (nothing if empty).
+void addFirstOrderTrace(PlotWidget* pw, std::vector<float> t1);
+
+// A finished t-test's tab: buildTTestResultTab, titled unless a plain
+// 1st-order run, the 1st-order overlay (t1), and the axis in file samples
+// (from first_sample) when the pipeline keeps sample positions.
+void showTTestOutcome(Workspace& ws, const std::shared_ptr<TTestAccumulator>& acc, std::vector<float> t,
+                      int64_t n0, int64_t n1, int32_t n_used, bool abs_value, const TTestOptions& o,
+                      const QString& group_note, std::vector<float> t1,
+                      const std::vector<std::shared_ptr<ITransform>>& pipeline, const TrsHeader& h,
+                      int64_t first_sample);
+
 // A new result tab with the full interactive t-test view (threshold line,
 // Calc TH, Style, exports, Cut) from an already computed result. abs_value:
 // the values are |t|. df_override / bands / title: pattern runs, whose result

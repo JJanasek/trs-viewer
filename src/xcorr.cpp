@@ -67,6 +67,14 @@ static std::vector<KeptTrace> keptWithShifts(const std::vector<int32_t>& shifts,
     return kept;
 }
 
+// Reports progress; true (error = "Cancelled.") when the caller cancels.
+static bool cancelled(const XCorrProgress& progress, int64_t done, int64_t total,
+                      std::string& error) {
+    if (!progress || progress(static_cast<int>(done), static_cast<int>(total))) return false;
+    error = "Cancelled.";
+    return true;
+}
+
 // False (error set) when an estimated peak of mb MB is more than 80 % of the
 // memory available now (4 GB where that is unknown).
 static bool fitsInMemory(double mb, const std::string& what, const char* advice, std::string& error) {
@@ -193,9 +201,7 @@ bool computeXCorr(
     WelfordColumns wf(M);
 
     for (int ti = 0; ti < n; ti++) {
-        if (progress && !progress(phase_done * n + ti, total_phases * n)) {
-            error = "Cancelled."; return false;
-        }
+        if (cancelled(progress, phase_done * n + ti, total_phases * n, error)) return false;
         if (!loadTrace(ti, raw.data())) return false;
         wf.add(raw.data());
     }
@@ -213,9 +219,7 @@ bool computeXCorr(
             Eigen::MatrixXd C = Eigen::MatrixXd::Zero(M, M);
 
             for (int ti = 0; ti < n; ti++) {
-                if (progress && !progress(phase_done * n + ti, total_phases * n)) {
-                    error = "Cancelled."; return false;
-                }
+                if (cancelled(progress, phase_done * n + ti, total_phases * n, error)) return false;
                 if (!loadTrace(ti, raw.data())) return false;
                 Eigen::Map<Eigen::VectorXf> rv(raw.data(), M);
                 Eigen::VectorXd xn = (rv.cast<double>() - mean_v).cwiseProduct(inv_std_v);
@@ -251,9 +255,7 @@ bool computeXCorr(
     }
 
     for (int ti = 0; ti < n; ti++) {
-        if (progress && !progress(phase_done * n + ti, total_phases * n)) {
-            error = "Cancelled."; return false;
-        }
+        if (cancelled(progress, phase_done * n + ti, total_phases * n, error)) return false;
         if (!loadTrace(ti, raw.data())) return false;
         Eigen::Map<Eigen::VectorXf> rv(raw.data(), M);
         A_eig.col(ti) = ((rv.cast<double>() - mean_v).cwiseProduct(inv_std_v)).cast<float>();
@@ -273,9 +275,7 @@ bool computeXCorr(
     }
     G_eig /= static_cast<double>(M);
 
-    if (progress && !progress(phase_done * n, total_phases * n)) {
-        error = "Cancelled."; return false;
-    }
+    if (cancelled(progress, phase_done * n, total_phases * n, error)) return false;
 
     // -----------------------------------------------------------------------
     // Phase 3b: Eigendecompose G
@@ -287,9 +287,7 @@ bool computeXCorr(
     G_eig.resize(0, 0);   // free memory
     phase_done++;
 
-    if (progress && !progress(phase_done * n, total_phases * n)) {
-        error = "Cancelled."; return false;
-    }
+    if (cancelled(progress, phase_done * n, total_phases * n, error)) return false;
 
     // Eigenvalues ascending; compute Marchenko-Pastur upper edge
     double gamma       = static_cast<double>(n) / M;
@@ -343,9 +341,7 @@ bool computeXCorr(
         return false;
     }
 
-    if (progress && !progress(total_phases * n - 1, total_phases * n)) {
-        error = "Cancelled."; return false;
-    }
+    if (cancelled(progress, total_phases * n - 1, total_phases * n, error)) return false;
     out.M                   = M;
     out.rows                = M;
     out.cols                = M;
@@ -426,7 +422,7 @@ bool computeTwoWindowCorr(
     WelfordColumns ref_wf(M_ref), sea_wf(M_search);
 
     for (int pos = 0; pos < n; pos++) {
-        if (progress && !progress(pos, 3 * n)) { error = "Cancelled."; return false; }
+        if (cancelled(progress, pos, 3 * n, error)) return false;
 
         const KeptTrace& kt = kept[static_cast<size_t>(pos)];
         if (!loadStrided(file, pipeline, kt, ref_first_sample, ref_num_samples, stride,
@@ -450,7 +446,7 @@ bool computeTwoWindowCorr(
     Eigen::MatrixXf A_ref(M_ref, n), A_search(M_search, n);
 
     for (int pos = 0; pos < n; pos++) {
-        if (progress && !progress(n + pos, 3 * n)) { error = "Cancelled."; return false; }
+        if (cancelled(progress, n + pos, 3 * n, error)) return false;
 
         const KeptTrace& kt = kept[static_cast<size_t>(pos)];
         if (!loadStrided(file, pipeline, kt, ref_first_sample, ref_num_samples, stride,
@@ -466,7 +462,7 @@ bool computeTwoWindowCorr(
         A_search.col(pos) = ((vs.cast<double>() - sea_mean).cwiseProduct(sea_inv_std)).cast<float>();
     }
 
-    if (progress && !progress(2 * n, 3 * n)) { error = "Cancelled."; return false; }
+    if (cancelled(progress, 2 * n, 3 * n, error)) return false;
 
     // -----------------------------------------------------------------------
     // Phase 3: C = A_search * A_ref^T / n  (DGEMM, M_search × M_ref)
@@ -481,7 +477,7 @@ bool computeTwoWindowCorr(
     }
     C /= static_cast<double>(n);
 
-    if (progress && !progress(3 * n - 1, 3 * n)) { error = "Cancelled."; return false; }
+    if (cancelled(progress, 3 * n - 1, 3 * n, error)) return false;
 
     out.matrix.resize(static_cast<size_t>(M_search) * M_ref);
     // Row-major storage: row = search sample, col = ref sample; cast to float at boundary.
@@ -573,7 +569,7 @@ bool computeTemplateMatch(
     std::vector<float> raw_full(static_cast<size_t>(peakCountForRaw(pipeline, search_num_samples)));
 
     for (int row_i = 0; row_i < n; row_i++) {
-        if (progress && !progress(row_i, n)) { error = "Cancelled."; return false; }
+        if (cancelled(progress, row_i, n, error)) return false;
 
         const KeptTrace& kt = kept[static_cast<size_t>(row_i)];
         if (!readShiftedWindow(file, kt.trace, search_first_sample + kt.shift, search_num_samples, 0, 0,

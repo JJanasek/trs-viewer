@@ -26,6 +26,18 @@
 #include <algorithm>
 #include <cmath>
 
+// The `count` strongest cells, at most one per tile (<= ~40k tiles); none,
+// after saying so, when there is nothing to rank. The tile side goes to *block.
+static std::vector<HeatmapWidget::Hotspot> rankedHotspots(const HeatmapWidget* heatmap, int32_t rows, int32_t cols,
+                                                          int count, QWidget* parent, const QString& title,
+                                                          int* block_out = nullptr) {
+    const int block = std::max(1, std::max(rows, cols) / 200);
+    if (block_out) *block_out = block;
+    auto spots = heatmap->findHotspots(count, block);
+    if (spots.empty()) QMessageBox::information(parent, title, "No cells to rank.");
+    return spots;
+}
+
 // "Auto-clip [98.0] %" — a button plus the percentile it clips to, used by
 // both heatmap viewers (Load heatmap NPY and the cross-correlation result).
 // Clicking sets the colour range to [p-th percentile from the bottom, p-th
@@ -368,12 +380,8 @@ QWidget* makeHeatmapAnnotateRow(HeatmapWidget* heatmap,
         "On a square matrix the main diagonal is skipped, since a "
         "self-correlation matrix is trivially 1.0 there.");
     QObject::connect(btn_peaks, &QPushButton::clicked, heatmap, [=]() {
-        const int block = std::max(1, std::max(rows, cols) / 200);
-        const auto spots = heatmap->findHotspots(sp_top->value(), block);
-        if (spots.empty()) {
-            QMessageBox::information(dlg, "Annotate", "No cells to rank.");
-            return;
-        }
+        const auto spots = rankedHotspots(heatmap, rows, cols, sp_top->value(), dlg, "Annotate");
+        if (spots.empty()) return;
         const int pad = sp_pad->value();
         for (const auto& h : spots)
             heatmap->addAnnotation(h.row - pad, h.col - pad, h.row + pad, h.col + pad,
@@ -474,12 +482,9 @@ QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
                          "spread across the matrix; on a square matrix the main diagonal "
                          "is skipped. Pick one to mark a region around it and zoom in.");
     QObject::connect(btn_find, &QPushButton::clicked, heatmap, [=]() {
-        const int block = std::max(1, std::max(rows, cols) / 200);   // <= ~40k tiles
-        const auto spots = heatmap->findHotspots(25, block);
-        if (spots.empty()) {
-            QMessageBox::information(dlg, "Hotspots", "No cells to rank.");
-            return;
-        }
+        int block = 1;
+        const auto spots = rankedHotspots(heatmap, rows, cols, 25, dlg, "Hotspots", &block);
+        if (spots.empty()) return;
         auto* d = new QDialog(dlg);
         d->setAttribute(Qt::WA_DeleteOnClose);
         d->setWindowTitle(QString("Hotspots — top %1, one per %2×%2 tile").arg(spots.size()).arg(block));

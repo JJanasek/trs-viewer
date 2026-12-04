@@ -27,7 +27,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
-#include <QProgressDialog>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSpinBox>
@@ -38,6 +37,19 @@
 #include <numeric>
 
 namespace {
+
+// The result's float bytes over ns processed samples: n_traces × lags for a
+// template of tmpl_ns samples, else M × M. n_out gets the lags / M.
+int64_t xcorrOutputBytes(bool template_match, int64_t ns, int64_t tmpl_ns, int stride,
+                         int64_t n_traces, int64_t& n_out) {
+    stride = std::max(1, stride);
+    if (template_match) {
+        n_out = std::max<int64_t>(1, (ns - tmpl_ns) / stride + 1);
+        return n_traces * n_out * 4;
+    }
+    n_out = (ns + stride - 1) / stride;
+    return n_out * n_out * 4;
+}
 
 // ---------------------------------------------------------------------------
 // Cross-Correlation SCA
@@ -292,12 +304,8 @@ void runXCorr(Workspace& ws) {
         // sp_tmpl_first/sp_tmpl_len are pipeline-processed; TemplateSpec (and
         // everything that consumes it) expects raw sample positions/counts.
         const auto pl = wsp->activeTraces().pipeline;
-        int64_t proc_first = static_cast<int64_t>(sp_tmpl_first->value());
-        int64_t proc_end    = proc_first + static_cast<int64_t>(sp_tmpl_len->value());
-        int64_t raw_first  = rawStartForProcessedIndex(pl, proc_first, h.num_samples);
-        int64_t raw_end     = rawCountForProcessedCount(pl, proc_end,   h.num_samples);
-        addTemplateToList({ static_cast<int32_t>(sp_tmpl_trace->value()),
-                            raw_first, std::max<int64_t>(1, raw_end - raw_first) });
+        const RawSpan raw = rawSpanForProcessed(pl, sp_tmpl_first->value(), sp_tmpl_len->value(), h.num_samples);
+        addTemplateToList({ static_cast<int32_t>(sp_tmpl_trace->value()), raw.first, raw.len });
     });
     QObject::connect(btn_tmpl_remove, &QPushButton::clicked, cfg, [=]() {
         int row = lw_templates->currentRow();
@@ -384,23 +392,14 @@ void runXCorr(Workspace& ws) {
     // Update output-size / memory estimate labels (accounts for pipeline decimation).
     // Branches on Template Match (n_traces × n_lags) vs. matrix methods (M × M).
     auto updateEstimate = [=]() {
-        int64_t ns = sp_s_count->value() == 0 ? n_samples : sp_s_count->value();
-        for (const auto& t : wsp->activeTraces().pipeline) ns = t->transformedCount(ns);
-        int st = sp_stride->value();
-        double mem_mb;
-        if (rb_template->isChecked()) {
-            // sp_tmpl_len is already pipeline-processed — unlike ns above,
-            // it must NOT be run through transformedCount() again.
-            int64_t tmpl_ns = static_cast<int64_t>(sp_tmpl_len->value());
-            int64_t n_lags = std::max<int64_t>(1, (ns - tmpl_ns) / std::max(1, st) + 1);
-            lbl_M->setText(QString("%1 lags").arg(n_lags));
-            mem_mb = static_cast<double>(sp_count->value()) * static_cast<double>(n_lags) * 4.0
-                   / (1024.0 * 1024.0);
-        } else {
-            int64_t M = (ns + st - 1) / st;
-            lbl_M->setText(QString::number(M));
-            mem_mb = static_cast<double>(M) * M * 4.0 / (1024.0 * 1024.0);
-        }
+        const int64_t ns = processedCountForRaw(wsp->activeTraces().pipeline,
+            rawWindowLength(n_samples, sp_s_first->value(), sp_s_count->value()));
+        // sp_tmpl_len is already pipeline-processed: not converted again.
+        int64_t n_out = 0;
+        const double mem_mb = xcorrOutputBytes(rb_template->isChecked(), ns, sp_tmpl_len->value(),
+                                               sp_stride->value(), sp_count->value(), n_out)
+                            / (1024.0 * 1024.0);
+        lbl_M->setText(rb_template->isChecked() ? QString("%1 lags").arg(n_out) : QString::number(n_out));
         if (mem_mb >= 1024.0)
             lbl_mem->setText(QString("%1 GB").arg(mem_mb / 1024.0, 0, 'f', 2));
         else
@@ -485,12 +484,9 @@ void runXCorr(Workspace& ws) {
             // sp_tmpl_first/sp_tmpl_len are pipeline-processed; convert to
             // raw, same as the "Add to list" button does.
             const auto& pl = xc_pipeline;
-            int64_t proc_first = static_cast<int64_t>(sp_tmpl_first->value());
-            int64_t proc_end    = proc_first + static_cast<int64_t>(sp_tmpl_len->value());
-            int64_t raw_first  = rawStartForProcessedIndex(pl, proc_first, h.num_samples);
-            int64_t raw_end     = rawCountForProcessedCount(pl, proc_end,   h.num_samples);
-            template_specs.push_back({ static_cast<int32_t>(sp_tmpl_trace->value()),
-                                       raw_first, std::max<int64_t>(1, raw_end - raw_first) });
+            const RawSpan raw = rawSpanForProcessed(pl, sp_tmpl_first->value(), sp_tmpl_len->value(),
+                                                    h.num_samples);
+            template_specs.push_back({ static_cast<int32_t>(sp_tmpl_trace->value()), raw.first, raw.len });
         }
     }
 
@@ -498,32 +494,33 @@ void runXCorr(Workspace& ws) {
     // For Template Match this is the worst case across all queued templates —
     // each is computed (and shown) one at a time, so memory isn't cumulative.
     {
-        int64_t ns = num_samples_req == 0 ? (n_samples - first_sample) : num_samples_req;
-        for (const auto& t : xc_pipeline) ns = t->transformedCount(ns);
-        double mem_mb = 0.0;
+        const int64_t ns = processedCountForRaw(xc_pipeline,
+                                                rawWindowLength(n_samples, first_sample, num_samples_req));
+        int64_t bytes = 0, n_out = 0;
         if (is_template) {
-            for (const auto& spec : template_specs) {
-                int64_t tmpl_ns = spec.len;
-                for (const auto& t : xc_pipeline) tmpl_ns = t->transformedCount(tmpl_ns);
-                int64_t n_lags = std::max<int64_t>(1, (ns - tmpl_ns) / std::max(1, stride) + 1);
-                double mb = static_cast<double>(num_traces) * static_cast<double>(n_lags) * 4.0
-                          / (1024.0 * 1024.0);
-                mem_mb = std::max(mem_mb, mb);
-            }
+            for (const auto& spec : template_specs)
+                bytes = std::max(bytes, xcorrOutputBytes(true, ns, processedCountForRaw(xc_pipeline, spec.len),
+                                                         stride, num_traces, n_out));
         } else {
-            int64_t M = (ns + stride - 1) / stride;
-            mem_mb = static_cast<double>(M) * M * 4.0 / (1024.0 * 1024.0);
+            bytes = xcorrOutputBytes(false, ns, 0, stride, num_traces, n_out);
         }
-        if (!confirmMemory(win, static_cast<int64_t>(mem_mb * 1024.0 * 1024.0), "The cross-correlation"))
+        if (!confirmMemory(win, bytes, "The cross-correlation"))
             return;
     }
 
     // ---- Progress dialog ----
-    QProgressDialog prog("Initialising…", "Cancel", 0, 100, win);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(0);
-    prog.setValue(0);
+    ModalProgress prog(win, "Initialising…", 0);
+    prog.dialog().setValue(0);
     QApplication::processEvents();
+    // The progress callback, its label led by `prefix` ("Template 2/3 — ").
+    auto progressFor = [&prog](const QString& prefix) {
+        return [&prog, prefix](int32_t done, int32_t total) {
+            prog.dialog().setLabelText(total > 0
+                ? prefix + QString("Processing trace %1 / %2…").arg(done).arg(total)
+                : prefix + "Processing…");
+            return prog.report(done, total);
+        };
+    };
 
     // ---- Result window (called once per template for Template Match,
     //      once overall for the matrix methods) ----
@@ -760,16 +757,7 @@ void runXCorr(Workspace& ws) {
             const auto& spec = template_specs[static_cast<size_t>(ti)];
             QString prefix = n_tmpl > 1 ? QString("Template %1/%2 — ").arg(ti + 1).arg(n_tmpl) : QString();
 
-            auto progCb = [&](int32_t done, int32_t total) -> bool {
-                if (prog.wasCanceled()) return false;
-                prog.setMaximum(total);
-                prog.setValue(done);
-                prog.setLabelText(
-                    total > 0 ? prefix + QString("Processing trace %1 / %2…").arg(done).arg(total)
-                              : prefix + QString("Processing…"));
-                QApplication::processEvents();
-                return true;
-            };
+            const auto progCb = progressFor(prefix);
 
             XCorrResult result;
             bool ok = computeTemplateMatch(
@@ -777,14 +765,9 @@ void runXCorr(Workspace& ws) {
                 first_trace, num_traces,
                 first_sample, ns,
                 stride, xc_pipeline, use_shifts, result, progCb, err);
-            prog.setValue(prog.maximum());
-
-            if (!ok) {
-                if (!err.empty())
-                    QMessageBox::critical(win, "Cross-Correlation failed",
-                                          QString::fromStdString(err));
-                return;  // cancelled / error — abort remaining templates too
-            }
+            prog.dialog().reset();
+            // Cancelled or failed: the remaining templates are not run either.
+            if (jobFailed(ok, win, "Cross-Correlation failed", err)) return;
 
             QString extra = n_tmpl > 1
                 ? QString("[template %1/%2: trace %3, %4:%5]")
@@ -793,27 +776,15 @@ void runXCorr(Workspace& ws) {
             showResultWindow(std::move(result), extra);
         }
     } else {
-        auto progCb = [&](int32_t done, int32_t total) -> bool {
-            if (prog.wasCanceled()) return false;
-            prog.setMaximum(total);
-            prog.setValue(done);
-            prog.setLabelText(
-                total > 0 ? QString("Processing trace %1 / %2…").arg(done).arg(total)
-                          : QString("Processing…"));
-            QApplication::processEvents();
-            return true;
-        };
+        const auto progCb = progressFor(QString());
 
         XCorrResult result;
         bool ok;
         if (is_twowin) {
             // sp_r_first/sp_r_count are pipeline-processed; convert to raw.
             const auto& pl = xc_pipeline;
-            int64_t proc_ref_first = static_cast<int64_t>(sp_r_first->value());
-            int64_t proc_ref_end    = proc_ref_first + static_cast<int64_t>(sp_r_count->value());
-            int64_t ref_first = rawStartForProcessedIndex(pl, proc_ref_first, h.num_samples);
-            int64_t ref_end    = rawCountForProcessedCount(pl, proc_ref_end,   h.num_samples);
-            int64_t ref_count = std::max<int64_t>(1, ref_end - ref_first);
+            const RawSpan ref = rawSpanForProcessed(pl, sp_r_first->value(), sp_r_count->value(), h.num_samples);
+            const int64_t ref_first = ref.first, ref_count = ref.len;
             const int64_t ns = rawWindowLength(h.num_samples, first_sample, num_samples_req);
             ok = computeTwoWindowCorr(
                 dlg_file.get(), first_trace, num_traces,
@@ -828,14 +799,8 @@ void runXCorr(Workspace& ws) {
                 stride, method, xc_pipeline, use_shifts, result, progCb, err,
                 mp_scale);
         }
-        prog.setValue(prog.maximum());
-
-        if (!ok) {
-            if (!err.empty())
-                QMessageBox::critical(win, "Cross-Correlation failed",
-                                      QString::fromStdString(err));
-            return;  // cancelled
-        }
+        prog.dialog().reset();
+        if (jobFailed(ok, win, "Cross-Correlation failed", err)) return;
         showResultWindow(std::move(result), QString());
     }
     }, Qt::QueuedConnection);

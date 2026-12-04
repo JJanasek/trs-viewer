@@ -27,6 +27,27 @@
 
 namespace {
 
+// An SNR curve as a filled result tab, with .npy and figure export; `lead`
+// (if any) heads the toolbar, the buttons then sit at its right end.
+void showSnrTab(Workspace& ws, std::vector<float> snr, const QString& title, int color,
+                const QString& y_label, const QString& npy_caption, QWidget* lead = nullptr) {
+    QWidget* const win = ws.window();
+    auto snr_ptr = std::make_shared<std::vector<float>>(std::move(snr));
+    PlotWidget* pw = ws.addResultTab(*snr_ptr, title, themeTraceColor(color), y_label);
+    pw->setTraceFilled(0, true);
+    pw->setAxisLabels("Sample Index", y_label);
+    pw->setThresholds(false, 0.0, 0.0);
+    pw->resetView();
+
+    auto* btn_exp_npy = new QPushButton("Export .npy…");
+    QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr, npy_caption, wsp = &ws]() {
+        saveNpyReport(win, wsp->pickSaveFile(win, npy_caption, recentDir("npy"), kNpyFilter), *snr_ptr);
+    });
+    QWidget* btn_exp_pdf = makeFigureExportButton(pw, win);
+    ws.setResultToolbar(lead ? resultBar({lead, nullptr, btn_exp_npy, btn_exp_pdf})
+                             : resultBar({btn_exp_npy, btn_exp_pdf, nullptr}));
+}
+
 // ---------------------------------------------------------------------------
 // SNR  Var(E[T|class]) / E[Var(T|class)], classes from a data byte
 // ---------------------------------------------------------------------------
@@ -142,17 +163,12 @@ void runSnr(Workspace& ws) {
                                    out->snr, out->total, out->skipped, out->err, reads);
         },
         [=, &ws](bool ok) {
-            if (!ok) {
-                reportJobError(win, "SNR failed", out->err);
-                return;
-            }
+            if (jobFailed(ok, win, "SNR failed", out->err)) return;
             if (out->skipped > 0)
                 QMessageBox::warning(win, "SNR",
                     QString("%1 traces skipped (data byte out of range, or samples unreadable).").arg(out->skipped));
 
             // --- Result tab ---
-            auto snr_ptr = std::make_shared<std::vector<float>>(std::move(out->snr));
-
             QString mode_str;
             if      (mode == 0) mode_str = "raw byte";
             else if (mode == 1) mode_str = "HW(byte)";
@@ -162,21 +178,7 @@ void runSnr(Workspace& ws) {
                                     .arg(out->total)
                                     .arg(mode_str)
                                     .arg(n_classes);
-            PlotWidget* pw = ws.addResultTab(*snr_ptr, tab_title, themeTraceColor(1), "SNR");
-            pw->setTraceFilled(0, true);
-            pw->setAxisLabels("Sample Index", "SNR");
-            pw->setThresholds(false, 0.0, 0.0);
-            pw->resetView();
-
-            auto* btn_exp_npy = new QPushButton("Export .npy…");
-            QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr, wsp = &ws]() {
-                saveNpyReport(win, wsp->pickSaveFile(win, "Export SNR as NumPy", recentDir("npy"), kNpyFilter), *snr_ptr);
-            });
-
-            auto* btn_exp_pdf = new QPushButton("Export Figure…");
-            QObject::connect(btn_exp_pdf, &QPushButton::clicked, pw, [win, pw]() { showFigureExportDialog(pw, win); });
-
-            ws.setResultToolbar(resultBar({btn_exp_npy, btn_exp_pdf, nullptr}));
+            showSnrTab(ws, std::move(out->snr), tab_title, 1, "SNR", "Export SNR as NumPy");
         });
 }
 
@@ -241,10 +243,7 @@ void runStaticSnr(Workspace& ws) {
                                          out->snr, out->total, out->err, reads);
         },
         [=, &ws](bool ok) {
-            if (!ok) {
-                reportJobError(win, "Static SNR", out->err);
-                return;
-            }
+            if (jobFailed(ok, win, "Static SNR", out->err)) return;
 
             // --- Result window ---
             if (out->snr.empty()) return;
@@ -253,31 +252,14 @@ void runStaticSnr(Workspace& ws) {
             double snr_sum = std::accumulate(out->snr.begin(), out->snr.end(), 0.0);
             float snr_avg = out->snr.empty() ? 0.f : static_cast<float>(snr_sum / out->snr.size());
 
-            auto snr_ptr = std::make_shared<std::vector<float>>(std::move(out->snr));
-
             QString tab_title = QString("Static SNR |μ/σ| — %1 traces").arg(out->total);
-            PlotWidget* pw = ws.addResultTab(*snr_ptr, tab_title, themeTraceColor(0), "|μ/σ|");
-            pw->setTraceFilled(0, true);
-            pw->setAxisLabels("Sample Index", "|μ/σ|");
-            pw->setThresholds(false, 0.0, 0.0);
-            pw->resetView();
-
             auto* lbl_stats = new QLabel(
                 QString("Min: <b>%1</b>  Max: <b>%2</b>  Avg: <b>%3</b>")
                     .arg(static_cast<double>(snr_min), 0, 'f', 4)
                     .arg(static_cast<double>(snr_max), 0, 'f', 4)
                     .arg(static_cast<double>(snr_avg), 0, 'f', 4));
             lbl_stats->setTextFormat(Qt::RichText);
-
-            auto* btn_exp_npy = new QPushButton("Export .npy…");
-            QObject::connect(btn_exp_npy, &QPushButton::clicked, pw, [win, snr_ptr, wsp = &ws]() {
-                saveNpyReport(win, wsp->pickSaveFile(win, "Export static SNR as NumPy", recentDir("npy"), kNpyFilter), *snr_ptr);
-            });
-
-            auto* btn_exp_pdf = new QPushButton("Export Figure…");
-            QObject::connect(btn_exp_pdf, &QPushButton::clicked, pw, [win, pw]() { showFigureExportDialog(pw, win); });
-
-            ws.setResultToolbar(resultBar({lbl_stats, nullptr, btn_exp_npy, btn_exp_pdf}));
+            showSnrTab(ws, std::move(out->snr), tab_title, 0, "|μ/σ|", "Export static SNR as NumPy", lbl_stats);
         });
 }
 

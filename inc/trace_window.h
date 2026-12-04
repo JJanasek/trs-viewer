@@ -42,6 +42,12 @@ struct ShiftedReads {
 std::optional<int32_t> shiftOf(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
                                int32_t trace);
 
+// The shifts of file traces [first, first + count), one each, from an
+// alignment of traces from shifts_first_trace on; a trace it doesn't cover
+// gets kAlignDiscardShift (counted in *outside). Empty shifts stay empty.
+std::vector<int32_t> shiftsForRange(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
+                                    int32_t first, int32_t count, int32_t* outside = nullptr);
+
 // The file traces of [first_trace, first_trace + count) that shiftOf() keeps.
 std::vector<int32_t> keptTraces(const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
                                 int32_t first_trace, int32_t count);

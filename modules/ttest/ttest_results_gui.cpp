@@ -317,11 +317,7 @@ void showPatternTTestResult(Workspace& ws, const std::vector<Pattern>& pats,
                         abs_value, &df_joined, bands, title);
     PlotWidget* pw = wsp->activePlot();
     pw->setAxisLabels("Patterns (joined, raw samples)", abs_value ? "|t|-value" : "t-value");
-    if (show_first && joined1.size() == df_joined.size()) {
-        QColor c = currentTheme().muted;
-        c.setAlpha(150);
-        pw->addTrace(std::make_shared<std::vector<float>>(std::move(joined1)), c, "1st order");
-    }
+    if (show_first && joined1.size() == df_joined.size()) addFirstOrderTrace(pw, std::move(joined1));
 }
 
 // Bivariate t-test result: the A × B map of t-values in the heatmap window.
@@ -450,6 +446,34 @@ void showLagResult(Workspace& ws, const LagResult& r, const BivariateWindow& w,
 // result — the second half of showTTestDialog(*wsp, ), split out so the Chain
 // "Run T-test" step gets the exact same rich result tab as the menu action.
 // ---------------------------------------------------------------------------
+QString ttestRunKind(const TTestOptions& o, const QString& group_note) {
+    return QString("Welch t-test%1%2%3%4")
+        .arg(group_note.isEmpty() ? QString() : " · " + group_note)
+        .arg(o.order == 2 ? QString(" 2nd order") : QString())
+        .arg(o.order == 2 && o.integrate > 1 ? QString(" (window %1)").arg(o.integrate) : QString())
+        .arg(o.sanity_split ? QString(" · SANITY SPLIT") : QString());
+}
+
+void addFirstOrderTrace(PlotWidget* pw, std::vector<float> t1) {
+    if (!pw || t1.empty()) return;
+    QColor c = currentTheme().muted;
+    c.setAlpha(150);
+    pw->addTrace(std::make_shared<std::vector<float>>(std::move(t1)), c, "1st order");
+}
+
+void showTTestOutcome(Workspace& ws, const std::shared_ptr<TTestAccumulator>& acc, std::vector<float> t,
+                      int64_t n0, int64_t n1, int32_t n_used, bool abs_value, const TTestOptions& o,
+                      const QString& group_note, std::vector<float> t1,
+                      const std::vector<std::shared_ptr<ITransform>>& pipeline, const TrsHeader& h,
+                      int64_t first_sample) {
+    const QString title = (o.order == 1 && !o.sanity_split && group_note.isEmpty()) ? QString()
+        : QString("%1 — %2 traces (G0:%3  G1:%4)%5").arg(ttestRunKind(o, group_note)).arg(n_used)
+              .arg(n0).arg(n1).arg(abs_value ? QString(" |t|") : QString());
+    buildTTestResultTab(ws, acc, std::move(t), n0, n1, n_used, abs_value, nullptr, {}, title);
+    addFirstOrderTrace(ws.activePlot(), std::move(t1));
+    if (keepsSamplePositions(pipeline)) ws.activePlot()->setAxisMeta(fileSampleInterval(h), first_sample);
+}
+
 void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>& acc_ptr,
                                       std::vector<float> tstat, int64_t n0, int64_t n1,
                                       int32_t eff_count, bool abs_value,
@@ -652,8 +676,7 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
     });
 
     // PDF / PNG export buttons
-    auto* btn_exp_pdf = new QPushButton("Export Figure…");
-    QObject::connect(btn_exp_pdf, &QPushButton::clicked, pw, [wsp, win, pw]() { showFigureExportDialog(pw, win); });
+    auto* btn_exp_pdf = makeFigureExportButton(pw, win);
     auto* btn_exp_png = new QPushButton("Copy Figure");
     QObject::connect(btn_exp_png, &QPushButton::clicked, pw, [pw]() { copyFigureToClipboard(pw); });
 

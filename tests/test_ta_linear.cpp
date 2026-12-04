@@ -3,6 +3,7 @@
 #include "ta/io.h"
 #include "ta/model.h"
 #include "ta/run.h"
+#include "ta_capture.h"
 
 #include <QDir>
 #include <QFile>
@@ -124,7 +125,6 @@ namespace {
 // whose HW leaks at sample 50, and a bit of "k" at sample 80.
 QString writeCapture(const QTemporaryDir& dir, int n, uint32_t seed) {
     const QString cap = dir.filePath("cap");
-    QDir().mkpath(cap);
     const int ns = 120;
     std::mt19937 rng(seed);
     std::normal_distribution<float> noise(0, 1);
@@ -141,10 +141,8 @@ QString writeCapture(const QTemporaryDir& dir, int n, uint32_t seed) {
             x[static_cast<size_t>(t) * ns + s] = static_cast<int16_t>(val);
         }
     }
-    QString err;
-    EXPECT_TRUE(saveNpy(cap + "/traces.npy", "<i2", {n, ns}, x.data(), x.size() * 2, err)) << err.toStdString();
-    saveNpz(cap + "/labels.npz", {{"v.npy", buildNpy("<i2", {n}, v.data(), v.size() * 2)},
-                                  {"k.npy", buildNpy("|u1", {n}, k.data(), k.size())}}, err);
+    trs_test::writeCaptureFiles(cap, n, ns, x, {{"v.npy", buildNpy("<i2", {n}, v.data(), v.size() * 2)},
+                                                {"k.npy", buildNpy("|u1", {n}, k.data(), k.size())}});
     return cap;
 }
 

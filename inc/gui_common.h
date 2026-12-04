@@ -445,6 +445,14 @@ inline void reportJobError(QWidget* parent, const QString& title, const QString&
 inline void reportJobError(QWidget* parent, const QString& title, const std::string& err) {
     reportJobError(parent, title, QString::fromStdString(err));
 }
+// For a job's done callback: true (after reporting the error) when it failed.
+//   if (jobFailed(ok, win, "CPA failed", out->err)) return;
+template <typename Err>
+bool jobFailed(bool ok, QWidget* parent, const QString& title, const Err& err) {
+    if (ok) return false;
+    reportJobError(parent, title, err);
+    return true;
+}
 
 // The trace range rows of an analysis dialog: "First trace:", "Count:" (at
 // least min_count, all traces to start with) and Select All.

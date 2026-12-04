@@ -607,10 +607,7 @@ void runFft(Workspace& ws) {
                     return true;
                 },
                 [=](bool ok) {
-                    if (!ok) {
-                        reportJobError(win, "FFT failed", out->err);
-                        return;
-                    }
+                    if (jobFailed(ok, win, "FFT failed", out->err)) return;
                     if (!out->warn.isEmpty()) QMessageBox::warning(win, "FFT", out->warn);
                     showFftResult(*wsp, info);
                 });
@@ -731,8 +728,7 @@ void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info) {
                       *spec);
     });
 
-    auto* btn_exp_pdf = new QPushButton("Export Figure…");
-    QObject::connect(btn_exp_pdf, &QPushButton::clicked, pw, [wsp, win, pw]() { showFigureExportDialog(pw, win); });
+    auto* btn_exp_pdf = makeFigureExportButton(pw, win);
 
     // Phase output has no magnitude floor to stand a line against, so
     // detection is only offered for the magnitude modes.

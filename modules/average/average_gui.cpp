@@ -120,8 +120,7 @@ void runAverage(Workspace& ws) {
     {
         // Reading as the t-test does, the per-group sums, and the curves shown.
         const int64_t raw_ns = rawWindowLength(h.num_samples, s_first, s_count);
-        int64_t eff = raw_ns;
-        for (const auto& t : job_pipeline) eff = t->transformedCount(eff);
+        const int64_t eff = processedCountForRaw(job_pipeline, raw_ns);
         const int64_t per_group = eff * (2 * 8 + 6 * 4);
         if (!confirmMemory(win, estimateTTestBytes(raw_ns, eff, 1, ws.plannedThreadBudget(),
                                                    peakCountForRaw(job_pipeline, raw_ns))
@@ -142,10 +141,7 @@ void runAverage(Workspace& ws) {
         },
         [=, &ws](bool ok) {
             PlotWidget* tab = nullptr;   // the result tab being filled
-            if (!ok) {
-                reportJobError(win, "Average failed", out->err);
-                return;
-            }
+            if (jobFailed(ok, win, "Average failed", out->err)) return;
             if (!out->warn.isEmpty()) QMessageBox::warning(win, "Average Trace", out->warn);
             const MeanTraceResult& r = out->r;
             const bool keep_x = keepsSamplePositions(job_pipeline);

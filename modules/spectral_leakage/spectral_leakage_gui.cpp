@@ -157,8 +157,7 @@ void runSpectralLeakage(Workspace& ws) {
         // Every window's spectrum per trace: the t-test sums (32 bytes per
         // cell), the trace's STFT and its copy, and the t-plane shown. With
         // a large overlap this is many times the trace length.
-        int64_t eff = raw_ns;
-        for (const auto& t : job_pipeline) eff = t->transformedCount(eff);
+        const int64_t eff = processedCountForRaw(job_pipeline, raw_ns);
         const int64_t cells = STFTMagnitudeTransform(wlen, hop).transformedCount(eff);
         if (!confirmMemory(win, cells * (32 + 4 + 4 + 4) + raw_ns * 4, "Leakage vs Frequency",
                            "Less overlap, a narrower sample range or a Window Resample step in "
@@ -179,10 +178,7 @@ void runSpectralLeakage(Workspace& ws) {
                 ctx.progressFn(), *out);
         },
         [=, &ws](bool ok) {
-            if (!ok) {
-                reportJobError(win, "Leakage vs Frequency failed", out->err);
-                return;
-            }
+            if (jobFailed(ok, win, "Leakage vs Frequency failed", out->err)) return;
             if (out->skipped > 0 || out->discarded > 0)
                 QMessageBox::warning(win, "Leakage vs Frequency",
                     QString("%1 trace(s) skipped, %2 excluded by the alignment.")

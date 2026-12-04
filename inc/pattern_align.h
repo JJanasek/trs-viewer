@@ -59,6 +59,16 @@ struct Pattern {
 int64_t rawStartForProcessedIndex(const std::vector<std::shared_ptr<ITransform>>& pipeline,
                                   int64_t p, int64_t max_raw);
 
+// The raw samples behind processed samples [first, first + len): where they
+// start and how many (at least 1), within a trace of max_raw samples.
+struct RawSpan { int64_t first = 0, len = 1; };
+inline RawSpan rawSpanForProcessed(const std::vector<std::shared_ptr<ITransform>>& pipeline,
+                                   int64_t first, int64_t len, int64_t max_raw) {
+    const int64_t a = rawStartForProcessedIndex(pipeline, first, max_raw);
+    const int64_t b = rawCountForProcessedCount(pipeline, first + len, max_raw);
+    return {a, std::max<int64_t>(1, b - a)};
+}
+
 // The stages of `pipeline` that keep the sample count, cloned. Used for the
 // raw-resolution refinement.
 std::vector<std::shared_ptr<ITransform>> countPreservingStages(

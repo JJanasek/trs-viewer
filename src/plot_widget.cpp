@@ -498,40 +498,58 @@ void PlotWidget::clearMeasurement() {
     update();
 }
 
+static constexpr float kMinYScale = 0.05f, kMaxYScale = 200.0f;
+
+// Slides [start, end) back inside [0, total), shortening it only if it is longer.
+static void keepViewInside(int64_t& start, int64_t& end, int64_t total) {
+    if (start < 0) { end -= start; start = 0; }
+    if (end > total) { start -= end - total; end = total; }
+    start = std::max(INT64_C(0), start);
+    end   = std::min(total, end);
+}
+
+// The view becomes [centre - half, centre + half), cut at the trace ends.
+static void zoomAboutCentre(int64_t& start, int64_t& end, int64_t total, int64_t half) {
+    const int64_t c = (start + end) / 2;
+    start = std::max(INT64_C(0), c - half);
+    end   = std::min(total, c + half);
+}
+
+// A shaded full-height band between pixel columns x1 and x2, edged at both sides.
+static void drawBand(QPainter& p, const QRect& pr, int x1, int x2, const QColor& fill, const QPen& edge) {
+    p.fillRect(QRect(x1, pr.top(), x2 - x1, pr.height()), fill);
+    p.setPen(edge);
+    p.drawLine(x1, pr.top(), x1, pr.bottom());
+    p.drawLine(x2, pr.top(), x2, pr.bottom());
+}
+
 void PlotWidget::zoomIn() {
     notifyBeforeViewChange();
-    int64_t c = (view_start_ + view_end_) / 2;
-    int64_t h = std::max(INT64_C(5), (view_end_ - view_start_) / 4);
-    view_start_ = std::max(INT64_C(0), c - h);
-    view_end_   = std::min(total_samples_, c + h);
+    zoomAboutCentre(view_start_, view_end_, total_samples_,
+                    std::max(INT64_C(5), (view_end_ - view_start_) / 4));
     emit viewChanged(view_start_, view_end_, total_samples_);
     update();
 }
 
 void PlotWidget::zoomOut() {
     notifyBeforeViewChange();
-    int64_t c = (view_start_ + view_end_) / 2;
-    int64_t h = view_end_ - view_start_;
-    view_start_ = std::max(INT64_C(0), c - h);
-    view_end_   = std::min(total_samples_, c + h);
+    zoomAboutCentre(view_start_, view_end_, total_samples_, view_end_ - view_start_);
     emit viewChanged(view_start_, view_end_, total_samples_);
     update();
 }
 
 void PlotWidget::zoomInY() {
     notifyBeforeViewChange();
-    y_scale_ = std::clamp(y_scale_ * 0.75f, 0.05f, 200.0f);
-    update();
+    setYScale(y_scale_ * 0.75f);
 }
 
 void PlotWidget::zoomOutY() {
     notifyBeforeViewChange();
-    y_scale_ = std::clamp(y_scale_ / 0.75f, 0.05f, 200.0f);
-    update();
+    setYScale(y_scale_ / 0.75f);
 }
 
 void PlotWidget::setYScale(float s) {
-    y_scale_ = std::clamp(s, 0.05f, 200.0f);
+    y_scale_ = std::clamp(s, kMinYScale, kMaxYScale);
     update();
 }
 
@@ -1107,10 +1125,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             bool is_repeat = i < static_cast<int>(crop_range_is_repeat_.size()) && crop_range_is_repeat_[i];
             const QColor& fc = is_repeat ? repeat_fill_colors[i & 1] : fill_colors[i & 1];
             const QColor& lc = is_repeat ? repeat_line_colors[i & 1] : line_colors[i & 1];
-            p.fillRect(QRect(x1, pr.top(), x2 - x1, pr.height()), fc);
-            p.setPen(QPen(lc, 1));
-            p.drawLine(x1, pr.top(), x1, pr.bottom());
-            p.drawLine(x2, pr.top(), x2, pr.bottom());
+            drawBand(p, pr, x1, x2, fc, QPen(lc, 1));
             p.setFont(cf);
             p.setPen(lc);
             p.drawText(x1 + 3, pr.top() + 13,
@@ -1132,10 +1147,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             if (x2 <= x1) x2 = x1 + 1;
             QColor fill = b.color; fill.setAlpha(b.aligned ? 34 : 22);
             QColor edge = b.color; edge.setAlpha(200);
-            p.fillRect(QRect(x1, pr.top(), x2 - x1, pr.height()), fill);
-            p.setPen(QPen(edge, 1, b.aligned ? Qt::SolidLine : Qt::DashLine));
-            p.drawLine(x1, pr.top(), x1, pr.bottom());
-            p.drawLine(x2, pr.top(), x2, pr.bottom());
+            drawBand(p, pr, x1, x2, fill, QPen(edge, 1, b.aligned ? Qt::SolidLine : Qt::DashLine));
             const QString text = fm.elidedText(b.label + (b.aligned ? "  ✓" : ""),
                                                Qt::ElideRight, std::max(0, x2 - x1 - 6));
             if (!text.isEmpty()) {
@@ -1157,10 +1169,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             x1 = std::clamp(x1, pr.left(), pr.right());
             x2 = std::clamp(x2, pr.left(), pr.right());
             if (x1 >= x2) continue;
-            p.fillRect(QRect(x1, pr.top(), x2 - x1, pr.height()), fc);
-            p.setPen(QPen(lc, 1, Qt::DashLine));
-            p.drawLine(x1, pr.top(), x1, pr.bottom());
-            p.drawLine(x2, pr.top(), x2, pr.bottom());
+            drawBand(p, pr, x1, x2, fc, QPen(lc, 1, Qt::DashLine));
             p.setFont(mf);
             p.setPen(lc);
             p.drawText(x1 + 3, pr.bottom() - 5, QString("M%1").arg(i + 1));
@@ -1315,10 +1324,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         int x2 = std::clamp(sampleToPixel(pending_cut_end_,   pr), pr.left(), pr.right());
         if (x1 > x2) std::swap(x1, x2);
         if (x2 > x1) {
-            p.fillRect(QRect(x1, pr.top(), x2-x1, pr.height()), QColor(255, 140, 0, 60));
-            p.setPen(QPen(QColor(255, 160, 0, 220), 1, Qt::DashLine));
-            p.drawLine(x1, pr.top(), x1, pr.bottom());
-            p.drawLine(x2, pr.top(), x2, pr.bottom());
+            drawBand(p, pr, x1, x2, QColor(255, 140, 0, 60), QPen(QColor(255, 160, 0, 220), 1, Qt::DashLine));
             QFont cf = font(); cf.setPointSize(8); cf.setBold(true); p.setFont(cf);
             p.setPen(QColor(255, 160, 0, 220));
             p.drawText(x1 + 4, pr.top() + 14, "Cut? [↵ confirm  Esc cancel]");
@@ -1336,12 +1342,9 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         QColor fill_c = is_crop ? QColor( 60, 200,  80, 50) : QColor(100, 160, 255, 50);
         QColor edge_c = is_crop ? QColor( 80, 220,  80, 200) : QColor(120, 180, 255, 200);
 
-        p.fillRect(band, fill_c);
+        drawBand(p, pr, x1, x2, fill_c, QPen(edge_c, 1));
         p.setPen(QPen(edge_c, 1, Qt::DashLine));
         p.drawRect(band);
-        p.setPen(QPen(edge_c, 1));
-        p.drawLine(x1, pr.top(), x1, pr.bottom());
-        p.drawLine(x2, pr.top(), x2, pr.bottom());
     }
 }
 
@@ -1454,12 +1457,7 @@ void PlotWidget::mouseMoveEvent(QMouseEvent* e) {
     view_start_ = drag_start_at_press_ + delta;
     view_end_   = drag_end_at_press_   + delta;
 
-    if (view_start_ < 0) { view_end_ -= view_start_; view_start_ = 0; }
-    if (view_end_ > total_samples_) {
-        view_start_ -= (view_end_ - total_samples_);
-        view_end_    = total_samples_;
-    }
-    view_start_ = std::max(INT64_C(0), view_start_);
+    keepViewInside(view_start_, view_end_, total_samples_);
 
     emit viewChanged(view_start_, view_end_, total_samples_);
     update();
@@ -1528,9 +1526,7 @@ void PlotWidget::wheelEvent(QWheelEvent* e) {
 
     // Ctrl+scroll or Shift+scroll → Y-axis zoom (expand/contract amplitude range)
     if (e->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) {
-        float factor = (e->angleDelta().y() > 0) ? 0.75f : 1.0f / 0.75f;
-        y_scale_ = std::clamp(y_scale_ * factor, 0.05f, 200.0f);
-        update();
+        setYScale(y_scale_ * ((e->angleDelta().y() > 0) ? 0.75f : 1.0f / 0.75f));
         return;
     }
 
@@ -1547,13 +1543,7 @@ void PlotWidget::wheelEvent(QWheelEvent* e) {
     view_start_ = pivot - static_cast<int64_t>(frac * new_len);
     view_end_   = view_start_ + new_len;
 
-    if (view_start_ < 0) { view_end_ -= view_start_; view_start_ = 0; }
-    if (view_end_ > total_samples_) {
-        view_start_ -= (view_end_ - total_samples_);
-        view_end_    = total_samples_;
-    }
-    view_start_ = std::max(INT64_C(0), view_start_);
-    view_end_   = std::min(total_samples_, view_end_);
+    keepViewInside(view_start_, view_end_, total_samples_);
 
     emit viewChanged(view_start_, view_end_, total_samples_);
     update();

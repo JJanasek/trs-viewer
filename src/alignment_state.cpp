@@ -135,9 +135,8 @@ bool runAlignStep(TrsFile* file, const Pipeline& pipeline, const ChainStep& s,
         return false;
     }
     // The step keeps its window in processed samples: raw ones for the current pipeline.
-    const int64_t ref_first = rawStartForProcessedIndex(pipeline, s.ref_first, h.num_samples);
-    const int64_t ref_end = rawCountForProcessedCount(pipeline, s.ref_first + s.ref_len, h.num_samples);
-    const int64_t ref_len = std::max<int64_t>(1, ref_end - ref_first);
+    const RawSpan ref = rawSpanForProcessed(pipeline, s.ref_first, s.ref_len, h.num_samples);
+    const int64_t ref_first = ref.first, ref_len = ref.len;
     const int32_t shalf = static_cast<int32_t>(std::max<int64_t>(1,
         rawStartForProcessedIndex(pipeline, s.search_half, h.num_samples)));
     const bool peak = s.align_method == 0;

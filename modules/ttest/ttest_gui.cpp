@@ -30,6 +30,26 @@
 #include <cmath>
 #include <numeric>
 
+// A pattern as a t-test window: its own span and the shifts its alignment found.
+static BivariateWindow windowOfPattern(const Pattern& p) {
+    BivariateWindow w;
+    w.name      = QString::fromStdString(p.def.name);
+    w.raw_start = p.def.raw_start;
+    w.raw_len   = p.def.raw_end - p.def.raw_start;
+    w.shifts    = p.res.shifts;
+    w.shifts_first_trace = p.res.first_trace;
+    return w;
+}
+
+// The patterns ticked in the dialog's list (item data = index into pats).
+static std::vector<Pattern> checkedPatterns(const QListWidget* list, const std::vector<Pattern>& pats) {
+    std::vector<Pattern> out;
+    for (int r = 0; r < list->count(); r++)
+        if (list->item(r)->checkState() == Qt::Checked)
+            out.push_back(pats[static_cast<size_t>(list->item(r)->data(Qt::UserRole).toInt())]);
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Parallelised Welch t-test accumulation + compute — shared by
 // showTTestDialog(*wsp, ) and the Chain "Run T-test" step. shifts empty => no
@@ -45,8 +65,7 @@ bool confirmTTestMemory(QWidget* parent,
                                 const std::vector<std::shared_ptr<ITransform>>& pipeline,
                                 int64_t raw_ns, int n_threads, int order = 1)
 {
-    int64_t effective = raw_ns;
-    for (const auto& t : pipeline) effective = t->transformedCount(effective);
+    const int64_t effective = processedCountForRaw(pipeline, raw_ns);
     const int64_t bytes = estimateTTestBytes(raw_ns, effective, order, n_threads,
                                              peakCountForRaw(pipeline, raw_ns));
     return confirmMemory(parent, bytes,
@@ -659,20 +678,8 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     topt.integrate    = topt.order == 2 ? sp_win->value() : 1;
     topt.sanity_split = chk_sanity->isChecked();
     const bool show_first = topt.order == 2 && chk_first->isChecked();
-    // "Welch t-test", plus what kind of run it was.
     const QString group_suffix = group_note.isEmpty() ? QString() : " · " + group_note;
-    const QString run_kind = QString("Welch t-test%1%2%3%4")
-        .arg(group_suffix)
-        .arg(topt.order == 2 ? QString(" 2nd order") : QString())
-        .arg(topt.order == 2 && topt.integrate > 1 ? QString(" (window %1)").arg(topt.integrate) : QString())
-        .arg(topt.sanity_split ? QString(" · SANITY SPLIT") : QString());
-    // After a result tab is built: the faded 1st-order curve, if wanted.
-    auto addFirstOrderOverlay = [wsp, win](const std::vector<float>& t1) {
-        if (t1.empty()) return;
-        QColor c = currentTheme().muted;
-        c.setAlpha(150);
-        wsp->activePlot()->addTrace(std::make_shared<std::vector<float>>(t1), c, "1st order");
-    };
+    const QString run_kind = ttestRunKind(topt, group_note);
 
     // ---- Every bit of a label: one pass over the traces, one window of results ----
     if (picker && picker->scanAll()) {
@@ -680,14 +687,8 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         const std::vector<int32_t> all_shifts = chk_shifts->isChecked()
             ? at_run.alignment.tile(tile_idx, h.num_samples).shifts : std::vector<int32_t>{};
         // Per trace of the run; traces the alignment doesn't cover are left out.
-        std::vector<int32_t> shifts;
-        if (!all_shifts.empty()) {
-            shifts.assign(static_cast<size_t>(count), kAlignDiscardShift);
-            const int64_t base = int64_t(first) - at_run.alignment.first_trace;
-            for (int32_t i = 0; i < count; i++)
-                if (base + i >= 0 && base + i < static_cast<int64_t>(all_shifts.size()))
-                    shifts[static_cast<size_t>(i)] = all_shifts[static_cast<size_t>(base + i)];
-        }
+        const std::vector<int32_t> shifts =
+            shiftsForRange(all_shifts, at_run.alignment.first_trace, first, count);
         const std::vector<int32_t> traces = keptTraces(shifts, 0, 0, count);
         const int64_t first_sample = sp_s_first->value();
         const int64_t n_samples = sp_s_count->value();
@@ -719,10 +720,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                                       ctx.progressFn(), out->err);
             },
             [=](bool ok) {
-                if (!ok) {
-                    reportJobError(win, "T-test failed", out->err);
-                    return;
-                }
+                if (jobFailed(ok, win, "T-test failed", out->err)) return;
                 showBitScanResult(*wsp, out->r, label, first_sample, fname);
             });
         return;
@@ -742,17 +740,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             ? resolved.first_sample + resolved.n_samples : h.num_samples;
         std::vector<BivariateWindow> ranges;   // per sample: what to test; per window: the windows
         if (pat_mode) {
-            for (int r = 0; r < lst_pat->count(); r++) {
-                if (lst_pat->item(r)->checkState() != Qt::Checked) continue;
-                const Pattern& p = run_pats[static_cast<size_t>(lst_pat->item(r)->data(Qt::UserRole).toInt())];
-                BivariateWindow w;
-                w.name      = QString::fromStdString(p.def.name);
-                w.raw_start = p.def.raw_start;
-                w.raw_len   = p.def.raw_end - p.def.raw_start;
-                w.shifts    = p.res.shifts;
-                w.shifts_first_trace = p.res.first_trace;
-                ranges.push_back(w);
-            }
+            for (const Pattern& p : checkedPatterns(lst_pat, run_pats)) ranges.push_back(windowOfPattern(p));
             if (ranges.empty()) {
                 QMessageBox::information(win, "T-test", "Tick at least one pattern.");
                 return;
@@ -826,10 +814,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                 return true;
             },
             [=](bool ok) {
-                if (!ok) {
-                    reportJobError(win, "T-test failed", out->err);
-                    return;
-                }
+                if (jobFailed(ok, win, "T-test failed", out->err)) return;
                 if (!out->warn.isEmpty()) QMessageBox::warning(win, "T-test", out->warn);
                 const QString tag = sanity ? QString(" · SANITY SPLIT") : QString();
                 const QString z_label = "dcor z (≈ |t|)";
@@ -928,12 +913,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             BivariateWindow bw;
             const int pi = w.src->currentData().toInt();
             if (pi >= 0) {
-                const Pattern& p = run_pats[static_cast<size_t>(pi)];
-                bw.name      = QString::fromStdString(p.def.name);
-                bw.raw_start = p.def.raw_start;
-                bw.raw_len   = p.def.raw_end - p.def.raw_start;
-                bw.shifts    = p.res.shifts;
-                bw.shifts_first_trace = p.res.first_trace;
+                bw = windowOfPattern(run_pats[static_cast<size_t>(pi)]);
             } else {
                 bw.name      = tag;
                 bw.raw_start = w.start->value();
@@ -970,10 +950,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                                            lout->r, lout->warn, lout->err);
                 },
                 [=](bool ok) {
-                    if (!ok) {
-                        reportJobError(win, "T-test failed", lout->err);
-                        return;
-                    }
+                    if (jobFailed(ok, win, "T-test failed", lout->err)) return;
                     if (!lout->warn.isEmpty()) QMessageBox::warning(win, "T-test", lout->warn);
                     showLagResult(*wsp, lout->r, wa, job_pipeline, job_file, fname, count, abs_value, sanity);
                 });
@@ -988,10 +965,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                                              out->r, out->warn, out->err);
             },
             [=](bool ok) {
-                if (!ok) {
-                    reportJobError(win, "T-test failed", out->err);
-                    return;
-                }
+                if (jobFailed(ok, win, "T-test failed", out->err)) return;
                 if (!out->warn.isEmpty()) QMessageBox::warning(win, "T-test", out->warn);
                 showBivariateResult(*wsp, out->r, wa, wb, job_pipeline, fname, sanity);
             });
@@ -1015,11 +989,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             st.ttest_show_first   = chk_first->isChecked();
             onAddToChain(st);
         }
-        std::vector<Pattern> pats;
-        for (int r = 0; r < lst_pat->count(); r++)
-            if (lst_pat->item(r)->checkState() == Qt::Checked)
-                pats.push_back(run_pats[static_cast<size_t>(
-                    lst_pat->item(r)->data(Qt::UserRole).toInt())]);
+        const std::vector<Pattern> pats = checkedPatterns(lst_pat, run_pats);
         if (pats.empty()) {
             QMessageBox::information(win, "T-test", "Tick at least one pattern.");
             return;
@@ -1071,10 +1041,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                 return true;
             },
             [=](bool ok) {
-                if (!ok) {
-                    reportJobError(win, "T-test failed", out->err);
-                    return;
-                }
+                if (jobFailed(ok, win, "T-test failed", out->err)) return;
                 if (!out->warn.isEmpty()) QMessageBox::warning(win, "T-test", out->warn.join('\n'));
                 showPatternTTestResult(*wsp, pats, out->acc, std::move(out->t), out->t1, out->n0, out->n1,
                                        count, abs_value, run_kind, show_first);
@@ -1191,10 +1158,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         },
         [=](bool ok) {
             if (view) finishLiveTTestView(*view, ok, ok ? QString() : out->err);
-            if (!ok) {
-                reportJobError(win, "T-test failed", out->err);
-                return;
-            }
+            if (jobFailed(ok, win, "T-test failed", out->err)) return;
             // Stopping early is the user's own choice and already shown in
             // the live tab — only pop up for the other warnings.
             QStringList warn = out->warn.split('\n', Qt::SkipEmptyParts);
@@ -1202,14 +1166,9 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                 [](const QString& l) { return l.startsWith("Stopped early"); }), warn.end());
             if (!warn.isEmpty()) QMessageBox::warning(win, "T-test", warn.join('\n'));
             const int32_t n_used = live ? static_cast<int32_t>(live->processed) : eff_count;
-            const QString title = (topt.order == 1 && !topt.sanity_split && group_note.isEmpty()) ? QString()
-                : QString("%1 — %2 traces (G0:%3  G1:%4)%5").arg(run_kind).arg(n_used)
-                      .arg(out->n0).arg(out->n1).arg(abs_value ? QString(" |t|") : QString());
-            buildTTestResultTab(*wsp, out->acc, std::move(out->tstat), out->n0, out->n1,
-                                 n_used, abs_value, nullptr, {}, title);
-            if (show_first) addFirstOrderOverlay(out->tstat1);
-            if (keepsSamplePositions(job_pipeline))
-                wsp->activePlot()->setAxisMeta(fileSampleInterval(job_file->header()), eff_first_sample);
+            showTTestOutcome(*wsp, out->acc, std::move(out->tstat), out->n0, out->n1, n_used, abs_value,
+                             topt, group_note, show_first ? std::move(out->tstat1) : std::vector<float>{},
+                             job_pipeline, job_file->header(), eff_first_sample);
         });
     if (view) view->job_id = job_id;
 }
@@ -1251,11 +1210,7 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
     topt.integrate    = std::max(1, step.ttest_integrate);
     topt.sanity_split = step.ttest_sanity;
     const bool show_first = topt.order == 2 && step.ttest_show_first;
-    const QString run_kind = QString("Welch t-test%1%2%3%4")
-        .arg(group_note.isEmpty() ? QString() : " · " + group_note)
-        .arg(topt.order == 2 ? QString(" 2nd order") : QString())
-        .arg(topt.order == 2 && topt.integrate > 1 ? QString(" (window %1)").arg(topt.integrate) : QString())
-        .arg(topt.sanity_split ? QString(" · SANITY SPLIT") : QString());
+    const QString run_kind = ttestRunKind(topt, group_note);
     if (step.ttest_use_patterns) {
         std::vector<Pattern> pats;
         for (const auto& p : run_pats) if (p.res.aligned) pats.push_back(p);
@@ -1314,18 +1269,9 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
         return false;
     if (!warn.isEmpty()) QMessageBox::warning(msg_parent, "T-test", warn);
 
-    const QString title = (topt.order == 1 && !topt.sanity_split && group_note.isEmpty()) ? QString()
-        : QString("%1 — %2 traces (G0:%3  G1:%4)%5").arg(run_kind).arg(eff_count).arg(n0).arg(n1)
-              .arg(step.ttest_abs ? QString(" |t|") : QString());
-    buildTTestResultTab(*wsp, acc_ptr, std::move(tstat), n0, n1, eff_count, step.ttest_abs,
-                        nullptr, {}, title);
-    if (keepsSamplePositions(at_run.pipeline))
-        wsp->activePlot()->setAxisMeta(fileSampleInterval(h), step.ttest_first_sample);
-    if (show_first && !tstat1.empty()) {
-        QColor c = currentTheme().muted;
-        c.setAlpha(150);
-        wsp->activePlot()->addTrace(std::make_shared<std::vector<float>>(std::move(tstat1)), c, "1st order");
-    }
+    showTTestOutcome(*wsp, acc_ptr, std::move(tstat), n0, n1, eff_count, step.ttest_abs, topt, group_note,
+                     show_first ? std::move(tstat1) : std::vector<float>{}, at_run.pipeline, h,
+                     step.ttest_first_sample);
     return true;
 }
 

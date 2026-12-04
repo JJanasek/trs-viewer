@@ -252,3 +252,21 @@ TEST(SampleBlocks, RowsComeShiftedAndDiscardedRowsAreZero) {
     EXPECT_EQ(rows, (std::vector<float>{16, 17, 18, 19, 0, 0, 0, 0, 4000, 4001, 4002, 4003}));
     EXPECT_EQ(loads, (std::vector<TraceLoad>{TraceLoad::Ok, TraceLoad::Discarded, TraceLoad::Ok}));
 }
+
+TEST(TraceWindow, ShiftsForRangeSlicesByFileTrace) {
+    const std::vector<int32_t> sh = {1, 2, 3, 4};   // traces 10..13
+    int32_t outside = 0;
+    EXPECT_EQ(shiftsForRange(sh, 10, 9, 6, &outside),
+              (std::vector<int32_t>{kD, 1, 2, 3, 4, kD}));
+    EXPECT_EQ(outside, 2);
+    EXPECT_EQ(shiftsForRange(sh, 10, 12, 2), (std::vector<int32_t>{3, 4}));
+    EXPECT_TRUE(shiftsForRange({}, 0, 0, 5).empty());
+}
+
+TEST(TraceWindow, ShiftsForRangeCoversTheRunsOwnTraces) {
+    const std::vector<int32_t> sh = {1, 2, 3};   // traces 10..12
+    int32_t outside = 0;
+    EXPECT_EQ(shiftsForRange(sh, 10, 9, 5, &outside), (std::vector<int32_t>{kD, 1, 2, 3, kD}));
+    EXPECT_EQ(outside, 2);
+    EXPECT_TRUE(shiftsForRange({}, 0, 0, 4).empty());
+}
