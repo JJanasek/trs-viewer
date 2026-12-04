@@ -6,7 +6,8 @@
 // names it. The entry makes File › Open, drag and drop and "Open Several Files
 // as One" accept .csv, and adds "CSV" to File › Export.
 //
-// A CSV is read whole into memory, so it is for small trace sets.
+// A CSV is read whole into memory, so it is for small trace sets: reading
+// stops with an error before the samples outgrow the memory that is free.
 
 #include "file_format.h"
 
@@ -14,9 +15,47 @@
 #include <QSaveFile>
 #include <QTextStream>
 
+#include <algorithm>
+#include <limits>
+#include <new>
 #include <vector>
 
 namespace {
+
+// Memory free right now (MemAvailable), 0 if unknown. TRS_MEMORY_AVAILABLE_MB
+// overrides it, as for the viewer's own memory checks (tests).
+int64_t memoryFree() {
+    if (const int mb = qEnvironmentVariableIntValue("TRS_MEMORY_AVAILABLE_MB"); mb > 0)
+        return static_cast<int64_t>(mb) << 20;
+    QFile f("/proc/meminfo");
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
+    while (!f.atEnd()) {
+        const QByteArray line = f.readLine();
+        if (line.startsWith("MemAvailable:"))
+            return line.mid(13).trimmed().split(' ').value(0).toLongLong() * 1024;
+    }
+    return 0;
+}
+
+// Makes room in `samples` for `more` values. The first time, for the whole
+// file as its first row predicts it (rows_left more rows like this one), so
+// the vector is not grown by doubling; later only if that fell short. False
+// if the room needed is more than the memory that is free.
+bool reserveSamples(std::vector<float>& samples, int64_t more, int64_t rows_left) {
+    const size_t need = samples.size() + static_cast<size_t>(more);
+    if (need <= samples.capacity()) return true;
+    const size_t want = samples.capacity() == 0
+        ? need + static_cast<size_t>(more) * static_cast<size_t>(std::max<int64_t>(rows_left, 0))
+        : std::max(need, samples.capacity() + samples.capacity() / 2);
+    // Growing keeps the old block until the values are moved over.
+    const int64_t extra = static_cast<int64_t>(want * sizeof(float));
+    if (const int64_t free_now = memoryFree(); free_now > 0 && extra > free_now) return false;
+    samples.reserve(want);
+    return true;
+}
+
+bool parseCsv(QFile& in, const std::string& path, std::vector<float>& samples,
+              int32_t& n_traces, int64_t& n_samples, std::string& err);
 
 bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
     QFile in(QString::fromStdString(path));
@@ -27,7 +66,19 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
     std::vector<float> samples;
     int32_t n_traces = 0;
     int64_t n_samples = -1;
+    try {
+        if (!parseCsv(in, path, samples, n_traces, n_samples, err)) return false;
+    } catch (const std::bad_alloc&) {
+        err = path + ": not enough memory to read this CSV";
+        return false;
+    }
+    return f.openFromArray(std::move(samples), n_traces, static_cast<int32_t>(n_samples), path);
+}
+
+bool parseCsv(QFile& in, const std::string& path, std::vector<float>& samples,
+              int32_t& n_traces, int64_t& n_samples, std::string& err) {
     int line_no = 0;
+    std::vector<float> row;   // the values of one line
     bool seen_row = false;
     while (!in.atEnd()) {
         const QByteArray line = in.readLine().trimmed();
@@ -53,6 +104,7 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
             parts += words;
         }
         int64_t n = 0;
+        row.clear();
         for (const QByteArray& w : parts) {
             bool ok = false;
             const float v = w.toFloat(&ok);
@@ -62,7 +114,7 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
                 err = path + ": line " + std::to_string(line_no) + ": not a number: " + w.toStdString();
                 return false;
             }
-            samples.push_back(v);
+            row.push_back(v);
             n++;
         }
         if (n < 0) continue;
@@ -73,13 +125,26 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
                 + " values, the rows before it " + std::to_string(n_samples);
             return false;
         }
+        if (n_samples > std::numeric_limits<int32_t>::max()
+            || n_traces == std::numeric_limits<int32_t>::max()) {
+            err = path + ": line " + std::to_string(line_no) + ": too many values for one trace set";
+            return false;
+        }
+        // Room for the row, from the first one on for the rest of the file.
+        const int64_t row_bytes = std::max<int64_t>(line.size() + 1, 1);
+        if (!reserveSamples(samples, n, (in.size() - in.pos()) / row_bytes + 1)) {
+            err = path + ": line " + std::to_string(line_no)
+                + ": the traces need more memory than is free (a CSV is read whole into memory)";
+            return false;
+        }
+        samples.insert(samples.end(), row.begin(), row.end());
         n_traces++;
     }
     if (n_traces == 0) {
         err = path + ": no rows of numbers";
         return false;
     }
-    return f.openFromArray(samples.data(), n_traces, static_cast<int32_t>(n_samples), path);
+    return true;
 }
 
 class CsvWriter : public TraceWriter {

@@ -193,3 +193,35 @@ TEST(FileFormat, CsvReadsOtherSeparatorsAndAHeaderAndRejectsRaggedRows) {
     TrsFile empty;
     EXPECT_FALSE(openTraceFile(empty, write("empty.csv", "\n"), err));
 }
+
+// A CSV is read whole into memory: one that needs more than is free is
+// refused with an error instead of exhausting it.
+TEST(FileFormat, CsvLargerThanFreeMemoryIsRefused) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("big.csv");
+    {
+        QFile out(path);
+        ASSERT_TRUE(out.open(QIODevice::WriteOnly));
+        QByteArray line("t0");
+        for (int i = 1; i < 1000; i++) line += ",t" + QByteArray::number(i);
+        out.write(line + "\n");                     // a header
+        line = "1";
+        for (int i = 1; i < 1000; i++) line += ",1";
+        for (int t = 0; t < 600; t++) out.write(line + "\n");   // 600 000 samples: 2.4 MB
+    }
+    TrsFile f;
+    std::string err;
+    qputenv("TRS_MEMORY_AVAILABLE_MB", "1");
+    EXPECT_FALSE(openTraceFile(f, path.toStdString(), err));
+    EXPECT_NE(err.find("more memory than is free"), std::string::npos) << err;
+    EXPECT_FALSE(f.isOpen());
+
+    qputenv("TRS_MEMORY_AVAILABLE_MB", "64");
+    err.clear();
+    ASSERT_TRUE(openTraceFile(f, path.toStdString(), err)) << err;
+    qunsetenv("TRS_MEMORY_AVAILABLE_MB");
+    EXPECT_EQ(f.header().num_traces, 600);
+    EXPECT_EQ(f.header().num_samples, 1000);
+    EXPECT_EQ(row(f, 599), std::vector<float>(1000, 1.0f));
+}

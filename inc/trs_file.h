@@ -119,6 +119,9 @@ public:
                        const uint8_t* data_bytes = nullptr, int16_t data_length = 0);
     void close();
 
+    // The same, taking the samples over instead of copying them (no data bytes).
+    bool openFromArray(std::vector<float>&& samples, int32_t n_traces, int32_t n_samples,
+                       const std::string& display_name);
     bool isOpen() const { return mmap_ptr_ != nullptr || !mem_samples_.empty() || !parts_.empty(); }
     const TrsHeader& header() const { return header_; }
     const std::string& path() const { return path_; }
