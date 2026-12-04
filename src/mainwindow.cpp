@@ -619,8 +619,12 @@ void MainWindow::showBusy(const QString& label, int done, int total) {
     if (!busy_active_) {
         busy_active_ = true;
         busy_clock_.start();
+        busy_painted_ = -1000;
     }
-    if (busy_clock_.elapsed() < 300) return;   // quick work: no flicker
+    const qint64 now = busy_clock_.elapsed();
+    if (now < 300) return;                      // quick work: no flicker
+    if (now - busy_painted_ < 50 && done < total) return;   // repaint at most every 50 ms
+    busy_painted_ = now;
     lbl_busy_->setText(label);
     bar_busy_->setRange(0, std::max(1, total));
     bar_busy_->setValue(std::clamp(done, 0, std::max(1, total)));
@@ -632,6 +636,7 @@ void MainWindow::showBusy(const QString& label, int done, int total) {
 
 void MainWindow::hideBusy() {
     busy_active_ = false;
+    busy_painted_ = -1000;
     if (lbl_busy_) lbl_busy_->hide();
     if (bar_busy_) bar_busy_->hide();
 }

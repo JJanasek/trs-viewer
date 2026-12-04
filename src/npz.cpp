@@ -17,21 +17,7 @@
 
 // ---------------------------------------------------------------------------
 // Minimal uncompressed NPZ writer (ZIP STORE method, no compression).
-// Entries is a list of (filename, raw_bytes) pairs.
 // ---------------------------------------------------------------------------
-
-static uint32_t zip_crc32(const uint8_t* data, size_t len)
-{
-    // zlib's crc32 takes uInt lengths: feed it in pieces.
-    uLong crc = ::crc32(0L, Z_NULL, 0);
-    while (len > 0) {
-        const uInt n = static_cast<uInt>(std::min<size_t>(len, 1u << 30));
-        crc = ::crc32(crc, data, n);
-        data += n;
-        len -= n;
-    }
-    return static_cast<uint32_t>(crc);
-}
 
 static void zip_write_u16(std::vector<uint8_t>& v, uint16_t x) {
     v.push_back(uint8_t(x));      v.push_back(uint8_t(x >> 8));
@@ -41,64 +27,108 @@ static void zip_write_u32(std::vector<uint8_t>& v, uint32_t x) {
     v.push_back(uint8_t(x >> 16)); v.push_back(uint8_t(x >> 24));
 }
 
-bool saveNpz(const QString& path,
-             const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries,
-             QString& err)
-{
-    // Plain ZIP (no ZIP64): sizes and offsets are 32-bit, so the archive must
-    // stay under 4 GiB — past that it would be silently corrupt.
-    uint64_t total = 22;
-    for (const auto& [name, data] : entries) total += 30 + 46 + 2 * name.size() + data.size();
-    if (total >= 0xFFFFFFFFull || entries.size() > 0xFFFF) {
-        err = QString("The archive would be %1 GB; .npz files written here hold at most 4 GB. "
-                      "Export as .npy instead, or fewer traces or samples.")
-                  .arg(static_cast<double>(total) / (1024.0 * 1024 * 1024), 0, 'f', 1);
+uint64_t NpzStream::archiveBytes(const std::vector<std::pair<std::string, uint64_t>>& entries) {
+    uint64_t total = 22;   // end of central directory
+    for (const auto& [name, size] : entries) total += 30 + 46 + 2 * name.size() + size;
+    return total;
+}
+
+bool NpzStream::fits(const std::vector<std::pair<std::string, uint64_t>>& entries, QString& err) {
+    const uint64_t total = archiveBytes(entries);
+    if (total < 0xFFFFFFFFull && entries.size() <= 0xFFFF) return true;
+    err = QString("The archive would be %1 GB; .npz files written here hold at most 4 GB. "
+                  "Export as .npy instead, or fewer traces or samples.")
+              .arg(static_cast<double>(total) / (1024.0 * 1024 * 1024), 0, 'f', 1);
+    return false;
+}
+
+NpzStream::NpzStream(const QString& path) : file_(path), path_(path) {}
+
+bool NpzStream::open(QString& err) {
+    if (file_.open(QIODevice::WriteOnly)) return true;
+    err = "Cannot create: " + path_;
+    return false;
+}
+
+bool NpzStream::put(const void* p, size_t n) {
+    ok_ = ok_ && file_.write(static_cast<const char*>(p), static_cast<qint64>(n)) == static_cast<qint64>(n);
+    return ok_;
+}
+
+bool NpzStream::failed(QString& err) {
+    err = "Writing " + path_ + " failed (disk full?).";
+    return false;
+}
+
+bool NpzStream::beginEntry(const std::string& name, uint64_t size, QString& err) {
+    if (in_entry_ || offset_ + 30 + name.size() + size >= 0xFFFFFFFFull || entries_.size() >= 0xFFFF) {
+        err = in_entry_ ? QString("An archive entry is still open.")
+                        : QString("The archive would pass 4 GB; .npz files written here hold at most 4 GB.");
         return false;
     }
+    entries_.push_back({name, 0, static_cast<uint32_t>(size), static_cast<uint32_t>(offset_)});
+    std::vector<uint8_t> buf;
+    zip_write_u32(buf, 0x04034b50u); // local file header
+    zip_write_u16(buf, 20);          // version needed: 2.0
+    zip_write_u16(buf, 0);           // flags
+    zip_write_u16(buf, 0);           // compression: store
+    zip_write_u16(buf, 0);           // mod time
+    zip_write_u16(buf, 0);           // mod date
+    zip_write_u32(buf, 0);           // CRC-32: patched by endEntry()
+    zip_write_u32(buf, static_cast<uint32_t>(size));   // compressed size
+    zip_write_u32(buf, static_cast<uint32_t>(size));   // uncompressed size
+    zip_write_u16(buf, static_cast<uint16_t>(name.size()));
+    zip_write_u16(buf, 0);           // extra field length
+    buf.insert(buf.end(), name.begin(), name.end());
+    if (!put(buf.data(), buf.size())) return failed(err);
+    offset_ += buf.size();
+    crc_ = ::crc32(0L, Z_NULL, 0);
+    written_ = 0;
+    in_entry_ = true;
+    return true;
+}
 
-    // Written beside the target and renamed over it at the end, so a failure
-    // leaves an existing file as it was.
-    QSaveFile fp(path);
-    if (!fp.open(QIODevice::WriteOnly)) { err = "Cannot create: " + path; return false; }
-    auto put = [&fp](const void* p, size_t n) {
-        return fp.write(static_cast<const char*>(p), static_cast<qint64>(n)) == static_cast<qint64>(n);
-    };
-
-    struct CDEntry {
-        std::string name;
-        uint32_t crc, size, offset;
-    };
-    std::vector<CDEntry> cd;
-    std::vector<uint8_t> buf;   // one header at a time; the data goes straight to the file
-    uint32_t off = 0;
-    bool ok = true;
-
-    for (const auto& [name, data] : entries) {
-        uint32_t crc  = zip_crc32(data.data(), data.size());
-        uint32_t sz   = static_cast<uint32_t>(data.size());
-        cd.push_back({name, crc, sz, off});
-
-        // Local file header
-        buf.clear();
-        zip_write_u32(buf, 0x04034b50u); // signature
-        zip_write_u16(buf, 20);          // version needed: 2.0
-        zip_write_u16(buf, 0);           // flags
-        zip_write_u16(buf, 0);           // compression: store
-        zip_write_u16(buf, 0);           // mod time
-        zip_write_u16(buf, 0);           // mod date
-        zip_write_u32(buf, crc);
-        zip_write_u32(buf, sz);          // compressed size
-        zip_write_u32(buf, sz);          // uncompressed size
-        zip_write_u16(buf, static_cast<uint16_t>(name.size()));
-        zip_write_u16(buf, 0);           // extra field length
-        buf.insert(buf.end(), name.begin(), name.end());
-        ok = ok && put(buf.data(), buf.size()) && put(data.data(), data.size());
-        off += static_cast<uint32_t>(buf.size() + data.size());
+bool NpzStream::append(const void* p, size_t n, QString& err) {
+    const Entry& e = entries_.back();
+    if (!in_entry_ || written_ + n > e.size) {
+        err = "More bytes than the archive entry was declared with.";
+        return false;
     }
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t left = n; left > 0;) {   // zlib's crc32 takes uInt lengths
+        const uInt k = static_cast<uInt>(std::min<size_t>(left, 1u << 30));
+        crc_ = ::crc32(crc_, b, k);
+        b += k;
+        left -= k;
+    }
+    if (!put(p, n)) return failed(err);
+    written_ += n;
+    offset_ += n;
+    return true;
+}
 
-    const uint32_t cd_offset = off;
-    buf.clear();
-    for (const auto& e : cd) {
+bool NpzStream::endEntry(QString& err) {
+    Entry& e = entries_.back();
+    if (!in_entry_ || written_ != e.size) {
+        err = "The archive entry got fewer bytes than declared.";
+        return false;
+    }
+    e.crc = static_cast<uint32_t>(crc_);
+    std::vector<uint8_t> buf;
+    zip_write_u32(buf, e.crc);
+    // The CRC sits 14 bytes into the local header.
+    ok_ = ok_ && file_.seek(static_cast<qint64>(e.offset) + 14);
+    if (!put(buf.data(), buf.size())) return failed(err);
+    ok_ = ok_ && file_.seek(static_cast<qint64>(offset_));
+    if (!ok_) return failed(err);
+    in_entry_ = false;
+    return true;
+}
+
+bool NpzStream::commit(QString& err) {
+    if (in_entry_) { err = "An archive entry is still open."; return false; }
+    std::vector<uint8_t> buf;
+    for (const Entry& e : entries_) {
         zip_write_u32(buf, 0x02014b50u); // central dir signature
         zip_write_u16(buf, 20);          // version made by
         zip_write_u16(buf, 20);          // version needed
@@ -115,26 +145,34 @@ bool saveNpz(const QString& path,
         zip_write_u32(buf, 0);  zip_write_u32(buf, e.offset);
         buf.insert(buf.end(), e.name.begin(), e.name.end());
     }
-
     const uint32_t cd_size = static_cast<uint32_t>(buf.size());
-    const uint16_t n_entries = static_cast<uint16_t>(cd.size());
-
-    // End of central directory
-    zip_write_u32(buf, 0x06054b50u);
+    const uint16_t n = static_cast<uint16_t>(entries_.size());
+    zip_write_u32(buf, 0x06054b50u);     // end of central directory
     zip_write_u16(buf, 0);  zip_write_u16(buf, 0);
-    zip_write_u16(buf, n_entries); zip_write_u16(buf, n_entries);
+    zip_write_u16(buf, n);  zip_write_u16(buf, n);
     zip_write_u32(buf, cd_size);
-    zip_write_u32(buf, cd_offset);
+    zip_write_u32(buf, static_cast<uint32_t>(offset_));
     zip_write_u16(buf, 0);  // comment length
-
-    ok = ok && put(buf.data(), buf.size());
-    ok = ok && fp.commit();
-    if (!ok) {
-        err = "Writing " + path + " failed (disk full?).";
-        return false;
-    }
+    if (!put(buf.data(), buf.size()) || !file_.commit()) return failed(err);
     return true;
 }
+
+bool saveNpz(const QString& path,
+             const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries,
+             QString& err)
+{
+    std::vector<std::pair<std::string, uint64_t>> sizes;
+    for (const auto& [name, data] : entries) sizes.push_back({name, data.size()});
+    if (!NpzStream::fits(sizes, err)) return false;
+    NpzStream z(path);
+    if (!z.open(err)) return false;
+    for (const auto& [name, data] : entries)
+        if (!z.beginEntry(name, data.size(), err) || !z.append(data.data(), data.size(), err)
+            || !z.endEntry(err))
+            return false;
+    return z.commit(err);
+}
+
 // ---------------------------------------------------------------------------
 // Minimal NPZ reader: returns named entries as raw byte vectors.
 // Supports STORE (method 0) and DEFLATE (method 8) compression.

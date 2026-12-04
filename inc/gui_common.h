@@ -16,6 +16,7 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QByteArray>
 #include <QCheckBox>
 #include <QComboBox>
@@ -373,12 +374,18 @@ public:
         dlg_.setMinimumDuration(min_ms);
         dlg_.setAutoReset(false);
     }
+    // Called per trace, so it repaints and handles events at most every
+    // 50 ms (and at the end): a loop of fast traces would otherwise spend
+    // more time in processEvents() than in its work.
     bool report(int64_t done, int64_t total) {
+        const bool finished = done >= total;
+        if (!finished && since_.isValid() && since_.elapsed() < 50) return !cancelled_;
+        since_.start();
         dlg_.setMaximum(static_cast<int>(std::clamp<int64_t>(total, 1, INT32_MAX)));
         dlg_.setValue(static_cast<int>(std::clamp<int64_t>(done, 0, INT32_MAX)));
         QApplication::processEvents();
         cancelled_ |= dlg_.wasCanceled();
-        if (done >= total) dlg_.reset();   // finished: hide it
+        if (finished) dlg_.reset();   // finished: hide it
         return !cancelled_;
     }
     auto fn() { return [this](auto done, auto total) { return report(done, total); }; }
@@ -387,6 +394,7 @@ public:
 
 private:
     QProgressDialog dlg_;
+    QElapsedTimer since_;
     bool cancelled_ = false;
 };
 

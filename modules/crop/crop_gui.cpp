@@ -262,10 +262,7 @@ void runCropMerge(Workspace& ws) {
         auto writer = FileFormatRegistry::instance().find("trs")->create(path, shape, err);
         if (!writer) { QMessageBox::critical(dlg, "Export failed", err); return; }
 
-        QProgressDialog prog("Exporting traces…", "Cancel", 0, n_src_traces, dlg);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(400);
-        prog.setAutoReset(false);
+        ModalProgress prog(dlg, "Exporting traces…");
 
         std::vector<float> trace(static_cast<size_t>(out_samples));
         bool cancelled = false, failed = false;
@@ -277,10 +274,7 @@ void runCropMerge(Workspace& ws) {
             std::fill(dst + std::min(got, end - first), dst + (end - first), 0.0f);
         };
         for (int ti = 0; ti < n_src_traces && !failed; ti++) {
-            if (prog.wasCanceled()) { cancelled = true; break; }
-            prog.setLabelText(QString("Exporting trace %1 / %2…").arg(ti + 1).arg(n_src_traces));
-            prog.setValue(ti);
-            QApplication::processEvents();
+            if (!prog.report(ti, n_src_traces)) { cancelled = true; break; }
 
             std::vector<uint8_t> data;
             if (h.data_length > 0) data = src->readData(ti);
@@ -298,9 +292,8 @@ void runCropMerge(Workspace& ws) {
                 failed = !writer->write(trace.data(), dp, err);
             }
         }
-        if (cancelled || prog.wasCanceled()) cancelled = true;
-        else if (!failed) failed = !writer->finish(err);
-        prog.setValue(n_src_traces);
+        if (!cancelled && !failed) failed = !writer->finish(err);
+        prog.report(n_src_traces, n_src_traces);
         writer.reset();   // not finished: nothing is left behind
 
         if (failed) {

@@ -156,44 +156,54 @@ private:
 // at the end, so the traces are held in memory until then.
 class NpzTraceWriter : public TraceWriter {
 public:
-    NpzTraceWriter(const QString& path, const TraceSetShape& shape) : path_(path), shape_(shape) {
-        traces_.reserve(static_cast<size_t>(shape.num_traces) * static_cast<size_t>(shape.num_samples));
-        data_.reserve(static_cast<size_t>(shape.num_traces) * static_cast<size_t>(std::max<int16_t>(0, shape.data_length)));
+    NpzTraceWriter(const QString& path, const TraceSetShape& shape) : zip_(path), shape_(shape) {}
+
+    // traces.npy is streamed to the file as the traces come; data.npy (the
+    // data bytes, small) is kept and written after it.
+    bool start(QString& err) {
+        const auto header = buildNpyHeader("<f4", {shape_.num_traces, shape_.num_samples});
+        const uint64_t traces = header.size() + static_cast<uint64_t>(shape_.num_traces)
+                              * static_cast<uint64_t>(shape_.num_samples) * sizeof(float);
+        const int64_t dl = std::max<int16_t>(0, shape_.data_length);
+        std::vector<std::pair<std::string, uint64_t>> sizes{{"traces.npy", traces}};
+        if (dl > 0) {
+            sizes.push_back({"data.npy", buildNpyHeader("|u1", {shape_.num_traces, dl}).size()
+                                         + static_cast<uint64_t>(shape_.num_traces) * dl});
+            data_.reserve(static_cast<size_t>(shape_.num_traces) * static_cast<size_t>(dl));
+        }
+        return NpzStream::fits(sizes, err) && zip_.open(err) && zip_.beginEntry("traces.npy", traces, err)
+            && zip_.append(header.data(), header.size(), err);
     }
 
-    bool write(const float* samples, const uint8_t* data, QString&) override {
-        traces_.insert(traces_.end(), samples, samples + shape_.num_samples);
+    bool write(const float* samples, const uint8_t* data, QString& err) override {
         if (shape_.data_length > 0) {
             if (data) data_.insert(data_.end(), data, data + shape_.data_length);
             else      data_.resize(data_.size() + static_cast<size_t>(shape_.data_length), 0);
         }
-        return true;
+        return zip_.append(samples, static_cast<size_t>(shape_.num_samples) * sizeof(float), err);
     }
 
     bool finish(QString& err) override {
-        std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
-        entries.push_back({"traces.npy",
-            buildNpy("<f4", {shape_.num_traces, shape_.num_samples}, traces_.data(),
-                          traces_.size() * sizeof(float))});
-        if (shape_.data_length > 0)
-            entries.push_back({"data.npy",
-                buildNpy("|u1", {shape_.num_traces, shape_.data_length}, data_.data(), data_.size())});
-        return saveNpz(path_, entries, err);
+        if (!zip_.endEntry(err)) return false;
+        if (shape_.data_length > 0) {
+            const auto bytes = buildNpy("|u1", {shape_.num_traces, shape_.data_length}, data_.data(), data_.size());
+            if (!zip_.beginEntry("data.npy", bytes.size(), err) || !zip_.append(bytes.data(), bytes.size(), err)
+                || !zip_.endEntry(err))
+                return false;
+        }
+        return zip_.commit(err);
     }
 
 private:
-    QString path_;
+    NpzStream zip_;
     TraceSetShape shape_;
-    std::vector<float> traces_;
     std::vector<uint8_t> data_;
 };
 
 template <class W>
 std::unique_ptr<TraceWriter> startWriter(const QString& path, const TraceSetShape& shape, QString& err) {
     auto w = std::make_unique<W>(path, shape);
-    if constexpr (!std::is_same_v<W, NpzTraceWriter>) {
-        if (!w->start(err)) return nullptr;
-    }
+    if (!w->start(err)) return nullptr;
     return w;
 }
 

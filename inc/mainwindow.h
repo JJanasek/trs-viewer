@@ -422,6 +422,7 @@ private:
     QLabel*       lbl_busy_         = nullptr;
     QProgressBar* bar_busy_         = nullptr;
     QElapsedTimer busy_clock_;
+    qint64 busy_painted_ = -1000;   // busy_clock_ time of the last repaint
     bool          busy_active_      = false;
     void showBusy(const QString& label, int done, int total);
     void hideBusy();

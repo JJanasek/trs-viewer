@@ -312,6 +312,13 @@ Rules for an analysis:
   `TraceSource` by value: its file is kept alive by the job, and its pipeline
   is the job's own copy.
 - **Poll `ctx.cancelled()`** and report `ctx.setProgress(done, total)`.
+- **Read the traces with `readInParallel()`** (`inc/trace_window.h`): the
+  reads and the pipeline run on several threads, each with its own copy of
+  the pipeline (`pipelinePerThread()`), and your accumulation gets the traces
+  in order on one thread, so it needs no locking and gives the same result as
+  a plain loop. `loadProcessedTrace()` does one trace's read, shift and
+  pipeline. SNR (`src/snr.cpp`) and the FFT spectrum show the pattern; heavy
+  per-trace work (an FFT, an STFT) belongs in the parallel part too.
 - **Call `activeTraces()` again after a dialog** (once `returnToFile`
   succeeded): the user may have edited the pipeline meanwhile.
 - `order` places the entry in the menu: the t-test is 10, Leakage vs Frequency 50, Average

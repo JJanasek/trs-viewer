@@ -6,6 +6,8 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -447,4 +449,49 @@ TEST(Npy, ATraceMatrixOpensThroughTheSameParser) {
     EXPECT_EQ(row[2], 6.0f);
     ASSERT_TRUE(saveNpy(dir.filePath("u.npy"), "<u2", {2, 3}, x, sizeof x, err));
     EXPECT_FALSE(f.openNpy(dir.filePath("u.npy").toStdString(), e));   // not a TRS sample coding
+}
+
+TEST(NpzStream, StreamedEntriesReadBackAsWritten) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("s.npz");
+    std::vector<uint8_t> a(100000), b{1, 2, 3};
+    for (size_t i = 0; i < a.size(); i++) a[i] = static_cast<uint8_t>(i * 7);
+    QString err;
+    NpzStream z(path);
+    ASSERT_TRUE(z.open(err)) << err.toStdString();
+    ASSERT_TRUE(z.beginEntry("a.bin", a.size(), err)) << err.toStdString();
+    for (size_t at = 0; at < a.size(); at += 333)   // in pieces, as an export writes it
+        ASSERT_TRUE(z.append(a.data() + at, std::min<size_t>(333, a.size() - at), err)) << err.toStdString();
+    ASSERT_TRUE(z.endEntry(err)) << err.toStdString();
+    ASSERT_TRUE(z.beginEntry("b.bin", b.size(), err) && z.append(b.data(), b.size(), err) && z.endEntry(err));
+    ASSERT_TRUE(z.commit(err)) << err.toStdString();
+
+    std::map<std::string, std::vector<uint8_t>> back;
+    ASSERT_TRUE(loadNpz(path, back, err)) << err.toStdString();
+    EXPECT_EQ(back["a.bin"], a);
+    EXPECT_EQ(back["b.bin"], b);
+    // The CRC patched into the first local header (14 bytes in) is the data's.
+    QFile f(path);
+    ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+    const QByteArray head = f.read(18);
+    uint32_t crc = 0;
+    std::memcpy(&crc, head.constData() + 14, 4);
+    EXPECT_EQ(crc, static_cast<uint32_t>(::crc32(::crc32(0L, Z_NULL, 0), a.data(), static_cast<uInt>(a.size()))));
+}
+
+TEST(NpzStream, AnEntryMustGetTheBytesItWasDeclaredWith) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QString err;
+    {
+        NpzStream z(dir.filePath("short.npz"));
+        ASSERT_TRUE(z.open(err) && z.beginEntry("x", 10, err) && z.append("abc", 3, err));
+        EXPECT_FALSE(z.endEntry(err));
+        EXPECT_FALSE(z.append("0123456789", 10, err)) << "past the declared size";
+    }
+    // Never committed: nothing is left behind.
+    EXPECT_FALSE(QFileInfo::exists(dir.filePath("short.npz")));
+    EXPECT_FALSE(NpzStream::fits({{"traces.npy", uint64_t{5} << 30}}, err));
+    EXPECT_TRUE(NpzStream::fits({{"traces.npy", uint64_t{1} << 30}}, err));
 }

@@ -26,6 +26,7 @@ class SpectrumAverage {
 public:
     explicit SpectrumAverage(int64_t bins);
     void add(const std::vector<float>& spectrum);
+    void add(const float* spectrum, int64_t bins);
     int64_t count() const { return n_; }
     std::vector<float> mean() const;
     const std::vector<float>& min() const { return min_; }

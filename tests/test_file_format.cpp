@@ -78,12 +78,17 @@ TEST(FileFormat, ExportAndOpenAgain) {
     range.count = 3;
     QString err;
     int32_t written = 0;
+    // Progress comes per batch of traces read in parallel: at the start and
+    // at the end at least.
     int calls = 0;
+    int32_t last = -1;
     ASSERT_TRUE(exportTracesWith(*FileFormatRegistry::instance().find("csv"), path, &src, range, {},
-                                 [&](int32_t, int32_t total) { calls++; return total == 3; }, err, &written))
+                                 [&](int32_t done, int32_t total) { calls++; last = done; return total == 3; },
+                                 err, &written))
         << err.toStdString();
     EXPECT_EQ(written, 3);
-    EXPECT_GE(calls, 3);
+    EXPECT_GE(calls, 2);
+    EXPECT_EQ(last, 3);
 
     // Through the opener everything uses (File › Open, combined sets).
     TrsFile back;

@@ -118,9 +118,9 @@ const uint8_t kAesSbox[256] = {
 };
 
 // The read loop both runs share: traces [first, first+count) through the
-// pipeline, each handed to use(trace, samples) unless want(trace) says no.
-// Traces whose samples can't be read count as skipped; those the alignment
-// leaves out don't.
+// pipeline, read on several threads and each handed to use(trace, samples) in
+// order, unless want(trace) says no. Traces whose samples can't be read count
+// as skipped; those the alignment leaves out don't.
 bool forEachTrace(TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
                   int32_t first, int32_t count, int64_t eff_first_sample, int64_t raw_ns,
                   int64_t effective_samples, const std::function<bool(int64_t, int64_t)>& progress,
@@ -130,25 +130,36 @@ bool forEachTrace(TrsFile* file, const std::vector<std::shared_ptr<ITransform>>&
         err = "No samples are left after the pipeline: widen the sample range or change the pipeline.";
         return false;
     }
-    std::vector<float> trace_buf(static_cast<size_t>(peakCountForRaw(pipeline, raw_ns)));
+    constexpr int64_t kSkipped = -1, kDiscarded = -2;
+    const int threads = workerThreads();
+    auto pipelines = pipelinePerThread(pipeline, threads);
     skipped = 0;
-    for (int32_t ti = 0; ti < count; ti++) {
-        if (progress && !progress(ti, count)) { err = "Cancelled."; return false; }
-        const int32_t src_idx = first + ti;
-        if (want && !want(src_idx)) { skipped++; continue; }
-        int64_t n_out = 0;
-        const TraceLoad ld = loadProcessedTrace(file, pipeline, src_idx, eff_first_sample, raw_ns,
-                                                reads.shifts, reads.shifts_first_trace,
-                                                reads.read_lo, reads.read_hi, trace_buf, n_out);
-        if (ld == TraceLoad::Discarded) continue;
-        if (ld == TraceLoad::Skipped) { skipped++; continue; }
-        if (n_out != effective_samples) {
-            err = "The pipeline gave " + std::to_string(n_out) + " samples instead of "
-                + std::to_string(effective_samples) + ": widen the sample range or change the pipeline.";
-            return false;
-        }
-        use(src_idx, trace_buf.data());
+    bool bad_length = false;
+    int64_t got = 0;
+    const bool done = readInParallel(count, peakCountForRaw(pipeline, raw_ns), threads,
+        [&](int tid, int32_t k, float* row) -> int64_t {
+            int64_t n_out = 0;
+            const TraceLoad ld = loadProcessedTrace(file, pipelines[static_cast<size_t>(tid)], first + k,
+                                                    eff_first_sample, raw_ns, reads.shifts,
+                                                    reads.shifts_first_trace, reads.read_lo, reads.read_hi,
+                                                    row, n_out);
+            return ld == TraceLoad::Discarded ? kDiscarded : ld == TraceLoad::Skipped ? kSkipped : n_out;
+        },
+        [&](int32_t k, int64_t status, const float* row) {
+            const int32_t src_idx = first + k;
+            if (status == kDiscarded) return true;
+            if (status == kSkipped || (want && !want(src_idx))) { skipped++; return true; }
+            if (status != effective_samples) { bad_length = true; got = status; return false; }
+            use(src_idx, row);
+            return true;
+        },
+        [&](int32_t done_n, int32_t total) { return !progress || progress(done_n, total); });
+    if (bad_length) {
+        err = "The pipeline gave " + std::to_string(got) + " samples instead of "
+            + std::to_string(effective_samples) + ": widen the sample range or change the pipeline.";
+        return false;
     }
+    if (!done) { err = "Cancelled."; return false; }
     return true;
 }
 

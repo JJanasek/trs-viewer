@@ -18,6 +18,7 @@
 #include "processing.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -66,3 +67,29 @@ TraceLoad loadProcessedTrace(TrsFile* file, const Pipeline& pipeline,
                              const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
                              int64_t read_lo, int64_t read_hi,
                              std::vector<float>& buf, int64_t& n_out);
+// The same into buf, which holds peakCountForRaw(pipeline, raw_ns) floats.
+TraceLoad loadProcessedTrace(TrsFile* file, const Pipeline& pipeline,
+                             int32_t src_idx, int64_t first_sample, int64_t raw_ns,
+                             const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
+                             int64_t read_lo, int64_t read_hi, float* buf, int64_t& n_out);
+
+// ---------------------------------------------------------------------------
+// Reading many traces: in parallel, used in order.
+//
+// The traces 0..n-1 are read in batches: load(thread, k, row) fills row
+// (row_len floats) for trace k on one of `threads` workers and returns a
+// status of the caller's choosing; then use(k, status, row) gets them on the
+// calling thread, in order k = 0, 1, ... So an accumulation in use() needs
+// no locking and gives the same result as a loop on one thread. progress
+// (done, n) is asked before each batch; false (from it or from use) stops,
+// and the function returns false. threads <= 1 reads on the calling thread.
+//
+// A load that runs a pipeline needs a copy per thread: pipelinePerThread().
+// ---------------------------------------------------------------------------
+bool readInParallel(int32_t n, int64_t row_len, int threads,
+                    const std::function<int64_t(int thread, int32_t k, float* row)>& load,
+                    const std::function<bool(int32_t k, int64_t status, const float* row)>& use,
+                    const std::function<bool(int32_t done, int32_t total)>& progress = {});
+
+// `threads` copies of `pipeline`, one for each worker of readInParallel().
+std::vector<Pipeline> pipelinePerThread(const Pipeline& pipeline, int threads);

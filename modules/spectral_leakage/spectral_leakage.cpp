@@ -39,33 +39,38 @@ bool computeSpectralLeakageCore(
     }
 
     TTestAccumulator acc(static_cast<int32_t>(total));
-    // Room for the raw read, every pipeline stage and the STFT's output.
-    std::vector<float> buf(static_cast<size_t>(std::max(peakCountForRaw(pipeline, raw_ns), total)));
-
-    for (int32_t ti = 0; ti < count; ++ti) {
-        if (progress && !progress(ti, count)) { out.err = "Cancelled."; return false; }
-
-        const int32_t src_idx = first + ti;
-        auto data_bytes = file->readData(src_idx);
-        const int group = group_by.groupOf(data_bytes);
-        if (group < 0) { out.skipped++; continue; }
-
-        // Same contract as the t-test: a trace outside the alignment, or one
-        // it discarded, is left out rather than used unshifted.
-        const auto shift = shiftOf(shifts, shifts_first_trace, src_idx);
-        if (!shift) { out.discarded++; continue; }
-        out.shift_seen.push_back(*shift);
-
-        if (!readShiftedWindow(file, src_idx, eff_first_sample + *shift, raw_ns, read_lo, read_hi, buf.data())) {
-            out.skipped++; continue;
-        }
-        int64_t n = applyPipeline(pipeline, buf.data(), raw_ns);
-
-        stft.reset();
-        n = stft.apply(buf.data(), n, 0);
-        if (n != total) { out.skipped++; continue; }
-        acc.addTrace(group, buf.data(), static_cast<int32_t>(total));
-    }
+    // Read, through the pipeline and the STFT on several threads; counted
+    // and accumulated in trace order. A row has room for the raw read, every
+    // pipeline stage and the STFT's output.
+    constexpr int64_t kReadFailed = -1, kDiscarded = -2;
+    const int threads = workerThreads();
+    auto pipelines = pipelinePerThread(pipeline, threads);
+    std::vector<STFTMagnitudeTransform> stfts(static_cast<size_t>(threads), stft);
+    const bool done = readInParallel(count, std::max(peakCountForRaw(pipeline, raw_ns), total), threads,
+        [&](int tid, int32_t k, float* buf) -> int64_t {
+            const size_t t = static_cast<size_t>(tid);
+            // Same contract as the t-test: a trace outside the alignment, or
+            // one it discarded, is left out rather than used unshifted.
+            const auto shift = shiftOf(shifts, shifts_first_trace, first + k);
+            if (!shift) return kDiscarded;
+            if (!readShiftedWindow(file, first + k, eff_first_sample + *shift, raw_ns, read_lo, read_hi, buf))
+                return kReadFailed;
+            const int64_t n = applyPipeline(pipelines[t], buf, raw_ns);
+            stfts[t].reset();
+            return stfts[t].apply(buf, n, 0);
+        },
+        [&](int32_t k, int64_t n, const float* buf) {
+            const int32_t src_idx = first + k;
+            const int group = group_by.groupOf(file->readData(src_idx));
+            if (group < 0) { out.skipped++; return true; }
+            if (n == kDiscarded) { out.discarded++; return true; }
+            out.shift_seen.push_back(*shiftOf(shifts, shifts_first_trace, src_idx));
+            if (n != total) { out.skipped++; return true; }
+            acc.addTrace(group, buf, static_cast<int32_t>(total));
+            return true;
+        },
+        [&](int32_t d, int32_t n_all) { return !progress || progress(d, n_all); });
+    if (!done) { out.err = "Cancelled."; return false; }
 
     std::vector<float> tv;
     std::string cerr;

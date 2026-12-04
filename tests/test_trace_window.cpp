@@ -144,3 +144,71 @@ TEST(TraceWindow, MeanPadFillsTheEdgesWithTheMean) {
     ASSERT_TRUE(readShiftedWindow(&d.file, 1, 45, 10, 0, 0, out.data(), true));
     for (int i = 5; i < 10; i++) EXPECT_EQ(out[i], 1047.0f);   // mean of 1045..1049
 }
+
+TEST(TraceWindow, ReadInParallelHandsTheTracesOverInOrder) {
+    // Each row says which trace it is; use() must see 0, 1, 2, ... whatever
+    // order the workers finished in, with the status load() gave.
+    for (int threads : {1, 4}) {
+        for (int32_t n : {0, 1, 7, 1000}) {
+            std::vector<int32_t> seen;
+            const bool ok = readInParallel(n, 3, threads,
+                [](int, int32_t k, float* row) -> int64_t {
+                    row[0] = static_cast<float>(k); row[1] = row[2] = -1.0f;
+                    return k % 3;
+                },
+                [&](int32_t k, int64_t status, const float* row) {
+                    EXPECT_EQ(row[0], static_cast<float>(k));
+                    EXPECT_EQ(status, k % 3);
+                    seen.push_back(k);
+                    return true;
+                });
+            EXPECT_TRUE(ok);
+            ASSERT_EQ(static_cast<int32_t>(seen.size()), n) << threads << " threads";
+            for (int32_t k = 0; k < n; k++) EXPECT_EQ(seen[static_cast<size_t>(k)], k);
+        }
+    }
+}
+
+TEST(TraceWindow, ReadInParallelStopsWhenAskedTo) {
+    int32_t used = 0;
+    EXPECT_FALSE(readInParallel(1000, 1, 4, [](int, int32_t, float*) -> int64_t { return 0; },
+                                [&](int32_t k, int64_t, const float*) { used++; return k < 10; }));
+    EXPECT_EQ(used, 11);
+    // A cancel from progress, before the first batch: nothing is used.
+    used = 0;
+    EXPECT_FALSE(readInParallel(1000, 1, 4, [](int, int32_t, float*) -> int64_t { return 0; },
+                                [&](int32_t, int64_t, const float*) { used++; return true; },
+                                [](int32_t, int32_t) { return false; }));
+    EXPECT_EQ(used, 0);
+}
+
+TEST(TraceWindow, ReadInParallelRunsEachPipelineCopyOnItsOwnThread) {
+    // A stage with state (a moving average) on every thread: the rows match
+    // what one thread with one copy gives.
+    TrsFile f;
+    const int32_t n = 200;
+    const int32_t ns = 500;
+    std::vector<float> data(static_cast<size_t>(n * ns));
+    std::mt19937 rng(3);
+    std::normal_distribution<float> g;
+    for (float& v : data) v = g(rng);
+    ASSERT_TRUE(f.openFromArray(data.data(), n, ns));
+    const Pipeline pl{std::make_shared<MovingAverageTransform>(9)};
+    std::vector<float> one(static_cast<size_t>(n * ns)), many(static_cast<size_t>(n * ns));
+    for (auto [threads, out] : {std::pair{1, &one}, std::pair{4, &many}}) {
+        auto pls = pipelinePerThread(pl, threads);
+        ASSERT_EQ(static_cast<int>(pls.size()), threads);
+        ASSERT_TRUE(readInParallel(n, peakCountForRaw(pl, ns), threads,
+            [&](int tid, int32_t k, float* row) -> int64_t {
+                int64_t n_out = 0;
+                loadProcessedTrace(&f, pls[static_cast<size_t>(tid)], k, 0, ns, {}, 0, 0, 0, row, n_out);
+                return n_out;
+            },
+            [&](int32_t k, int64_t n_out, const float* row) {
+                EXPECT_EQ(n_out, ns);
+                std::copy(row, row + ns, out->begin() + k * ns);
+                return true;
+            }));
+    }
+    EXPECT_EQ(one, many);
+}

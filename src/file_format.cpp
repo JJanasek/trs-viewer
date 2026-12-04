@@ -90,32 +90,47 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
         return false;
     }
 
+    // Read and run through the pipeline on several threads, written in order.
     // Room for the raw read and for what the pipeline makes of it: a stage
     // can produce more samples than it was given.
-    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window)));
-    for (int32_t k = 0; k < shape.num_traces; k++) {
-        if (progress && !progress(k, shape.num_traces)) { err = "Export cancelled."; return false; }
-        const int32_t trace = keep[static_cast<size_t>(k)];
-        // The window, moved by the trace's shift; zero where that leaves the
-        // samples it may read.
-        const int64_t start = first_sample + *shiftOf(range.shifts, range.shifts_first_trace, trace);
-        if (!readShiftedWindow(src, trace, start, window, read_lo, read_hi, buf.data())) {
-            err = QString("Cannot read trace %1.").arg(trace);
-            return false;
-        }
-        const int64_t n = applyPipeline(pipeline, buf.data(), window);
-        if (n < out_samples) std::fill(buf.begin() + n, buf.begin() + out_samples, 0.0f);
-
-        std::vector<uint8_t> data;
-        if (shape.data_length > 0) {
-            data = src->readData(trace);
-            data.resize(static_cast<size_t>(shape.data_length), 0);   // writers take exactly this many
-        }
-        if (!writer->write(buf.data(), data.empty() ? nullptr : data.data(), err)) {
-            if (err.isEmpty()) err = "Writing " + path + " failed.";
-            return false;
-        }
-    }
+    const int threads = workerThreads();
+    auto pipelines = pipelinePerThread(pipeline, threads);
+    bool cancelled = false, failed = false;
+    std::vector<uint8_t> data;
+    readInParallel(shape.num_traces, peakCountForRaw(pipeline, window), threads,
+        [&](int tid, int32_t k, float* buf) -> int64_t {
+            const int32_t trace = keep[static_cast<size_t>(k)];
+            // The window, moved by the trace's shift; zero where that leaves
+            // the samples it may read.
+            const int64_t start = first_sample + *shiftOf(range.shifts, range.shifts_first_trace, trace);
+            if (!readShiftedWindow(src, trace, start, window, read_lo, read_hi, buf)) return -1;
+            const int64_t n = applyPipeline(pipelines[static_cast<size_t>(tid)], buf, window);
+            if (n < out_samples) std::fill(buf + std::max<int64_t>(n, 0), buf + out_samples, 0.0f);
+            return 0;
+        },
+        [&](int32_t k, int64_t status, const float* buf) {
+            const int32_t trace = keep[static_cast<size_t>(k)];
+            if (status < 0) {
+                err = QString("Cannot read trace %1.").arg(trace);
+                return !(failed = true);
+            }
+            data.clear();
+            if (shape.data_length > 0) {
+                data = src->readData(trace);
+                data.resize(static_cast<size_t>(shape.data_length), 0);   // writers take exactly this many
+            }
+            if (!writer->write(buf, data.empty() ? nullptr : data.data(), err)) {
+                if (err.isEmpty()) err = "Writing " + path + " failed.";
+                return !(failed = true);
+            }
+            return true;
+        },
+        [&](int32_t done, int32_t total) {
+            if (done < total && progress && !progress(done, total)) return !(cancelled = true);
+            return true;
+        });
+    if (failed) return false;
+    if (cancelled) { err = "Export cancelled."; return false; }
     if (progress && !progress(shape.num_traces, shape.num_traces)) { err = "Export cancelled."; return false; }
     if (!writer->finish(err)) {
         if (err.isEmpty()) err = "Writing " + path + " failed.";

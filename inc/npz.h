@@ -8,10 +8,12 @@
 #include "npy.h"
 #include "trs_file.h"
 
+#include <QSaveFile>
 #include <QString>
 #include <QStringList>
 
 #include <cstdint>
+
 #include <map>
 #include <string>
 #include <utility>
@@ -22,6 +24,43 @@
 bool saveNpz(const QString& path,
              const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries,
              QString& err);
+
+// The same archive written entry by entry, each entry's bytes streamed to the
+// file as they come, so none is held in memory. An entry's size is given up
+// front (an .npy's header plus its payload). Written beside the target and
+// renamed over it by commit(); destroyed before, it leaves an existing file
+// as it was.
+//
+//     NpzStream z(path);
+//     z.open(err) && z.beginEntry("traces.npy", size, err)
+//         && z.append(p, n, err) /* ...until size bytes */ && z.endEntry(err)
+//         && z.commit(err);
+class NpzStream {
+public:
+    explicit NpzStream(const QString& path);
+    bool open(QString& err);
+    bool beginEntry(const std::string& name, uint64_t size, QString& err);
+    bool append(const void* p, size_t n, QString& err);
+    bool endEntry(QString& err);
+    bool commit(QString& err);
+
+    // The archive's size for entries (name, size), and whether it stays
+    // under the 4 GiB plain ZIP holds (err says why not).
+    static uint64_t archiveBytes(const std::vector<std::pair<std::string, uint64_t>>& entries);
+    static bool fits(const std::vector<std::pair<std::string, uint64_t>>& entries, QString& err);
+
+private:
+    struct Entry { std::string name; uint32_t crc, size, offset; };
+    bool put(const void* p, size_t n);
+    bool failed(QString& err);
+
+    QSaveFile file_;
+    QString path_;
+    std::vector<Entry> entries_;
+    uint64_t offset_ = 0, written_ = 0;
+    unsigned long crc_ = 0;
+    bool in_entry_ = false, ok_ = true;
+};
 
 // The archive's entries as raw bytes, named as stored. STORE and DEFLATE.
 bool loadNpz(const QString& path,

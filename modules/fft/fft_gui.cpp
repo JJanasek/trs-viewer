@@ -637,24 +637,40 @@ void runFft(Workspace& ws) {
                 SpectrumAverage avg(fft_out_n);
                 std::vector<double> mean_sum(static_cast<size_t>(info->win_n), 0.0);
 
-                std::vector<float> trace_buf;
-                Fft                fft_engine;
-                std::vector<float> spec;
+                // Read, run through the pipeline and transformed on several
+                // threads; summed in trace order, so the result is the same
+                // as on one. A row: the spectrum, then the trace's first
+                // win_n samples for the mean.
                 const int64_t num_samples = info->file->header().num_samples;
-                for (int32_t ti = 0; ti < info->count; ++ti) {
-                    if (ctx.cancelled()) return false;
-                    ctx.setProgress(ti, info->count);
-                    int64_t n_out = 0;
-                    if (loadProcessedTrace(info->file.get(), info->pipeline, info->first + ti, info->s_first,
-                                           info->raw_ns, {}, 0, 0, num_samples, trace_buf, n_out)
-                            != TraceLoad::Ok || n_out < 2)
-                        continue;
-                    for (int64_t s = 0; s < n_out && s < info->win_n; ++s)
-                        mean_sum[static_cast<size_t>(s)] += trace_buf[static_cast<size_t>(s)];
-                    spectrumOf(trace_buf.data(), n_out, window, info->fft_in_n,
-                               static_cast<SpectrumOut>(info->out_mode), fft_engine, spec);
-                    avg.add(spec);
-                }
+                const int threads = workerThreads(ctx.threadBudget());
+                auto pipelines = pipelinePerThread(info->pipeline, threads);
+                std::vector<std::vector<float>> bufs(static_cast<size_t>(threads)), specs(bufs.size());
+                std::vector<Fft> engines(static_cast<size_t>(threads));
+                const int64_t bins = fft_out_n, keep = info->win_n;
+                const bool done = readInParallel(info->count, bins + keep, threads,
+                    [&](int tid, int32_t k, float* row) -> int64_t {
+                        const size_t t = static_cast<size_t>(tid);
+                        int64_t n_out = 0;
+                        if (loadProcessedTrace(info->file.get(), pipelines[t], info->first + k, info->s_first,
+                                               info->raw_ns, {}, 0, 0, num_samples, bufs[t], n_out)
+                                != TraceLoad::Ok || n_out < 2)
+                            return -1;
+                        spectrumOf(bufs[t].data(), n_out, window, info->fft_in_n,
+                                   static_cast<SpectrumOut>(info->out_mode), engines[t], specs[t]);
+                        const int64_t nb = std::min<int64_t>(bins, static_cast<int64_t>(specs[t].size()));
+                        std::copy(specs[t].begin(), specs[t].begin() + nb, row);
+                        std::copy(bufs[t].begin(), bufs[t].begin() + std::min(n_out, keep), row + bins);
+                        return n_out;
+                    },
+                    [&](int32_t, int64_t n_out, const float* row) {
+                        if (n_out < 0) return true;
+                        for (int64_t s = 0; s < n_out && s < keep; ++s)
+                            mean_sum[static_cast<size_t>(s)] += row[bins + s];
+                        avg.add(row, bins);
+                        return true;
+                    },
+                    [&](int32_t d, int32_t total) { ctx.setProgress(d, total); return !ctx.cancelled(); });
+                if (!done) return false;
                 const int64_t n_ok = avg.count();
                 if (n_ok == 0) {
                     out->err = "No traces could be processed.";

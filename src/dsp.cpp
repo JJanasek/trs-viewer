@@ -121,11 +121,76 @@ double NccTemplate::at(const float* x) const {
     return nccOf(dot, s, ss, m);
 }
 
+namespace {
+
+int64_t nextPow2(int64_t n) {
+    int64_t p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+// The FFT length of fftDots() for a template of m samples, and how many
+// offsets one FFT covers.
+void fftBlock(int64_t m, int64_t n_offsets, int64_t stride, int64_t& N, int64_t& per_block) {
+    N = nextPow2(std::max<int64_t>(2 * m, 8192));
+    const int64_t span = (n_offsets - 1) * stride + m;   // samples all offsets need
+    if (span < N) N = nextPow2(span);
+    per_block = (N - m) / stride + 1;
+}
+
+}  // namespace
+
+bool NccTemplate::usesFft(int64_t m, int64_t n_offsets, int64_t stride) {
+    if (m < 64 || n_offsets < 2) return false;
+    stride = std::max<int64_t>(1, stride);
+    int64_t N = 0, per_block = 0;
+    fftBlock(m, n_offsets, stride, N, per_block);
+    // Direct: m multiply-adds per offset. FFT: three transforms of N points
+    // (~5 N log2 N each) per block of offsets.
+    const double direct = static_cast<double>(std::min(per_block, n_offsets)) * static_cast<double>(m);
+    const double fft = 15.0 * static_cast<double>(N) * std::log2(static_cast<double>(N));
+    return direct > fft;
+}
+
+// Σ t·x over each placement, by blocks of offsets: the cross-correlation of
+// the signal with the template as one FFT product per block. The template is
+// centred, so subtracting the block's first sample from the signal (for
+// precision) doesn't change a dot product.
+void NccTemplate::fftDots(const float* x, int64_t n_offsets, int64_t stride, double* dots) const {
+    const int64_t m = size();
+    int64_t N = 0, per_block = 0;
+    fftBlock(m, n_offsets, stride, N, per_block);
+    Eigen::FFT<double> fft;
+    std::vector<double> tp(static_cast<size_t>(N), 0.0), y(static_cast<size_t>(N)), c(static_cast<size_t>(N));
+    std::copy(t_.begin(), t_.end(), tp.begin());
+    std::vector<std::complex<double>> T, Y;
+    fft.fwd(T, tp);
+    for (int64_t o0 = 0; o0 < n_offsets; o0 += per_block) {
+        const int64_t b = std::min(per_block, n_offsets - o0);
+        const float* w = x + o0 * stride;
+        const int64_t len = (b - 1) * stride + m;
+        const double shift = w[0];
+        for (int64_t i = 0; i < len; i++) y[static_cast<size_t>(i)] = w[i] - shift;
+        std::fill(y.begin() + len, y.end(), 0.0);
+        fft.fwd(Y, y);
+        // y ⋆ t: c[j] = Σ_i y[j + i]·t[i], exact (no wrap-around) for j <= N - m.
+        for (size_t k = 0; k < Y.size(); k++) Y[k] *= std::conj(T[k]);
+        fft.inv(c, Y);
+        for (int64_t k = 0; k < b; k++) dots[o0 + k] = c[static_cast<size_t>(k * stride)];
+    }
+}
+
 void NccTemplate::scan(const float* x, int64_t n_offsets, int64_t stride, float* out) const {
     const int64_t m = size();
     if (n_offsets <= 0) return;
     if (flat_ || m < 2) { std::fill(out, out + n_offsets, 0.0f); return; }
     stride = std::max<int64_t>(1, stride);
+    // A long template: the dot products by FFT, the sums below as always.
+    std::vector<double> dots;
+    if (usesFft(m, n_offsets, stride)) {
+        dots.resize(static_cast<size_t>(n_offsets));
+        fftDots(x, n_offsets, stride, dots.data());
+    }
     double shift = x[0];
     // Running sums of the placement, updated by `stride` samples per step and
     // summed afresh every kExact placements so rounding can't build up.
@@ -143,7 +208,8 @@ void NccTemplate::scan(const float* x, int64_t n_offsets, int64_t stride, float*
             }
         }
         double dot = 0;
-        for (int64_t i = 0; i < m; i++) dot += t_[static_cast<size_t>(i)] * (w[i] - shift);
+        if (!dots.empty()) dot = dots[static_cast<size_t>(o)];
+        else for (int64_t i = 0; i < m; i++) dot += t_[static_cast<size_t>(i)] * (w[i] - shift);
         // The sums are about the block's origin. A placement far from it
         // relative to its own spread has lost its variance to rounding: score
         // it about its own first sample instead.

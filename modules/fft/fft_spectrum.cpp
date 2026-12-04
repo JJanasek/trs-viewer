@@ -39,7 +39,11 @@ SpectrumAverage::SpectrumAverage(int64_t bins)
       max_(static_cast<size_t>(bins), -std::numeric_limits<float>::max()) {}
 
 void SpectrumAverage::add(const std::vector<float>& spectrum) {
-    const size_t bins = std::min(sum_.size(), spectrum.size());
+    add(spectrum.data(), static_cast<int64_t>(spectrum.size()));
+}
+
+void SpectrumAverage::add(const float* spectrum, int64_t n) {
+    const size_t bins = std::min(sum_.size(), static_cast<size_t>(std::max<int64_t>(0, n)));
     for (size_t k = 0; k < bins; ++k) {
         const float v = spectrum[k];
         sum_[k] += static_cast<double>(v);

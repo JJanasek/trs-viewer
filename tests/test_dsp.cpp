@@ -165,3 +165,27 @@ TEST(NccTemplate, SmallAmplitudesMatchAndConstantPlacementsDont) {
     const float c[4] = {3, 3, 3, 3};
     EXPECT_TRUE(NccTemplate(c, 4).flat());
 }
+
+TEST(NccTemplate, ALongTemplateScoresTheSameByFft) {
+    // A long template over many offsets takes the FFT path: every r must be
+    // what the placement scores on its own, with a DC offset and a stride.
+    std::mt19937 rng(11);
+    std::normal_distribution<float> g;
+    const int64_t m = 1200, n = 40000;
+    std::vector<float> x(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; i++)
+        x[static_cast<size_t>(i)] = 1000.0f + 5.0f * std::sin(0.01f * static_cast<float>(i)) + g(rng);
+    const NccTemplate t(x.data() + 12345, m);
+    for (int64_t stride : {1, 3}) {
+        const int64_t offs = (n - m) / stride + 1;
+        ASSERT_TRUE(NccTemplate::usesFft(m, offs, stride)) << stride;
+        std::vector<float> r(static_cast<size_t>(offs));
+        t.scan(x.data(), offs, stride, r.data());
+        double worst = 0;
+        for (int64_t o = 0; o < offs; o++)
+            worst = std::max(worst, std::fabs(r[static_cast<size_t>(o)] - t.at(x.data() + o * stride)));
+        EXPECT_LT(worst, 1e-5) << "stride " << stride;
+        if (stride == 1) EXPECT_NEAR(r[12345], 1.0f, 1e-6);
+    }
+    EXPECT_FALSE(NccTemplate::usesFft(32, 100000, 1)) << "a short template stays direct";
+}

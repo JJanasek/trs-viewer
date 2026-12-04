@@ -74,7 +74,14 @@ public:
     // r at one placement: x[0 .. size()).
     double at(const float* x) const;
 
+    // Whether scan() takes the dot products by FFT (a long template over
+    // many offsets) rather than one by one; the result is the same to
+    // rounding.
+    static bool usesFft(int64_t m, int64_t n_offsets, int64_t stride);
+
 private:
+    void fftDots(const float* x, int64_t n_offsets, int64_t stride, double* dots) const;
+
     std::vector<double> t_;   // centred, unit L2 norm
     bool flat_ = true;
 };

@@ -59,17 +59,24 @@ void TTestAccumulator::addTraces(const int* groups, const float* const* bufs,
     for (int32_t sl = 0; sl < n_slices; sl++) {
         const int32_t lo = static_cast<int32_t>(static_cast<int64_t>(width) * sl / n_slices);
         const int32_t hi = static_cast<int32_t>(static_cast<int64_t>(width) * (sl + 1) / n_slices);
-        for (int k = 0; k < n; k++) {
-            const int g = groups[k];
-            if (g < 0 || g > 1) continue;
-            const int32_t end = std::min({hi, counts[k], num_samples_});
-            const float* x = bufs[k];
-            double* s  = sum_[g].data();
-            double* s2 = sum2_[g].data();
-            for (int32_t i = lo; i < end; i++) {
-                const double v = static_cast<double>(x[i]);
-                s[i]  += v;
-                s2[i] += v * v;
+        // Blocks of 8K samples, every trace over one block before the next:
+        // the block's sums (256 KB for both groups) stay in L2 instead of
+        // the whole slice being swept through memory once per trace.
+        constexpr int32_t kBlock = 1 << 13;
+        for (int32_t b = lo; b < hi; b += kBlock) {
+            const int32_t b_end = std::min(hi, b + kBlock);
+            for (int k = 0; k < n; k++) {
+                const int g = groups[k];
+                if (g < 0 || g > 1) continue;
+                const int32_t end = std::min({b_end, counts[k], num_samples_});
+                const float* x = bufs[k];
+                double* s  = sum_[g].data();
+                double* s2 = sum2_[g].data();
+                for (int32_t i = b; i < end; i++) {
+                    const double v = static_cast<double>(x[i]);
+                    s[i]  += v;
+                    s2[i] += v * v;
+                }
             }
         }
     }
