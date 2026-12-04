@@ -12,7 +12,7 @@
 
 #include <cstdio>
 #include <string>
-#include <type_traits>
+#include <functional>
 
 namespace {
 
@@ -117,17 +117,57 @@ std::vector<std::pair<std::string, std::string>> flagPairs(const Args& args, boo
     return out;
 }
 
+using Pairs = std::vector<std::pair<std::string, std::string>>;
+
+// One step kind of a recipe and its command: `ta <name>` / "kind": "<name>".
+// reads_traces: takes data files (positional arguments, the recipe's data block).
+struct StepKind {
+    const char* name;
+    bool reads_traces;
+    std::function<int(const Pairs& pairs, bool dump)> run;   // dump: print the recipe instead
+};
+
 template <class Step, class ApplyFn, class RunFn>
-int runCmd(const char* name, const Args& args, ApplyFn apply, RunFn run) {
+StepKind stepKind(const char* name, bool reads_traces, ApplyFn apply, RunFn run) {
+    return {name, reads_traces, [name, apply, run](const Pairs& pairs, bool dump) {
+        Step step;
+        ta::RunSettings rs;
+        if (!applyPairs(name, pairs, step, rs, apply)) return 2;
+        if (dump) { dumpRecipe(name, pairs); return 0; }
+        return runStep(name, step, rs, run);
+    }};
+}
+
+const std::vector<StepKind>& stepKinds() {
+    static const std::vector<StepKind> kinds = {
+        stepKind<ta::PoiStep>("poi", true, ta::applyPoiKey, ta::runPoi),
+        stepKind<ta::ProfileStep>("profile", true, ta::applyProfileKey, ta::runProfile),
+        stepKind<ta::AttackStep>("attack", true, ta::applyAttackKey, ta::runAttack),
+        stepKind<ta::EvaluateStep>("evaluate", false, ta::applyEvaluateKey, ta::runEvaluate),
+        stepKind<ta::CalibrateStep>("calibrate", false, ta::applyCalibrateKey, ta::runCalibrate),
+        stepKind<ta::CrossfitStep>("crossfit", true, ta::applyCrossfitKey, ta::runCrossfit),
+    };
+    return kinds;
+}
+
+const StepKind* findStepKind(const std::string& name) {
+    for (const StepKind& k : stepKinds())
+        if (name == k.name) return &k;
+    return nullptr;
+}
+
+std::string stepKindNames() {
+    std::string out;
+    for (const StepKind& k : stepKinds()) out += (out.empty() ? "" : ", ") + std::string(k.name);
+    return out;
+}
+
+int runCmd(const StepKind& kind, const Args& args) {
     bool dump = false;
     auto pairs = flagPairs(args, dump);
-    if constexpr (!std::is_same_v<Step, ta::EvaluateStep> && !std::is_same_v<Step, ta::CalibrateStep>)
+    if (kind.reads_traces)
         for (const std::string& p : args.positional()) pairs.push_back({"data", p});
-    Step step;
-    ta::RunSettings rs;
-    if (!applyPairs(name, pairs, step, rs, apply)) return 2;
-    if (dump) { dumpRecipe(name, pairs); return 0; }
-    return runStep(name, step, rs, run);
+    return kind.run(pairs, dump);
 }
 
 // A JSON value as option values: arrays repeat the key. Objects and null
@@ -226,12 +266,18 @@ int runRecipe(const Args& args) {
         if (!steps[i].isObject()) { std::fprintf(stderr, "ta run: %s: step %d is not an object\n", path.c_str(), i); return 2; }
         const QJsonObject st = steps[i].toObject();
         const std::string kind = st.value("kind").toString().toStdString();
+        const StepKind* sk = findStepKind(kind);
+        if (!sk) {
+            std::fprintf(stderr, "ta run: %s: step %d: unknown kind '%s' (%s)\n", path.c_str(), i, kind.c_str(),
+                         stepKindNames().c_str());
+            return 2;
+        }
         std::vector<std::pair<std::string, std::string>> pairs = settings;
         std::string err;
         bool ok = true;
         // The recipe's data block: defaults for the steps that read traces.
         // attack takes the window and pipeline from its model, and its targets too.
-        if (kind != "evaluate" && kind != "calibrate")
+        if (sk->reads_traces)
             for (auto it = data.begin(); ok && it != data.end(); ++it) {
                 if (st.contains(it.key())) continue;
                 if (kind == "attack" && (it.key() == "window" || it.key() == "chain" || it.key() == "target")) continue;
@@ -246,29 +292,7 @@ int runRecipe(const Args& args) {
         if (!ok) { std::fprintf(stderr, "ta run: %s: %s\n", path.c_str(), err.c_str()); return 2; }
         std::fprintf(stdout, "== step %d: %s\n", i, kind.c_str());
         std::fflush(stdout);
-        int rc = 2;
-        ta::RunSettings rs;
-        if (kind == "poi") {
-            ta::PoiStep s;
-            rc = applyPairs("poi", pairs, s, rs, ta::applyPoiKey) ? runStep("poi", s, rs, ta::runPoi) : 2;
-        } else if (kind == "profile") {
-            ta::ProfileStep s;
-            rc = applyPairs("profile", pairs, s, rs, ta::applyProfileKey) ? runStep("profile", s, rs, ta::runProfile) : 2;
-        } else if (kind == "attack") {
-            ta::AttackStep s;
-            rc = applyPairs("attack", pairs, s, rs, ta::applyAttackKey) ? runStep("attack", s, rs, ta::runAttack) : 2;
-        } else if (kind == "calibrate") {
-            ta::CalibrateStep s;
-            rc = applyPairs("calibrate", pairs, s, rs, ta::applyCalibrateKey) ? runStep("calibrate", s, rs, ta::runCalibrate) : 2;
-        } else if (kind == "crossfit") {
-            ta::CrossfitStep s;
-            rc = applyPairs("crossfit", pairs, s, rs, ta::applyCrossfitKey) ? runStep("crossfit", s, rs, ta::runCrossfit) : 2;
-        } else if (kind == "evaluate") {
-            ta::EvaluateStep s;
-            rc = applyPairs("evaluate", pairs, s, rs, ta::applyEvaluateKey) ? runStep("evaluate", s, rs, ta::runEvaluate) : 2;
-        } else {
-            std::fprintf(stderr, "ta run: %s: step %d: unknown kind '%s' (poi, profile, attack, evaluate, calibrate, crossfit)\n", path.c_str(), i, kind.c_str());
-        }
+        const int rc = sk->run(pairs, false);
         if (rc != 0) return rc;
     }
     return 0;
@@ -284,12 +308,7 @@ int taCommand(int argc, char** argv, int start) {
     const std::string cmd = argv[start];
     const Args args(argc, argv, start + 1, {"quiet", "dump-recipe", "global", "allow-overlap", "allow-unaligned"});
     if (cmd == "run") return runRecipe(args);
-    if (cmd == "poi") return runCmd<ta::PoiStep>("poi", args, ta::applyPoiKey, ta::runPoi);
-    if (cmd == "profile") return runCmd<ta::ProfileStep>("profile", args, ta::applyProfileKey, ta::runProfile);
-    if (cmd == "attack") return runCmd<ta::AttackStep>("attack", args, ta::applyAttackKey, ta::runAttack);
-    if (cmd == "evaluate") return runCmd<ta::EvaluateStep>("evaluate", args, ta::applyEvaluateKey, ta::runEvaluate);
-    if (cmd == "calibrate") return runCmd<ta::CalibrateStep>("calibrate", args, ta::applyCalibrateKey, ta::runCalibrate);
-    if (cmd == "crossfit") return runCmd<ta::CrossfitStep>("crossfit", args, ta::applyCrossfitKey, ta::runCrossfit);
+    if (const StepKind* k = findStepKind(cmd)) return runCmd(*k, args);
     std::fprintf(stderr, "trs-cli ta: unknown command '%s'\n\n%s", cmd.c_str(), kTaUsage);
     return 2;
 }

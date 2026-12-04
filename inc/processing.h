@@ -13,6 +13,10 @@
 // Threads for a parallel loop: OpenMP's limit, at least 1 and at most cap
 // (1 without OpenMP).
 int workerThreads(int cap = 1 << 30);
+// This thread's index in the enclosing parallel region (0 outside one, or
+// without OpenMP), and the region's thread count (1 likewise).
+int workerIndex();
+int workerCount();
 
 // ---------------------------------------------------------------------------
 // Base interface for all signal transforms.
@@ -112,6 +116,14 @@ inline std::vector<std::shared_ptr<ITransform>> clonePipeline(
 // that actually needs to be read, instead of the caller guessing a raw
 // count and hoping it's enough (or reading far more than necessary).
 // ---------------------------------------------------------------------------
+
+// The raw samples of a window that starts at `first` in a trace of `total`
+// samples: `requested`, or up to the trace's end when that is 0 (or less) or
+// runs past it. Never negative.
+inline int64_t rawWindowLength(int64_t total, int64_t first, int64_t requested) {
+    const int64_t left = std::max<int64_t>(0, total - first);
+    return requested <= 0 ? left : std::min(requested, left);
+}
 
 // Forward: raw sample count -> processed sample count, chaining every stage.
 inline int64_t processedCountForRaw(

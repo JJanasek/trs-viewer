@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 class TrsFile;
@@ -93,3 +94,36 @@ bool readInParallel(int32_t n, int64_t row_len, int threads,
 
 // `threads` copies of `pipeline`, one for each worker of readInParallel().
 std::vector<Pipeline> pipelinePerThread(const Pipeline& pipeline, int threads);
+
+// ---------------------------------------------------------------------------
+// Sample blocks: a window too long for every trace's samples to fit in memory
+// at once is processed a block of samples at a time (CPA, bit scan, dCor).
+//
+// A window of raw_len raw samples gives L processed ones (processedCountForRaw).
+// Its block of processed samples [p0, p0 + len) is read from the raw part
+// blockSpan() gives: from `margin` processed samples early, so a filter has
+// settled by the block's first sample (none without a pipeline).
+// ---------------------------------------------------------------------------
+struct BlockSpan {
+    int64_t raw_start = 0;   // raw samples from the window's start
+    int64_t raw_len = 0;
+    int64_t margin = 0;      // processed samples before the block's first
+};
+BlockSpan blockSpan(const Pipeline& pipeline, int64_t raw_len, int64_t L, int64_t p0, int64_t len);
+
+// The number of blocks of `block` processed samples over L; false (err set)
+// when it takes more than one but a stage needs whole traces.
+bool planSampleBlocks(const Pipeline& pipeline, int64_t n_traces, int64_t L, int64_t block,
+                      int64_t& n_blocks, std::string& err);
+
+// The block's rows, len floats each, into out: row k from file trace
+// traces[k], its raw window starting at first_sample moved by its shift (as
+// loadProcessedTrace takes them), zeros where the trace doesn't load or runs
+// short. loads (optional) gets each row's TraceLoad, and short_rows (optional)
+// whether a loaded row ran out before the block's end. Read in parallel
+// batches; progress(k rows done) after each, false from it cancels.
+bool loadBlockRows(TrsFile* file, const Pipeline& pipeline, const std::vector<int32_t>& traces,
+                   int64_t first_sample, const BlockSpan& span, int64_t len,
+                   const ShiftedReads& reads, float* out,
+                   const std::function<bool(int64_t)>& progress,
+                   std::vector<TraceLoad>* loads = nullptr, std::vector<uint8_t>* short_rows = nullptr);

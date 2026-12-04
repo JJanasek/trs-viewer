@@ -3,6 +3,7 @@
 #include "align.h"
 #include "trs_file.h"
 #include "processing.h"
+#include "trace_window.h"   // keptTraces, for the trace list
 
 #include <cstdint>
 #include <functional>
@@ -50,9 +51,6 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
                      const std::function<bool(int64_t)>& progress,
                      std::vector<RowStatus>* row_ok = nullptr);
 
-// The traces of [0, n_traces) to use, shifts[i] being trace i's: all of them
-// without shifts, otherwise those keptTraces() keeps (trace_window.h).
-std::vector<int32_t> cpaTraces(int32_t n_traces, const std::vector<int32_t>& shifts);
 
 // The model's leakage for every hypothesis and every trace in `traces`
 // (offsets from first_trace): row-major n_hypotheses × traces.size().
@@ -77,7 +75,7 @@ int64_t estimateCpaBytes(int64_t n_traces, int64_t n_hypotheses, int64_t n_sampl
 // first pass, their curves computed in a second.
 //
 // shifts[i] is added to the read position of trace first_trace + i (empty =
-// none); `traces` comes from cpaTraces(). progress(done, total) → false to
+// none); `traces` comes from keptTraces() (trace_window.h). progress(done, total) → false to
 // cancel. Safe on a worker thread.
 bool correlateCpa(TrsFile* file, int32_t first_trace, const std::vector<int32_t>& traces,
                   int64_t first_sample, int64_t n_samples,

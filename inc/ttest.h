@@ -16,6 +16,16 @@ inline float welchT(double s0, double q0, double s1, double q1, double n0, doubl
     return denom > 0.0 ? static_cast<float>((mean0 - mean1) / denom) : 0.0f;
 }
 
+// Adds samples x[0..n) to per-sample running sums: sum[i] += x[i] and
+// sum2[i] += x[i]^2, in double. The kernel every class / group accumulator uses.
+inline void addMoments(double* sum, double* sum2, const float* x, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        const double v = static_cast<double>(x[i]);
+        sum[i]  += v;
+        sum2[i] += v * v;
+    }
+}
+
 // Online Welch t-test accumulator (per-sample).
 // Memory: 4 × num_samples × sizeof(double) bytes.
 // Call addTrace() once per trace, then compute().

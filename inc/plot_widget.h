@@ -376,7 +376,7 @@ private:
 
     // Sticky auto-fit range: expands eagerly, never auto-shrinks.
     // Prevents flicker when panning causes the visible min/max to fluctuate.
-    // Reset to "unset" (±inf) by resetYRange() and clearTraces().
+    // Reset to "unset" (±inf) by clearTraces().
     float sticky_ymin_ =  std::numeric_limits<float>::infinity();
     float sticky_ymax_ = -std::numeric_limits<float>::infinity();
 

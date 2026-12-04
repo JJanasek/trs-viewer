@@ -435,9 +435,54 @@ inline void addSelectAllTracesButton(QFormLayout* fl, QSpinBox* sp_first,
     fl->addRow(btn_all);
 }
 
+// Shows a job's error, unless there is none or the job was cancelled.
+inline void reportJobError(QWidget* parent, const QString& title, const QString& err) {
+    if (!err.isEmpty() && err != "Cancelled.") QMessageBox::critical(parent, title, err);
+}
+inline void reportJobError(QWidget* parent, const QString& title, const std::string& err) {
+    reportJobError(parent, title, QString::fromStdString(err));
+}
+
 // The trace range rows of an analysis dialog: "First trace:", "Count:" (at
-// least min_count, all traces to start with), Select All, and with samples the
-// sample window, "First sample:" and "Sample count (0=all):" (0: to the end).
+// least min_count, all traces to start with) and Select All.
+struct TraceRangeFields {
+    QSpinBox* first = nullptr;
+    QSpinBox* count = nullptr;
+};
+inline TraceRangeFields addTraceRangeFields(QFormLayout* fl, int n_traces, int min_count = 1) {
+    TraceRangeFields r;
+    const int n = std::max(1, n_traces);
+    r.first = new QSpinBox;
+    r.first->setRange(0, std::max(0, n_traces - 1));
+    r.count = new QSpinBox;
+    r.count->setRange(std::min(min_count, n), n);
+    r.count->setValue(n);
+    fl->addRow("First trace:", r.first);
+    fl->addRow("Count:", r.count);
+    addSelectAllTracesButton(fl, r.first, r.count, n_traces);
+    return r;
+}
+
+// The sample window rows: "First sample:" and "Sample count (0=all):"
+// (0, shown as "All": to the end of the trace).
+struct SampleRangeFields {
+    QSpinBox* first = nullptr;
+    QSpinBox* count = nullptr;
+};
+inline SampleRangeFields addSampleRangeFields(QFormLayout* fl, int64_t num_samples) {
+    SampleRangeFields r;
+    const int ns = static_cast<int>(std::min<int64_t>(num_samples, INT32_MAX));
+    r.first = new QSpinBox;
+    r.first->setRange(0, std::max(0, ns - 1));
+    r.count = new QSpinBox;
+    r.count->setRange(0, ns);
+    r.count->setSpecialValueText("All");
+    fl->addRow("First sample:", r.first);
+    fl->addRow("Sample count (0=all):", r.count);
+    return r;
+}
+
+// Both of the above in one form; without samples s_first / s_count stay null.
 struct RangeFields {
     QSpinBox* first = nullptr;
     QSpinBox* count = nullptr;
@@ -446,24 +491,13 @@ struct RangeFields {
 };
 inline RangeFields addRangeFields(QFormLayout* fl, const TrsHeader& h, int min_count, bool samples = true) {
     RangeFields r;
-    const int n = h.num_traces;
-    const int ns = static_cast<int>(std::min<int64_t>(h.num_samples, INT32_MAX));
-    r.first = new QSpinBox;
-    r.first->setRange(0, std::max(0, n - 1));
-    r.count = new QSpinBox;
-    r.count->setRange(std::min(min_count, std::max(1, n)), std::max(1, n));
-    r.count->setValue(n);
-    fl->addRow("First trace:", r.first);
-    fl->addRow("Count:", r.count);
-    addSelectAllTracesButton(fl, r.first, r.count, n);
+    const TraceRangeFields t = addTraceRangeFields(fl, h.num_traces, min_count);
+    r.first = t.first;
+    r.count = t.count;
     if (samples) {
-        r.s_first = new QSpinBox;
-        r.s_first->setRange(0, std::max(0, ns - 1));
-        r.s_count = new QSpinBox;
-        r.s_count->setRange(0, ns);
-        r.s_count->setSpecialValueText("All");
-        fl->addRow("First sample:", r.s_first);
-        fl->addRow("Sample count (0=all):", r.s_count);
+        const SampleRangeFields sr = addSampleRangeFields(fl, h.num_samples);
+        r.s_first = sr.first;
+        r.s_count = sr.count;
     }
     return r;
 }

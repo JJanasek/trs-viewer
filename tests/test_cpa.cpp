@@ -369,7 +369,7 @@ TEST(CorrelateCpa, ManySmallBlocksMatchOneBlock) {
     const int NT = 300, NS = 1000, M = 32;
     TrsFile file; std::vector<float> s; std::vector<uint8_t> d;
     buildNoisyDataset(file, s, d, NT, NS, 0x2C);
-    const auto traces = cpaTraces(NT, {});
+    const auto traces = keptTraces({}, 0, 0, NT);
     const auto l = leakagesFor(file, traces, M);
     for (const auto& pipeline : {std::vector<std::shared_ptr<ITransform>>{},
                                  std::vector<std::shared_ptr<ITransform>>{std::make_shared<MovingAverageTransform>(8)}}) {
@@ -389,7 +389,7 @@ TEST(CorrelateCpa, PeaksAreEachCurvesLargestMagnitude) {
     const int NT = 300, NS = 400, M = 64;
     TrsFile file; std::vector<float> s; std::vector<uint8_t> d;
     buildNoisyDataset(file, s, d, NT, NS, 0x31);
-    const auto traces = cpaTraces(NT, {});
+    const auto traces = keptTraces({}, 0, 0, NT);
     CpaResult r;
     std::string err;
     ASSERT_TRUE(correlateCpa(&file, 0, traces, 0, 0, {}, {}, leakagesFor(file, traces, M), M, M, r, nullptr, err));
@@ -408,7 +408,7 @@ TEST(CorrelateCpa, StrongestCurvesOnlyMatchTheFullResult) {
     const int NT = 300, NS = 600, M = 256, K = 5;
     TrsFile file; std::vector<float> s; std::vector<uint8_t> d;
     buildNoisyDataset(file, s, d, NT, NS, 0x5E);
-    const auto traces = cpaTraces(NT, {});
+    const auto traces = keptTraces({}, 0, 0, NT);
     const auto l = leakagesFor(file, traces, M);
     CpaResult full, top;
     std::string err;

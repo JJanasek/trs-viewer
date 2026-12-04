@@ -145,7 +145,7 @@ void runCpa(Workspace& ws, const CpaRun& run) {
 
     // ---- Step 4: the model's leakage for every guess and trace ----
     // On this thread: the model is Python, whose interpreter lives here.
-    const std::vector<int32_t> traces = cpaTraces(run.count, run.shifts);
+    const std::vector<int32_t> traces = keptTraces(run.shifts, 0, 0, run.count);
     if (traces.size() < 2) {
         QMessageBox::critical(win, "CPA failed", "Need at least 2 traces after excluding discarded ones.");
         return;
@@ -210,16 +210,12 @@ void runCpa(Workspace& ws, const CpaRun& run) {
         [job, traces, leakages, max_curves, out](JobContext& ctx) {
             return correlateCpa(job.file.get(), job.first, traces, job.s_first, job.s_count, job.shifts,
                                 job.pipeline, *leakages, job.M, max_curves, out->result,
-                                [&ctx](int64_t done, int64_t total) {
-                                    ctx.setProgress(done, total);
-                                    return !ctx.cancelled();
-                                },
+                                ctx.progressFn(),
                                 out->err);
         },
         [wsp, win, out, col0](bool ok) {
             if (!ok) {
-                if (!out->err.empty() && out->err != "Cancelled.")
-                    QMessageBox::critical(win, "CPA failed", QString::fromStdString(out->err));
+                reportJobError(win, "CPA failed", out->err);
                 return;
             }
             showCpaResult(*wsp, std::make_shared<CpaResult>(std::move(out->result)), col0);
@@ -471,19 +467,15 @@ void runCpaDialog(Workspace& ws) {
 
     auto* grp_traces = new QGroupBox("Traces");
     auto* fl_traces  = new QFormLayout(grp_traces);
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(2, n_total); sp_count->setValue(n_total);
-    fl_traces->addRow("First trace:", sp_first);
-    fl_traces->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl_traces, sp_first, sp_count, n_total);
+    const auto trace_rows = addTraceRangeFields(fl_traces, n_total, 2);
+    QSpinBox* sp_first = trace_rows.first;
+    QSpinBox* sp_count = trace_rows.count;
 
     auto* grp_samples = new QGroupBox("Samples");
     auto* fl_samples  = new QFormLayout(grp_samples);
-    auto* sp_s_first  = new QSpinBox; sp_s_first->setRange(0, std::max(0, n_samples - 1)); sp_s_first->setValue(0);
-    auto* sp_s_count  = new QSpinBox; sp_s_count->setRange(0, n_samples); sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-    fl_samples->addRow("First sample:", sp_s_first);
-    fl_samples->addRow("Count (0=all):", sp_s_count);
+    const auto sample_rows = addSampleRangeFields(fl_samples, n_samples);
+    QSpinBox* sp_s_first = sample_rows.first;
+    QSpinBox* sp_s_count = sample_rows.count;
 
     // "Draw on plot": drag the sample range on the main plot (raw samples,
     // the same units as the spin boxes), as in the FFT dialog.

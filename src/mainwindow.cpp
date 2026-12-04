@@ -1416,8 +1416,7 @@ void MainWindow::saveSnapshot() {
     if (!hasActiveDs()) return;
     auto& ds = activeDs();
     DatasetSnapshot snap;
-    for (const auto& t : ds.pipeline)
-        snap.pipeline.push_back(t->clone());
+    snap.pipeline           = clonePipeline(ds.pipeline);
     snap.align_shifts       = ds.align_shifts;
     snap.align_first_trace  = ds.align_first_trace;
     snap.align_first_sample = ds.align_first_sample;
@@ -1425,7 +1424,7 @@ void MainWindow::saveSnapshot() {
     snap.align_tile_size    = ds.align_tile_size;
     snap.align_baked_tile   = ds.align_baked_tile;
     snap.patterns           = ds.patterns;
-    for (const auto& t : ds.pattern_pipeline) snap.pattern_pipeline.push_back(t->clone());
+    snap.pattern_pipeline   = clonePipeline(ds.pattern_pipeline);
     snap.view               = plotWidget()->captureViewState();
     ds.undo_stack.push_front(std::move(snap));
     if (static_cast<int>(ds.undo_stack.size()) > Dataset::kMaxUndo)
@@ -1906,9 +1905,7 @@ void MainWindow::updateFileInfo() {
     case SampleType::FLOAT32: type_str = "float32"; break;
     }
 
-    int64_t effective_samples = h.num_samples;
-    for (const auto& t : activeDs().pipeline)
-        effective_samples = t->transformedCount(effective_samples);
+    const int64_t effective_samples = processedCountForRaw(activeDs().pipeline, h.num_samples);
 
     QString info = QString("Traces:  %1\nSamples: %2\nType:    %3\nData:    %4 B/trace")
         .arg(h.num_traces).arg(h.num_samples)
@@ -2106,6 +2103,38 @@ void MainWindow::onDragAlignChanged() {
     updateStateIndicators();
 }
 
+// Adds the first max_traces kept traces of `shifts` (trace first_tr + i
+// shifted by shifts[i]) to pw, each read over [out_start, +out_len) within
+// [read_lo, read_hi) and run through `pipeline`, labelled with its shift.
+// False when pw went away meanwhile (the busy bar runs the event loop).
+bool MainWindow::addAlignedTraces(PlotWidget* pw, TrsFile* file, const Pipeline& pipeline,
+                                  const std::vector<int32_t>& shifts, int32_t first_tr,
+                                  int64_t out_start, int64_t out_len, int64_t read_lo,
+                                  int64_t read_hi, bool avg_pad, int max_traces,
+                                  const QString& busy_text)
+{
+    const QPointer<PlotWidget> plot_guard(pw);
+    // in-place pipeline: room for its largest stage, not only the last one
+    const int64_t buf_len = peakCountForRaw(pipeline, out_len);
+    struct BusyEnd { MainWindow* w; ~BusyEnd() { w->hideBusy(); } } busy_end{this};
+    int shown = 0;
+    for (size_t i = 0; i < shifts.size() && shown < max_traces; i++) {
+        const int64_t shift = shifts[i];
+        if (shift == kAlignDiscardShift) continue;   // below correlation threshold
+        showBusy(busy_text, shown, max_traces);
+        if (!plot_guard) return false;
+        const int32_t tr = first_tr + static_cast<int32_t>(i);
+        auto data = std::make_shared<std::vector<float>>(static_cast<size_t>(buf_len), 0.0f);
+        readShiftedWindow(file, tr, out_start + shift, out_len, read_lo, read_hi, data->data(), avg_pad);
+        const int64_t n_out = applyPipeline(pipeline, data->data(), out_len);
+        data->resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
+        pw->addTrace(std::move(data), themeTraceColor(shown),
+                     QString("T%1 (%2%3)").arg(tr).arg(shift >= 0 ? "+" : "").arg(shift));
+        shown++;
+    }
+    return true;
+}
+
 void MainWindow::rebakeAlignedView() {
     Dataset& ds = activeDs();
     if (ds.plot_file_backed || ds.align_n_samples <= 0 || !ds.file) return;
@@ -2128,9 +2157,6 @@ void MainWindow::rebakeAlignedView() {
     int64_t read_lo = (ds.align_tile_size > 0) ? out_start : 0;
     int64_t read_hi = (ds.align_tile_size > 0) ? out_start + out_len : h.num_samples;
 
-    // in-place pipeline: room for its largest stage, not only the last one
-    const int64_t buf_len = peakCountForRaw(ds.pipeline, out_len);
-
     // Preserve the current pan/zoom across the rebuild — clearTraces()
     // zeroes the view and the first addTrace() below would otherwise reset
     // it to full range, which would be a jarring surprise on every pipeline
@@ -2139,25 +2165,8 @@ void MainWindow::rebakeAlignedView() {
     PlotViewState saved_view = plotWidget()->captureViewState();
     const int64_t old_total = plotWidget()->totalSamples();
     plotWidget()->clearTraces();
-    int shown = 0;
-    struct BusyEnd { MainWindow* w; ~BusyEnd() { w->hideBusy(); } } busy_end{this};
-    for (int i = 0; i < static_cast<int>(shifts.size()) && shown < NUM_COLORS; i++) {
-        int64_t shift = static_cast<int64_t>(shifts[static_cast<size_t>(i)]);
-        if (shift == kAlignDiscardShift) continue;
-        showBusy("Applying the pipeline…", shown, NUM_COLORS);
-
-        auto data = std::make_shared<std::vector<float>>(
-            static_cast<size_t>(buf_len), 0.0f);
-
-        readShiftedWindow(ds.file.get(), first_tr + i, out_start + shift, out_len, read_lo, read_hi,
-                          data->data());
-        const int64_t n_out = applyPipeline(ds.pipeline, data->data(), out_len);
-        data->resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
-
-        plotWidget()->addTrace(std::move(data), themeTraceColor(shown),
-            QString("T%1 (%2%3)").arg(first_tr + i).arg(shift >= 0 ? "+" : "").arg(shift));
-        shown++;
-    }
+    addAlignedTraces(plotWidget(), ds.file.get(), ds.pipeline, shifts, first_tr, out_start, out_len,
+                     read_lo, read_hi, false, NUM_COLORS, "Applying the pipeline…");
     // A pipeline step that changes the length (resampling, cropping) changes
     // the baked copy's sample axis: keep the same part of the trace in view,
     // not the same sample numbers. The values changed too, so fit Y anew.
@@ -2258,10 +2267,8 @@ void MainWindow::onResetView() {
 
 void MainWindow::onViewChanged(int64_t start, int64_t end, int64_t /*total*/) {
     int64_t raw_span = end - start;
-    int64_t eff_span = raw_span;
     if (!hasActiveDs()) { lbl_view_->setText(QString("View: [%1 – %2]").arg(start).arg(end)); return; }
-    for (const auto& t : activeDs().pipeline)
-        eff_span = t->transformedCount(eff_span);
+    const int64_t eff_span = processedCountForRaw(activeDs().pipeline, raw_span);
     if (eff_span != raw_span)
         lbl_view_->setText(
             QString("View: [%1 – %2]\nSpan: %3  (%4 after pipeline)")
@@ -2591,11 +2598,9 @@ void MainWindow::exportTraces(const FileFormatInfo& fmt) {
     QDialog cfg(this);
     cfg.setWindowTitle(title + " — configuration");
     auto* fl     = new QFormLayout(&cfg);
-    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
-    auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces); sp_count->setValue(h.num_traces);
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
+    const auto trace_rows = addTraceRangeFields(fl, h.num_traces);
+    QSpinBox* sp_first = trace_rows.first;
+    QSpinBox* sp_count = trace_rows.count;
 
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     auto* export_button = bb->button(QDialogButtonBox::Ok);
@@ -2667,15 +2672,9 @@ void MainWindow::onImportTraceSubset() {
     QDialog range_dlg(this);
     range_dlg.setWindowTitle("Import Trace Subset — select range");
     auto* fl       = new QFormLayout(&range_dlg);
-    auto* sp_first = new QSpinBox;
-    auto* sp_count = new QSpinBox;
-    sp_first->setRange(0, std::max(0, h.num_traces - 1));
-    sp_first->setValue(0);
-    sp_count->setRange(1, h.num_traces);
-    sp_count->setValue(h.num_traces);
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
+    const auto trace_rows = addTraceRangeFields(fl, h.num_traces);
+    QSpinBox* sp_first = trace_rows.first;
+    QSpinBox* sp_count = trace_rows.count;
 
     addOkCancel(fl, &range_dlg);
     // The import owns its source (src): no open tab is involved.
@@ -3060,29 +3059,10 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment
         pw->clearTraces();
     }
 
-    int shown = 0;
-    struct BusyEnd { MainWindow* w; ~BusyEnd() { w->hideBusy(); } } busy_end{this};
-    for (int i = 0; i < num_tr && shown < max_display; i++) {
-        int64_t shift = static_cast<int64_t>(shifts[static_cast<size_t>(i)]);
-        if (shift == kAlignDiscardShift) continue;   // below correlation threshold
-        showBusy("Building aligned traces…", shown, to_build);
-        if (!plot_guard) return false;
-
-        // Through the pipeline: the processed signal the alignment matched on.
-        auto data = std::make_shared<std::vector<float>>(static_cast<size_t>(buf_len), 0.0f);
-        readShiftedWindow(file.get(), first_tr + i, out_start + shift, out_len, read_lo, read_hi,
-                          data->data(), output_mode == 0);
-        const int64_t n_out = applyPipeline(pipeline, data->data(), out_len);
-        data->resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
-
-        pw->addTrace(std::move(data),
-                     themeTraceColor(shown),
-                     QString("T%1 (%2%3)")
-                         .arg(first_tr + i)
-                         .arg(shift >= 0 ? "+" : "")
-                         .arg(shift));
-        shown++;
-    }
+    // Through the pipeline: the processed signal the alignment matched on.
+    if (!addAlignedTraces(pw, file.get(), pipeline, shifts, first_tr, out_start, out_len,
+                          read_lo, read_hi, output_mode == 0, to_build, "Building aligned traces…"))
+        return false;
     alignment.first_sample = out_start;
     alignment.n_samples = out_len;
     return true;
@@ -3283,16 +3263,11 @@ void MainWindow::onExportDataset() {
     // Range
     auto* grp_range  = new QGroupBox("Range");
     auto* fl_range   = new QFormLayout(grp_range);
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(1, h.num_traces);                sp_count->setValue(h.num_traces);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);        sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-    fl_range->addRow("First trace:",          sp_first);
-    fl_range->addRow("Trace count:",          sp_count);
-    addSelectAllTracesButton(fl_range, sp_first, sp_count, h.num_traces);
-    fl_range->addRow("First sample:",         sp_s_first);
-    fl_range->addRow("Sample count (0=all):", sp_s_count);
+    const RangeFields range = addRangeFields(fl_range, h, 1);
+    QSpinBox* sp_first = range.first;
+    QSpinBox* sp_count = range.count;
+    QSpinBox* sp_s_first = range.s_first;
+    QSpinBox* sp_s_count = range.s_count;
     vl_cfg->addWidget(grp_range);
 
     // Label definitions

@@ -71,8 +71,7 @@ bool MainWindow::runAlignPatternsChainStep(const ChainStep& step, QWidget* msg_p
     saveSnapshot();
     Dataset& ds = activeDs();
     ds.patterns = std::move(pats);
-    ds.pattern_pipeline.clear();
-    for (const auto& t : ds.pipeline) ds.pattern_pipeline.push_back(t->clone());
+    ds.pattern_pipeline = clonePipeline(ds.pipeline);
     if (step.pattern_strip && !ds.pipeline.empty()) {
         ds.pipeline.clear();
         rebuildTransformList();
@@ -400,18 +399,13 @@ void MainWindow::onChainEditor() {
             ? static_cast<int32_t>(activeDs().align_shifts.size()) / std::max(1, n_tiles_now)
             : static_cast<int32_t>(activeDs().align_shifts.size());
 
-        auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces - 1));
-        auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces);
+        const auto trace_rows = addTraceRangeFields(fl, h.num_traces);
+        QSpinBox* sp_first = trace_rows.first;
+        QSpinBox* sp_count = trace_rows.count;
         if (activeDs().align_n_samples > 0) {
             sp_first->setValue(activeDs().align_first_trace);
             sp_count->setValue(align_trace_count_now);
-        } else {
-            sp_first->setValue(0);
-            sp_count->setValue(h.num_traces);
         }
-        fl->addRow("First trace:", sp_first);
-        fl->addRow("Count:",       sp_count);
-        addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
 
         // A plain checkbox rather than addAlignmentGroup(): at authoring
         // time there may be no alignment yet (e.g. an earlier step in this

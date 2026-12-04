@@ -212,3 +212,43 @@ TEST(TraceWindow, ReadInParallelRunsEachPipelineCopyOnItsOwnThread) {
     }
     EXPECT_EQ(one, many);
 }
+
+TEST(SampleBlocks, AFilterStartsEarlyToSettle) {
+    const BlockSpan none = blockSpan({}, 10000, 10000, 5000, 100);
+    EXPECT_EQ(none.margin, 0);
+    EXPECT_EQ(none.raw_start, 5000);
+    EXPECT_EQ(none.raw_len, 100);
+    const Pipeline ma = {std::make_shared<MovingAverageTransform>(8)};
+    const BlockSpan b = blockSpan(ma, 10000, 10000, 5000, 100);
+    EXPECT_EQ(b.margin, 4096);
+    EXPECT_EQ(b.raw_start, 5000 - 4096);
+    EXPECT_EQ(b.raw_len, 4096 + 100);
+    // The first block has nothing before it.
+    EXPECT_EQ(blockSpan(ma, 10000, 10000, 0, 100).margin, 0);
+}
+
+TEST(SampleBlocks, AWholeTraceStageRefusesMoreThanOneBlock) {
+    int64_t n_blocks = 0;
+    std::string err;
+    EXPECT_TRUE(planSampleBlocks({}, 10, 100, 30, n_blocks, err));
+    EXPECT_EQ(n_blocks, 4);
+    const Pipeline fft = {std::make_shared<FFTMagnitudeTransform>()};
+    EXPECT_TRUE(planSampleBlocks(fft, 10, 100, 100, n_blocks, err));
+    EXPECT_EQ(n_blocks, 1);
+    EXPECT_FALSE(planSampleBlocks(fft, 10, 100, 30, n_blocks, err));
+    EXPECT_NE(err.find("at most 30 samples"), std::string::npos) << err;
+}
+
+TEST(SampleBlocks, RowsComeShiftedAndDiscardedRowsAreZero) {
+    Numbered f;
+    const std::vector<int32_t> shifts = {1, 0, kD, 0, -15, 0};
+    const BlockSpan span = blockSpan({}, 20, 20, 5, 4);
+    std::vector<float> rows(3 * 4, -1.0f);
+    std::vector<TraceLoad> loads;
+    int64_t last_done = 0;
+    ASSERT_TRUE(loadBlockRows(&f.file, {}, {0, 2, 4}, 10, span, 4, ShiftedReads{shifts, 0, 0, 0},
+                              rows.data(), [&](int64_t done) { last_done = done; return true; }, &loads));
+    EXPECT_EQ(last_done, 3);
+    EXPECT_EQ(rows, (std::vector<float>{16, 17, 18, 19, 0, 0, 0, 0, 4000, 4001, 4002, 4003}));
+    EXPECT_EQ(loads, (std::vector<TraceLoad>{TraceLoad::Ok, TraceLoad::Discarded, TraceLoad::Ok}));
+}

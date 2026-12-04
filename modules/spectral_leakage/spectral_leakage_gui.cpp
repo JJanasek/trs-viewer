@@ -149,9 +149,7 @@ void runSpectralLeakage(Workspace& ws) {
     const double  fs_hz  = re.effectiveHz();
 
     const int64_t eff_first_sample = sp_s_first->value();
-    const int64_t raw_ns = (sp_s_count->value() == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(sp_s_count->value(), h.num_samples - eff_first_sample);
+    const int64_t raw_ns = rawWindowLength(h.num_samples, eff_first_sample, sp_s_count->value());
 
     const std::shared_ptr<TrsFile> job_file = src.file;
     const std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(src.pipeline);
@@ -179,15 +177,11 @@ void runSpectralLeakage(Workspace& ws) {
                 job_file.get(), job_pipeline, first, count,
                 eff_first_sample, raw_ns, group_by, wlen, hop, win_fn,
                 reads.shifts, reads.shifts_first_trace, reads.read_lo, reads.read_hi,
-                [&ctx](int64_t done, int64_t total) {
-                    ctx.setProgress(done, total);
-                    return !ctx.cancelled();
-                }, *out);
+                ctx.progressFn(), *out);
         },
         [=, &ws](bool ok) {
             if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(win, "Leakage vs Frequency failed", out->err);
+                reportJobError(win, "Leakage vs Frequency failed", out->err);
                 return;
             }
             if (out->skipped > 0 || out->discarded > 0)

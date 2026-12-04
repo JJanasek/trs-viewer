@@ -10,9 +10,6 @@
 #include <cmath>
 #include <numeric>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 // ---------------------------------------------------------------------------
 // CPA by sample blocks.
@@ -32,10 +29,6 @@
 namespace {
 
 using RowMat = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-
-// A pipeline starts each block early by this many processed samples so
-// filters settle before the block's own samples (as the dcor test does).
-constexpr int64_t kMargin = 4096;
 
 // Centres each column of t (N × len) in place; its norm into norm_t.
 void centreColumns(float* t, int64_t n, int64_t len, std::vector<double>& norm_t) {
@@ -67,55 +60,28 @@ bool loadSampleBlock(TrsFile* file, const std::vector<std::shared_ptr<ITransform
                      const std::function<bool(int64_t)>& progress,
                      std::vector<RowStatus>* row_ok)
 {
-    const int64_t m  = pipeline.empty() ? 0 : std::min(p0, kMargin);
-    const int64_t rs = rawStartForProcessedIndex(pipeline, p0 - m, raw_ns);
-    const int64_t re = p0 + len >= L ? raw_ns
-                     : std::min(raw_ns, rawCountForProcessedCount(pipeline, p0 + len, raw_ns));
+    const BlockSpan span = blockSpan(pipeline, raw_ns, L, p0, len);
     const int64_t num_samples = file->header().num_samples;
-
-    const int threads = workerThreads(kTTestMaxThreads);
-    std::vector<std::vector<std::shared_ptr<ITransform>>> pls(static_cast<size_t>(threads));
-    for (auto& pl : pls)
-        for (const auto& t : pipeline) pl.push_back(t->clone());
-    std::vector<std::vector<float>> bufs(static_cast<size_t>(threads));
-    const int64_t n = static_cast<int64_t>(traces.size());
-    if (row_ok) row_ok->assign(static_cast<size_t>(n), RowStatus::Ok);
-    const int64_t batch = std::max<int64_t>(threads * 8, 64);
-    for (int64_t b0 = 0; b0 < n; b0 += batch) {
-        const int64_t b1 = std::min(n, b0 + batch);
-        #pragma omp parallel for schedule(dynamic) num_threads(threads)
-        for (int64_t k = b0; k < b1; k++) {
-#ifdef _OPENMP
-            const size_t tid = static_cast<size_t>(omp_get_thread_num());
-#else
-            const size_t tid = 0;
-#endif
-            float* row = out + k * len;
-            int64_t n_out = 0;
-            const TraceLoad ld = loadProcessedTrace(file, pls[tid], first_trace + traces[static_cast<size_t>(k)],
-                                                    first_sample + rs, re - rs, shifts, first_trace,
-                                                    0, num_samples, bufs[tid], n_out);
-            const float* src = bufs[tid].data();
-            for (int64_t i = 0; i < len; i++)
-                row[i] = (ld == TraceLoad::Ok && m + i < n_out) ? src[m + i] : 0.0f;
-            if (row_ok) {
-                RowStatus st = ld == TraceLoad::Discarded ? RowStatus::Discarded
-                             : ld == TraceLoad::Skipped ? RowStatus::ReadFailed : RowStatus::Ok;
-                if (st == RowStatus::Ok) {
-                    const int32_t ti = first_trace + traces[static_cast<size_t>(k)];
-                    const int64_t a = first_sample + rs + shiftOf(shifts, first_trace, ti).value_or(0);
-                    if (a < 0 || a + (re - rs) > num_samples || m + len > n_out) st = RowStatus::Edge;
-                }
-                (*row_ok)[static_cast<size_t>(k)] = st;
-            }
-        }
-        if (progress && !progress(b1)) return false;
+    std::vector<int32_t> file_traces(traces.size());
+    for (size_t k = 0; k < traces.size(); k++) file_traces[k] = first_trace + traces[k];
+    std::vector<TraceLoad> loads;
+    std::vector<uint8_t> short_rows;
+    if (!loadBlockRows(file, pipeline, file_traces, first_sample, span, len,
+                       ShiftedReads{shifts, first_trace, 0, num_samples}, out, progress,
+                       row_ok ? &loads : nullptr, row_ok ? &short_rows : nullptr))
+        return false;
+    if (!row_ok) return true;
+    row_ok->assign(traces.size(), RowStatus::Ok);
+    for (size_t k = 0; k < traces.size(); k++) {
+        RowStatus& st = (*row_ok)[k];
+        if (loads[k] == TraceLoad::Discarded) { st = RowStatus::Discarded; continue; }
+        if (loads[k] == TraceLoad::Skipped)   { st = RowStatus::ReadFailed; continue; }
+        // A shift that moved the read past the trace's ends padded it with zeros.
+        const int64_t a = first_sample + span.raw_start
+                        + shiftOf(shifts, first_trace, file_traces[k]).value_or(0);
+        if (short_rows[k] || a < 0 || a + span.raw_len > num_samples) st = RowStatus::Edge;
     }
     return true;
-}
-
-std::vector<int32_t> cpaTraces(int32_t n_traces, const std::vector<int32_t>& shifts) {
-    return keptTraces(shifts, 0, 0, n_traces);
 }
 
 bool evaluateCpaLeakages(TrsFile* file, int32_t first_trace, const std::vector<int32_t>& traces,
@@ -183,9 +149,7 @@ bool correlateCpa(TrsFile* file, int32_t first_trace, const std::vector<int32_t>
 {
     out = CpaResult{};
     const TrsHeader& h = file->header();
-    const int64_t raw_ns = (n_samples_req == 0)
-        ? (h.num_samples - first_sample)
-        : std::min<int64_t>(n_samples_req, h.num_samples - first_sample);
+    const int64_t raw_ns = rawWindowLength(h.num_samples, first_sample, n_samples_req);
     if (raw_ns <= 0) { error = "The sample range is empty."; return false; }
     const int64_t L = processedCountForRaw(pipeline, raw_ns);
     if (L <= 0) { error = "No samples after pipeline"; return false; }
@@ -220,14 +184,8 @@ bool correlateCpa(TrsFile* file, int32_t first_trace, const std::vector<int32_t>
     const int64_t raw_per_sample = (raw_ns + L - 1) / L;
     const int64_t per_sample = blockBytesPerSample(N, M, raw_per_sample);
     const int64_t block = std::clamp<int64_t>(block_bytes / per_sample, 1, L);
-    const int64_t n_blocks = (L + block - 1) / block;
-    if (n_blocks > 1 && pipelineRequiresWholeTrace(pipeline)) {
-        error = "The pipeline has a stage that needs whole traces, but " + std::to_string(N)
-              + " traces × " + std::to_string(L) + " samples don't fit in memory at once. Shorten "
-              "the range to at most " + std::to_string(block) + " samples (after the pipeline), or "
-              "remove that stage.";
-        return false;
-    }
+    int64_t n_blocks = 0;
+    if (!planSampleBlocks(pipeline, N, L, block, n_blocks, error)) return false;
 
     out.peak_r.assign(static_cast<size_t>(M), 0.0f);
     out.peak_sample.assign(static_cast<size_t>(M), 0);
@@ -322,7 +280,7 @@ bool computeCpa(TrsFile* file, int32_t first_trace, int32_t n_traces,
                 const LeakageFn& leakage_fn, CpaResult& out,
                 std::function<bool(int32_t, int32_t)> progress, std::string& error)
 {
-    const std::vector<int32_t> traces = cpaTraces(n_traces, shifts);
+    const std::vector<int32_t> traces = keptTraces(shifts, 0, 0, n_traces);
     if (traces.size() < 2) {
         out = CpaResult{};
         out.n_hypotheses = std::max(0, n_hypotheses);

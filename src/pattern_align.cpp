@@ -8,9 +8,6 @@
 #include <map>
 #include <sstream>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 int64_t rawStartForProcessedIndex(const std::vector<std::shared_ptr<ITransform>>& pipeline,
                                   int64_t p, int64_t max_raw)
@@ -152,11 +149,7 @@ bool alignPattern(TrsFile* file,
                 const int32_t c1 = std::min(num_traces, c0 + kChunk);
                 #pragma omp parallel for schedule(dynamic) num_threads(n_threads)
                 for (int32_t ti = c0; ti < c1; ti++) {
-#ifdef _OPENMP
-                    const size_t tid = static_cast<size_t>(omp_get_thread_num());
-#else
-                    const size_t tid = 0;
-#endif
+                    const size_t tid = static_cast<size_t>(workerIndex());
                     const int32_t sh = out.shifts[static_cast<size_t>(ti)];
                     if (sh == kAlignDiscardShift) continue;
                     float* w = bufs[tid].data();

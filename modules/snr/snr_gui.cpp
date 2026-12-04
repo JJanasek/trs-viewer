@@ -107,13 +107,9 @@ void runSnr(Workspace& ws) {
 
     const int64_t eff_first_sample = sp_s_first->value();
     const int64_t eff_n_samples    = sp_s_count->value();
-    const int64_t raw_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
+    const int64_t raw_ns = rawWindowLength(h.num_samples, eff_first_sample, eff_n_samples);
 
-    int64_t effective_samples = raw_ns;
-    for (const auto& t : src.pipeline)
-        effective_samples = t->transformedCount(effective_samples);
+    const int64_t effective_samples = processedCountForRaw(src.pipeline, raw_ns);
 
     // Memory warning: n_classes * 2 * effective_samples * sizeof(double)
     int64_t mem_bytes = static_cast<int64_t>(n_classes) * 2LL
@@ -144,16 +140,12 @@ void runSnr(Workspace& ws) {
             return computeSNR(job_file.get(), job_pipeline, first, count,
                                    eff_first_sample, raw_ns, effective_samples,
                                    byte_idx, use_hw, use_sbox, key_byte, n_classes,
-                                   [&ctx](int64_t done, int64_t total) {
-                                       ctx.setProgress(done, total);
-                                       return !ctx.cancelled();
-                                   },
+                                   ctx.progressFn(),
                                    out->snr, out->total, out->skipped, out->err, reads);
         },
         [=, &ws](bool ok) {
             if (!ok) {
-                if (!out->err.empty() && out->err != "Cancelled.")
-                    QMessageBox::critical(win, "SNR failed", QString::fromStdString(out->err));
+                reportJobError(win, "SNR failed", out->err);
                 return;
             }
             if (out->skipped > 0)
@@ -227,13 +219,9 @@ void runStaticSnr(Workspace& ws) {
     const int32_t count = sp_count->value();
     const int64_t eff_first_sample = sp_s_first->value();
     const int64_t eff_n_samples    = sp_s_count->value();
-    const int64_t raw_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
+    const int64_t raw_ns = rawWindowLength(h.num_samples, eff_first_sample, eff_n_samples);
 
-    int64_t effective_samples = raw_ns;
-    for (const auto& t : src.pipeline)
-        effective_samples = t->transformedCount(effective_samples);
+    const int64_t effective_samples = processedCountForRaw(src.pipeline, raw_ns);
 
     // Two sums per sample, the trace being read, and the curve shown.
     if (!confirmMemory(win, effective_samples * (2 * 8 + 3 * 4) + raw_ns * 4, "The static SNR"))
@@ -251,16 +239,12 @@ void runStaticSnr(Workspace& ws) {
         [=](JobContext& ctx) {
             return computeStaticSNR(job_file.get(), job_pipeline, first, count,
                                          eff_first_sample, raw_ns, effective_samples,
-                                         [&ctx](int64_t done, int64_t total) {
-                                             ctx.setProgress(done, total);
-                                             return !ctx.cancelled();
-                                         },
+                                         ctx.progressFn(),
                                          out->snr, out->total, out->err, reads);
         },
         [=, &ws](bool ok) {
             if (!ok) {
-                if (!out->err.empty() && out->err != "Cancelled.")
-                    QMessageBox::critical(win, "Static SNR", QString::fromStdString(out->err));
+                reportJobError(win, "Static SNR", out->err);
                 return;
             }
 

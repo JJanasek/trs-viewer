@@ -34,13 +34,7 @@ void TTestAccumulator::reset() {
 void TTestAccumulator::addTrace(int group, const float* samples, int32_t count) {
     if (group < 0 || group > 1) return;
     int32_t n = std::min(count, num_samples_);
-    double* s  = sum_[group].data();
-    double* s2 = sum2_[group].data();
-    for (int32_t i = 0; i < n; i++) {
-        double v = static_cast<double>(samples[i]);
-        s[i]  += v;
-        s2[i] += v * v;
-    }
+    addMoments(sum_[group].data(), sum2_[group].data(), samples, n);
     N_[group]++;
 }
 
@@ -69,14 +63,7 @@ void TTestAccumulator::addTraces(const int* groups, const float* const* bufs,
                 const int g = groups[k];
                 if (g < 0 || g > 1) continue;
                 const int32_t end = std::min({b_end, counts[k], num_samples_});
-                const float* x = bufs[k];
-                double* s  = sum_[g].data();
-                double* s2 = sum2_[g].data();
-                for (int32_t i = b; i < end; i++) {
-                    const double v = static_cast<double>(x[i]);
-                    s[i]  += v;
-                    s2[i] += v * v;
-                }
+                if (end > b) addMoments(sum_[g].data() + b, sum2_[g].data() + b, bufs[k] + b, end - b);
             }
         }
     }
@@ -100,13 +87,7 @@ void TTestAccumulator::addGenerated(const int* groups, int n, int threads,
                 const int g = groups[k];
                 if (g < 0 || g > 1) continue;
                 gen(k, lo, hi, y.data());
-                double* s  = sum_[g].data() + lo;
-                double* s2 = sum2_[g].data() + lo;
-                for (int32_t i = 0; i < hi - lo; i++) {
-                    const double v = static_cast<double>(y[static_cast<size_t>(i)]);
-                    s[i]  += v;
-                    s2[i] += v * v;
-                }
+                addMoments(sum_[g].data() + lo, sum2_[g].data() + lo, y.data(), hi - lo);
             }
         }
     }

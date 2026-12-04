@@ -67,6 +67,21 @@ static std::vector<KeptTrace> keptWithShifts(const std::vector<int32_t>& shifts,
     return kept;
 }
 
+// False (error set) when an estimated peak of mb MB is more than 80 % of the
+// memory available now (4 GB where that is unknown).
+static bool fitsInMemory(double mb, const std::string& what, const char* advice, std::string& error) {
+    const int64_t avail_b = memoryAvailableBytes();
+    const double avail = avail_b > 0 ? static_cast<double>(avail_b) / (1024.0 * 1024.0) : -1.0;
+    const double limit = avail > 0 ? avail * 0.80 : 4096.0;
+    if (mb <= limit) return true;
+    error = what + " " + std::to_string(static_cast<int64_t>(mb)) + " MB exceeds "
+          + (avail > 0 ? std::to_string(static_cast<int64_t>(limit)) + " MB (80% of "
+                         + std::to_string(static_cast<int64_t>(avail)) + " MB available)"
+                       : std::string("the 4 GB limit"))
+          + ". " + advice;
+    return false;
+}
+
 // One trace's window [first_sample, first_sample + num_samples), moved by
 // its shift, through the pipeline in work (peak-sized), then every
 // stride-th sample into out[0, M_out). False (with error set) when the read fails.
@@ -111,16 +126,13 @@ bool computeXCorr(
         num_traces = h.num_traces - first_trace;
     if (num_traces < 2) { error = "Need at least 2 traces."; return false; }
 
-    if (num_samples <= 0 || first_sample + num_samples > h.num_samples)
-        num_samples = h.num_samples - first_sample;
+    num_samples = rawWindowLength(h.num_samples, first_sample, num_samples);
     if (num_samples <= 0) { error = "No samples in range."; return false; }
 
     if (stride < 1) stride = 1;
 
     // Effective sample count after pipeline transforms
-    int64_t effective_n = num_samples;
-    for (const auto& t : pipeline)
-        effective_n = t->transformedCount(effective_n);
+    const int64_t effective_n = processedCountForRaw(pipeline, num_samples);
     if (effective_n <= 0) { error = "Pipeline produces 0 samples."; return false; }
 
     const int32_t M = static_cast<int32_t>((effective_n + stride - 1) / stride);
@@ -154,20 +166,9 @@ bool computeXCorr(
                             + static_cast<double>(M)*M*4;   // output floats
             peak_mb = std::max({phase_G, phase_AV, phase_C}) / (1024.0 * 1024.0);
         }
-        // Use 80% of actual available memory as limit; fall back to 4 GB on unknown platforms.
-        const int64_t avail_b = memoryAvailableBytes();
-        const double avail = avail_b > 0 ? static_cast<double>(avail_b) / (1024.0 * 1024.0) : -1.0;
-        double limit = (avail > 0) ? avail * 0.80 : 4096.0;
-        if (peak_mb > limit) {
-            int peak_i  = static_cast<int>(peak_mb);
-            int avail_i = (avail > 0) ? static_cast<int>(avail) : -1;
-            error = "Estimated peak memory " + std::to_string(peak_i) + " MB exceeds "
-                  + (avail_i > 0 ? std::to_string(static_cast<int>(limit)) + " MB (80% of "
-                                   + std::to_string(avail_i) + " MB available)"
-                                 : "4 GB limit")
-                  + ". Increase stride or reduce trace/sample count.";
+        if (!fitsInMemory(peak_mb, "Estimated peak memory",
+                           "Increase stride or reduce trace/sample count.", error))
             return false;
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -386,12 +387,8 @@ bool computeTwoWindowCorr(
     if (stride < 1) stride = 1;
 
     // Effective sample counts after pipeline
-    int64_t ref_eff    = ref_num_samples;
-    int64_t search_eff = search_num_samples;
-    for (const auto& t : pipeline) {
-        ref_eff    = t->transformedCount(ref_eff);
-        search_eff = t->transformedCount(search_eff);
-    }
+    const int64_t ref_eff    = processedCountForRaw(pipeline, ref_num_samples);
+    const int64_t search_eff = processedCountForRaw(pipeline, search_num_samples);
     if (ref_eff <= 0 || search_eff <= 0) {
         error = "Pipeline produces 0 samples."; return false;
     }
@@ -413,11 +410,8 @@ bool computeTwoWindowCorr(
                        + static_cast<double>(M_search) * n * 4.0
                        + 512.0 * std::max(M_ref, M_search) * 8.0
                        + static_cast<double>(M_search) * M_ref * 8.0) / (1024.0 * 1024.0);
-        if (mem_mb > 4096.0) {
-            error = "Estimated memory " + std::to_string(static_cast<int>(mem_mb))
-                  + " MB exceeds 4 GB. Reduce ranges or increase stride.";
+        if (!fitsInMemory(mem_mb, "Estimated memory", "Reduce ranges or increase stride.", error))
             return false;
-        }
     }
 
     // Per-trace work buffers (sized to max of raw and pipeline-expanded counts)
@@ -536,17 +530,12 @@ bool computeTemplateMatch(
     template_num_samples  = std::min(template_num_samples, h.num_samples - template_first_sample);
     if (template_num_samples < 2) { error = "Template region too short (need >= 2 samples)."; return false; }
 
-    if (search_num_samples <= 0 || search_first_sample + search_num_samples > h.num_samples)
-        search_num_samples = h.num_samples - search_first_sample;
+    search_num_samples = rawWindowLength(h.num_samples, search_first_sample, search_num_samples);
     if (search_num_samples <= 0) { error = "Search region is empty or outside trace bounds."; return false; }
 
     // Effective lengths after pipeline
-    int64_t template_eff = template_num_samples;
-    int64_t search_eff   = search_num_samples;
-    for (const auto& t : pipeline) {
-        template_eff = t->transformedCount(template_eff);
-        search_eff   = t->transformedCount(search_eff);
-    }
+    const int64_t template_eff = processedCountForRaw(pipeline, template_num_samples);
+    const int64_t search_eff   = processedCountForRaw(pipeline, search_num_samples);
     if (template_eff < 2 || search_eff < 2) { error = "Pipeline produces too few samples."; return false; }
     if (template_eff > search_eff) { error = "Template is longer than the search window."; return false; }
 
@@ -563,11 +552,9 @@ bool computeTemplateMatch(
     {
         double mem_mb = (static_cast<double>(n) * static_cast<double>(n_lags) * 4.0)
                        / (1024.0 * 1024.0);
-        if (mem_mb > 4096.0) {
-            error = "Estimated output matrix " + std::to_string(static_cast<int>(mem_mb))
-                  + " MB exceeds 4 GB. Increase lag stride or reduce ranges.";
+        if (!fitsInMemory(mem_mb, "Estimated output matrix",
+                           "Increase lag stride or reduce ranges.", error))
             return false;
-        }
     }
 
     // ---- Build the normalised (mean-centred) template ----

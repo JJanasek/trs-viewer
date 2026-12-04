@@ -1,4 +1,5 @@
 #include "snr.h"
+#include "ttest.h"
 #include <functional>
 #include <algorithm>
 #include <cmath>
@@ -15,13 +16,7 @@ SNRAccumulator::SNRAccumulator(int32_t num_samples, int32_t num_classes)
 void SNRAccumulator::addTrace(int32_t k, const float* samples, int32_t count) {
     if (k < 0 || k >= num_classes_) return;
     int32_t n = std::min(count, num_samples_);
-    double* s  = sum_[k].data();
-    double* s2 = sum2_[k].data();
-    for (int32_t i = 0; i < n; i++) {
-        double v = static_cast<double>(samples[i]);
-        s[i]  += v;
-        s2[i] += v * v;
-    }
+    addMoments(sum_[k].data(), sum2_[k].data(), samples, n);
     N_[k]++;
 }
 
@@ -214,11 +209,7 @@ bool computeStaticSNR(TrsFile* file,
     if (!forEachTrace(file, pipeline, first, count, eff_first_sample, raw_ns, effective_samples, progress,
                       reads, nullptr,
                       [&](int32_t, const float* x) {
-                          for (size_t s = 0; s < ns; s++) {
-                              const double v = x[s];
-                              sum[s]  += v;
-                              sum2[s] += v * v;
-                          }
+                          addMoments(sum.data(), sum2.data(), x, static_cast<int64_t>(ns));
                           N++;
                       },
                       skipped, err))

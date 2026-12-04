@@ -311,7 +311,10 @@ Rules for an analysis:
 - **The work function touches no widgets and no `Workspace`.** Capture the
   `TraceSource` by value: its file is kept alive by the job, and its pipeline
   is the job's own copy.
-- **Poll `ctx.cancelled()`** and report `ctx.setProgress(done, total)`.
+- **Poll `ctx.cancelled()`** and report `ctx.setProgress(done, total)`. A
+  core function that takes a `progress(done, total)` callback gets
+  `ctx.progressFn()`, which does both; when the job is done,
+  `reportJobError(window, title, err)` shows its error (not a cancel).
 - **Read the traces with `readInParallel()`** (`inc/trace_window.h`): the
   reads and the pipeline run on several threads, each with its own copy of
   the pipeline (`pipelinePerThread()`), and your accumulation gets the traces
@@ -319,6 +322,13 @@ Rules for an analysis:
   a plain loop. `loadProcessedTrace()` does one trace's read, shift and
   pipeline. SNR (`src/snr.cpp`) and the FFT spectrum show the pattern; heavy
   per-trace work (an FFT, an STFT) belongs in the parallel part too.
+- **A window too long to hold for every trace** is done a block of samples
+  at a time: `planSampleBlocks()`, `blockSpan()` and `loadBlockRows()`
+  (`inc/trace_window.h`), as CPA and the bit scan do. A parallel loop of your
+  own picks its per-thread buffer with `workerIndex()` (`inc/processing.h`).
+- **Dialog rows:** `addRangeFields()`, or `addTraceRangeFields()` and
+  `addSampleRangeFields()` for separate groups (`inc/gui_common.h`); the
+  window they give is `rawWindowLength()` raw samples (0 means to the end).
 - **Call `activeTraces()` again after a dialog** (once `returnToFile`
   succeeded): the user may have edited the pipeline meanwhile.
 - `order` places the entry in the menu: the t-test is 10, Leakage vs Frequency 50, Average

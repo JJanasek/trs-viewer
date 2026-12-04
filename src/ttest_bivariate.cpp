@@ -1,6 +1,7 @@
 #include "ttest_bivariate.h"
 #include "align.h"
 #include "ttest.h"
+#include "trace_window.h"
 #include "ttest_run.h"
 
 #include <QStringList>
@@ -8,9 +9,6 @@
 #include <algorithm>
 #include <cmath>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace {
 
@@ -115,9 +113,7 @@ bool centredProductPasses(TrsFile* file, const std::vector<std::shared_ptr<ITran
     // ---- Pass 2 ----
     const int n_threads = workerThreads(kTTestMaxThreads);
     n_threads_out = n_threads;
-    std::vector<std::vector<std::shared_ptr<ITransform>>> thread_pipelines(static_cast<size_t>(n_threads));
-    for (auto& tp : thread_pipelines)
-        for (const auto& t : pipeline) tp.push_back(t->clone());
+    auto thread_pipelines = pipelinePerThread(pipeline, n_threads);
     const size_t buf_raw = static_cast<size_t>(std::max({a.raw_len, rows, sym ? 0 : b.raw_len, sym ? 0 : cols}));
     std::vector<std::vector<float>> thread_raw(static_cast<size_t>(n_threads), std::vector<float>(buf_raw));
     std::vector<int32_t> thread_skipped(static_cast<size_t>(n_threads), 0);
@@ -148,11 +144,7 @@ bool centredProductPasses(TrsFile* file, const std::vector<std::shared_ptr<ITran
         const int m = std::min<int32_t>(batch, trace_count - chunk);
         #pragma omp parallel for schedule(dynamic) num_threads(n_threads)
         for (int k = 0; k < m; k++) {
-#ifdef _OPENMP
-            const size_t tid = static_cast<size_t>(omp_get_thread_num());
-#else
-            const size_t tid = 0;
-#endif
+            const size_t tid = static_cast<size_t>(workerIndex());
             batch_group[static_cast<size_t>(k)] = -1;
             const int32_t src = first_trace + chunk + k;
             const int in_group = groups.groupOf(file->readData(src));

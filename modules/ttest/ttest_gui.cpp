@@ -460,8 +460,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             return;
         }
         const int64_t start = sp_s_first->value();
-        const int64_t range = sp_s_count->value() == 0 ? h.num_samples - start
-                                                       : std::min<int64_t>(sp_s_count->value(), h.num_samples - start);
+        const int64_t range = rawWindowLength(h.num_samples, start, sp_s_count->value());
         const int64_t len = sp_mv_len->value(), step = sp_mv_step->value();
         const int64_t count = range >= len ? (range - len) / step + 1 : 0;
         const int64_t plen = processedCountForRaw(at_open.pipeline, len);
@@ -689,12 +688,11 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                 if (base + i >= 0 && base + i < static_cast<int64_t>(all_shifts.size()))
                     shifts[static_cast<size_t>(i)] = all_shifts[static_cast<size_t>(base + i)];
         }
-        const std::vector<int32_t> traces = cpaTraces(count, shifts);
+        const std::vector<int32_t> traces = keptTraces(shifts, 0, 0, count);
         const int64_t first_sample = sp_s_first->value();
         const int64_t n_samples = sp_s_count->value();
         const auto job_pipeline = clonePipeline(at_run.pipeline);
-        const int64_t raw_ns = n_samples == 0 ? h.num_samples - first_sample
-                                              : std::min<int64_t>(n_samples, h.num_samples - first_sample);
+        const int64_t raw_ns = rawWindowLength(h.num_samples, first_sample, n_samples);
         const int32_t first_byte = picker->scanFirstByte(), n_bytes = picker->scanBytes();
         const int64_t n_bits = int64_t(n_bytes) * 8;
         const int64_t ns_out = processedCountForRaw(job_pipeline, raw_ns);
@@ -718,15 +716,11 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             [=](JobContext& ctx) {
                 return computeBitScan(job_file.get(), first, traces, first_sample, n_samples, shifts, job_pipeline,
                                       first_byte, n_bytes, keep_curves, *out->r,
-                                      [&ctx](int64_t done, int64_t total) {
-                                          ctx.setProgress(done, total);
-                                          return !ctx.cancelled();
-                                      }, out->err);
+                                      ctx.progressFn(), out->err);
             },
             [=](bool ok) {
                 if (!ok) {
-                    if (!out->err.empty() && out->err != "Cancelled.")
-                        QMessageBox::critical(win, "T-test failed", QString::fromStdString(out->err));
+                    reportJobError(win, "T-test failed", out->err);
                     return;
                 }
                 showBitScanResult(*wsp, out->r, label, first_sample, fname);
@@ -809,10 +803,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                 if (per_window)
                     return computeWindowDcor(job_file.get(), job_pipeline, first, count, ranges, group_by,
                                              read_lo, read_hi, sanity, standardize,
-                                             [&ctx](int64_t done, int64_t total) {
-                                                 ctx.setProgress(done, total);
-                                                 return !ctx.cancelled();
-                                             },
+                                             ctx.progressFn(),
                                              out->windows, out->warn, out->err);
                 out->curves.resize(ranges.size());
                 for (size_t k = 0; k < ranges.size(); k++) {
@@ -836,8 +827,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             },
             [=](bool ok) {
                 if (!ok) {
-                    if (!out->err.isEmpty() && out->err != "Cancelled.")
-                        QMessageBox::critical(win, "T-test failed", out->err);
+                    reportJobError(win, "T-test failed", out->err);
                     return;
                 }
                 if (!out->warn.isEmpty()) QMessageBox::warning(win, "T-test", out->warn);
@@ -974,18 +964,14 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             auto lout = std::make_shared<LagOut>();
             wsp->submitJob(QString("Bivariate t-test — %1, %2 offsets of %3").arg(wa.name).arg(lags.size()).arg(fname),
                 [=](JobContext& ctx) {
-                    auto prog = [&](int64_t done, int64_t total) {
-                        ctx.setProgress(done, total);
-                        return !ctx.cancelled();
-                    };
+                    const auto prog = ctx.progressFn();
                     return computeLagTTest(job_file.get(), job_pipeline, first, count, group_by,
                                            wa, lags, read_lo, read_hi, sanity, abs_value, prog,
                                            lout->r, lout->warn, lout->err);
                 },
                 [=](bool ok) {
                     if (!ok) {
-                        if (!lout->err.isEmpty() && lout->err != "Cancelled.")
-                            QMessageBox::critical(win, "T-test failed", lout->err);
+                        reportJobError(win, "T-test failed", lout->err);
                         return;
                     }
                     if (!lout->warn.isEmpty()) QMessageBox::warning(win, "T-test", lout->warn);
@@ -996,18 +982,14 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
 
         wsp->submitJob(QString("Bivariate t-test — %1 × %2 of %3").arg(wa.name, wb.name, fname),
             [=](JobContext& ctx) {
-                auto prog = [&](int64_t done, int64_t total) {
-                    ctx.setProgress(done, total);
-                    return !ctx.cancelled();
-                };
+                const auto prog = ctx.progressFn();
                 return computeBivariateTTest(job_file.get(), job_pipeline, first, count, group_by,
                                              wa, wb, read_lo, read_hi, sanity, abs_value, prog,
                                              out->r, out->warn, out->err);
             },
             [=](bool ok) {
                 if (!ok) {
-                    if (!out->err.isEmpty() && out->err != "Cancelled.")
-                        QMessageBox::critical(win, "T-test failed", out->err);
+                    reportJobError(win, "T-test failed", out->err);
                     return;
                 }
                 if (!out->warn.isEmpty()) QMessageBox::warning(win, "T-test", out->warn);
@@ -1090,8 +1072,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             },
             [=](bool ok) {
                 if (!ok) {
-                    if (!out->err.isEmpty() && out->err != "Cancelled.")
-                        QMessageBox::critical(win, "T-test failed", out->err);
+                    reportJobError(win, "T-test failed", out->err);
                     return;
                 }
                 if (!out->warn.isEmpty()) QMessageBox::warning(win, "T-test", out->warn.join('\n'));
@@ -1144,9 +1125,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
     std::shared_ptr<TrsFile> job_file = at_run.file;
     std::vector<std::shared_ptr<ITransform>> job_pipeline = clonePipeline(at_run.pipeline);
 
-    const int64_t prompt_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
+    const int64_t prompt_ns = rawWindowLength(h.num_samples, eff_first_sample, eff_n_samples);
     const bool want_live = chk_live->isChecked();
     // Live snapshots are computed straight from the run's accumulator, so a
     // live run needs no extra memory.
@@ -1205,10 +1184,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
                                 eff_first, eff_count, eff_first_sample, eff_n_samples,
                                 group_by, reads.shifts, reads.shifts_first_trace,
                                 reads.read_lo, reads.read_hi, abs_value, topt,
-                                [&ctx](int64_t done, int64_t total) {
-                                    ctx.setProgress(done, total);
-                                    return !ctx.cancelled();
-                                },
+                                ctx.progressFn(),
                                 out->acc, out->tstat, out->n0, out->n1,
                                 out->warn, out->err, live.get(),
                                 show_first ? &out->tstat1 : nullptr);
@@ -1216,8 +1192,7 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         [=](bool ok) {
             if (view) finishLiveTTestView(*view, ok, ok ? QString() : out->err);
             if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(win, "T-test failed", out->err);
+                reportJobError(win, "T-test failed", out->err);
                 return;
             }
             // Stopping early is the user's own choice and already shown in

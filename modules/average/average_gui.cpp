@@ -120,8 +120,7 @@ void runAverage(Workspace& ws) {
     const QString fname = src.name;
     {
         // Reading as the t-test does, the per-group sums, and the curves shown.
-        const int64_t raw_ns = s_count == 0 ? h.num_samples - s_first
-                                            : std::min<int64_t>(s_count, h.num_samples - s_first);
+        const int64_t raw_ns = rawWindowLength(h.num_samples, s_first, s_count);
         int64_t eff = raw_ns;
         for (const auto& t : job_pipeline) eff = t->transformedCount(eff);
         const int64_t per_group = eff * (2 * 8 + 6 * 4);
@@ -139,17 +138,13 @@ void runAverage(Workspace& ws) {
             return computeMeanTraces(job_file.get(), job_pipeline, first, count, s_first, s_count,
                                      group_by, reads.shifts, reads.shifts_first_trace,
                                      reads.read_lo, reads.read_hi,
-                                     [&ctx](int64_t done, int64_t total) {
-                                         ctx.setProgress(done, total);
-                                         return !ctx.cancelled();
-                                     },
+                                     ctx.progressFn(),
                                      out->r, out->warn, out->err);
         },
         [=, &ws](bool ok) {
             PlotWidget* tab = nullptr;   // the result tab being filled
             if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(win, "Average failed", out->err);
+                reportJobError(win, "Average failed", out->err);
                 return;
             }
             if (!out->warn.isEmpty()) QMessageBox::warning(win, "Average Trace", out->warn);

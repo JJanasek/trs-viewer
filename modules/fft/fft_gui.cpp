@@ -526,12 +526,8 @@ void runFft(Workspace& ws) {
         const bool show_env = !info->of_mean && chk_envelope->isChecked();
         const bool pad_pow2 = chk_pad->isChecked();
 
-        info->raw_ns = (eff_n_samples == 0)
-            ? (h.num_samples - info->s_first)
-            : std::min<int64_t>(eff_n_samples, h.num_samples - info->s_first);
-        int64_t effective_samples = info->raw_ns;
-        for (const auto& t : info->pipeline)
-            effective_samples = t->transformedCount(effective_samples);
+        info->raw_ns = rawWindowLength(h.num_samples, info->s_first, eff_n_samples);
+        const int64_t effective_samples = processedCountForRaw(info->pipeline, info->raw_ns);
         if (effective_samples < 2) {
             QMessageBox::critical(cfg, "FFT", "Too few samples after pipeline.");
             return;
@@ -593,10 +589,7 @@ void runFft(Workspace& ws) {
                     if (!computeMeanTraces(info->file.get(), info->pipeline, info->first, info->count,
                                            info->s_first, info->raw_ns, -1, info->shifts, info->shifts_first,
                                            info->read_lo, info->read_hi,
-                                           [&ctx](int64_t done, int64_t total) {
-                                               ctx.setProgress(done, total);
-                                               return !ctx.cancelled();
-                                           },
+                                           ctx.progressFn(),
                                            r, out->warn, out->err))
                         return false;
                     if (r.n[0] == 0 || static_cast<int64_t>(r.mean[0].size()) < 2) {
@@ -615,8 +608,7 @@ void runFft(Workspace& ws) {
                 },
                 [=](bool ok) {
                     if (!ok) {
-                        if (!out->err.isEmpty() && out->err != "Cancelled.")
-                            QMessageBox::critical(win, "FFT failed", out->err);
+                        reportJobError(win, "FFT failed", out->err);
                         return;
                     }
                     if (!out->warn.isEmpty()) QMessageBox::warning(win, "FFT", out->warn);

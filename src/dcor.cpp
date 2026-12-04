@@ -1,13 +1,11 @@
 #include "dcor.h"
+#include "processing.h"
 
 #include <Eigen/Dense>
 
 #include <algorithm>
 #include <cmath>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 double dcorSquared(const DistanceSums& s) {
     const double n0 = static_cast<double>(s.n0), n1 = static_cast<double>(s.n1);
@@ -155,11 +153,7 @@ DistanceSums distanceSumsRows(float* x, int64_t n, int64_t p, const uint8_t* g, 
     std::vector<double> part(static_cast<size_t>(threads) * 3, 0.0);   // within0, within1, cross
     #pragma omp parallel num_threads(threads)
     {
-#ifdef _OPENMP
-        const int tid = omp_get_thread_num();
-#else
-        const int tid = 0;
-#endif
+        const int tid = workerIndex();
         std::vector<double>& row = rows[static_cast<size_t>(tid)];
         row.assign(static_cast<size_t>(n), 0.0);
         double w[3] = {0, 0, 0};

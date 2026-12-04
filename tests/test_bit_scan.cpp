@@ -44,7 +44,7 @@ struct Fixture {
     }
 };
 
-std::vector<int32_t> allTraces() { return cpaTraces(kN, {}); }
+std::vector<int32_t> allTraces() { return keptTraces({}, 0, 0, kN); }
 
 bool scan(Fixture& f, BitScanResult& r, bool curves = true, int64_t block_bytes = kBitScanBlockBytes) {
     std::string err;
@@ -132,7 +132,7 @@ TEST(BitScan, DiscardedTracesAndARangeAreRespected) {
     for (int t = 0; t < 100; t++) shifts[static_cast<size_t>(t)] = kAlignDiscardShift;
     BitScanResult r;
     std::string err;
-    ASSERT_TRUE(computeBitScan(&f.file, 0, cpaTraces(kN, shifts), 10, 20, shifts, {}, 1, 1, true, r, {}, err)) << err;
+    ASSERT_TRUE(computeBitScan(&f.file, 0, keptTraces(shifts, 0, 0, kN), 10, 20, shifts, {}, 1, 1, true, r, {}, err)) << err;
     EXPECT_EQ(r.n_traces, 400);
     EXPECT_EQ(r.n_samples, 20);
     EXPECT_EQ(r.n_bits, 8);

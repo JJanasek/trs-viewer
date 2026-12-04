@@ -37,9 +37,7 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
         error = "Those data bytes are outside the file's per-trace data.";
         return false;
     }
-    const int64_t raw_ns = n_samples_req == 0
-        ? h.num_samples - first_sample
-        : std::min<int64_t>(n_samples_req, h.num_samples - first_sample);
+    const int64_t raw_ns = rawWindowLength(h.num_samples, first_sample, n_samples_req);
     if (raw_ns <= 0) { error = "The sample range is empty."; return false; }
     const int64_t L = processedCountForRaw(pipeline, raw_ns);
     if (L <= 0) { error = "No samples after pipeline"; return false; }
@@ -49,14 +47,8 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
 
     const int64_t block = std::clamp<int64_t>(
         block_bytes / blockBytesPerSample(N, (raw_ns + L - 1) / L), 1, L);
-    const int64_t n_blocks = (L + block - 1) / block;
-    if (n_blocks > 1 && pipelineRequiresWholeTrace(pipeline)) {
-        error = "The pipeline has a stage that needs whole traces, but " + std::to_string(N)
-              + " traces × " + std::to_string(L) + " samples don't fit in memory at once. Shorten "
-              "the range to at most " + std::to_string(block) + " samples (after the pipeline), or "
-              "remove that stage.";
-        return false;
-    }
+    int64_t n_blocks = 0;
+    if (!planSampleBlocks(pipeline, N, L, block, n_blocks, error)) return false;
 
     // Which traces are in each bit's group 1.
     std::vector<std::vector<int32_t>> members(static_cast<size_t>(M));
@@ -103,12 +95,7 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
         sum_all.assign(static_cast<size_t>(len), 0.0);
         sq_all.assign(static_cast<size_t>(len), 0.0);
         for (int64_t i = 0; i < N; i++) {
-            const float* r = x.data() + i * len;
-            for (int64_t s = 0; s < len; s++) {
-                const double v = r[s];
-                sum_all[static_cast<size_t>(s)] += v;
-                sq_all[static_cast<size_t>(s)]  += v * v;
-            }
+            addMoments(sum_all.data(), sq_all.data(), x.data() + i * len, len);
         }
         for (int64_t b0 = 0; b0 < M; b0 += bit_batch) {
             const int64_t b1 = std::min(M, b0 + bit_batch);
@@ -123,12 +110,7 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
                     std::fill(sum1.begin(), sum1.end(), 0.0);
                     std::fill(sq1.begin(), sq1.end(), 0.0);
                     for (int32_t i : members[static_cast<size_t>(k)]) {
-                        const float* r = x.data() + static_cast<int64_t>(i) * len;
-                        for (int64_t s = 0; s < len; s++) {
-                            const double v = r[s];
-                            sum1[static_cast<size_t>(s)] += v;
-                            sq1[static_cast<size_t>(s)]  += v * v;
-                        }
+                        addMoments(sum1.data(), sq1.data(), x.data() + static_cast<int64_t>(i) * len, len);
                     }
                     float* curve = keep_curves ? out.t.data() + k * L + p0 : nullptr;
                     float& peak = out.peak_t[static_cast<size_t>(k)];

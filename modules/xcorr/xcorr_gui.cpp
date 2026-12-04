@@ -85,20 +85,16 @@ void runXCorr(Workspace& ws) {
     // Trace range
     auto* grp_traces = new QGroupBox("Traces");
     auto* fl_traces  = new QFormLayout(grp_traces);
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(1, n_total); sp_count->setValue(n_total);
-    fl_traces->addRow("First trace:", sp_first);
-    fl_traces->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl_traces, sp_first, sp_count, n_total);
+    const auto trace_rows = addTraceRangeFields(fl_traces, n_total, 1);
+    QSpinBox* sp_first = trace_rows.first;
+    QSpinBox* sp_count = trace_rows.count;
 
     // Sample range
     auto* grp_samples = new QGroupBox("Samples");
     auto* fl_samples  = new QFormLayout(grp_samples);
-    auto* sp_s_first  = new QSpinBox; sp_s_first->setRange(0, std::max(0, n_samples - 1)); sp_s_first->setValue(0);
-    auto* sp_s_count  = new QSpinBox; sp_s_count->setRange(0, n_samples); sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-    fl_samples->addRow("First sample:", sp_s_first);
-    fl_samples->addRow("Count (0=all):", sp_s_count);
+    const auto sample_rows = addSampleRangeFields(fl_samples, n_samples);
+    QSpinBox* sp_s_first = sample_rows.first;
+    QSpinBox* sp_s_count = sample_rows.count;
 
     // Stride / downsampling
     auto* grp_ds   = new QGroupBox("Downsampling");
@@ -763,7 +759,7 @@ void runXCorr(Workspace& ws) {
     std::string err;
 
     if (is_template) {
-        int64_t ns = (num_samples_req == 0) ? (h.num_samples - first_sample) : num_samples_req;
+        const int64_t ns = rawWindowLength(h.num_samples, first_sample, num_samples_req);
         const int n_tmpl = static_cast<int>(template_specs.size());
         for (int ti = 0; ti < n_tmpl; ti++) {
             const auto& spec = template_specs[static_cast<size_t>(ti)];
@@ -823,7 +819,7 @@ void runXCorr(Workspace& ws) {
             int64_t ref_first = rawStartForProcessedIndex(pl, proc_ref_first, h.num_samples);
             int64_t ref_end    = rawCountForProcessedCount(pl, proc_ref_end,   h.num_samples);
             int64_t ref_count = std::max<int64_t>(1, ref_end - ref_first);
-            int64_t ns = (num_samples_req == 0) ? (h.num_samples - first_sample) : num_samples_req;
+            const int64_t ns = rawWindowLength(h.num_samples, first_sample, num_samples_req);
             ok = computeTwoWindowCorr(
                 dlg_file.get(), first_trace, num_traces,
                 ref_first, ref_count,

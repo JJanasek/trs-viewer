@@ -407,7 +407,7 @@ void PlotWidget::addTrace(TrsFile* file, int32_t trace_idx,
     te.trace_idx  = trace_idx;
     te.color      = color;
     te.label      = label.isEmpty() ? QString("Trace %1").arg(trace_idx) : label;
-    for (const auto& t : transforms_) te.transforms.push_back(t->clone());
+    te.transforms = clonePipeline(transforms_);
     traces_.push_back(std::move(te));
 
     if (file && total_samples_ == 0) {
@@ -427,7 +427,7 @@ void PlotWidget::addTrace(std::shared_ptr<std::vector<float>> data,
     te.label       = label.isEmpty() ? QString("T-statistic") : label;
     te.no_pipeline = no_pipeline;
     if (!no_pipeline)
-        for (const auto& t : transforms_) te.transforms.push_back(t->clone());
+        te.transforms = clonePipeline(transforms_);
     traces_.push_back(std::move(te));
 
     if (total_samples_ == 0 && !traces_.back().mem_data->empty()) {
@@ -472,8 +472,7 @@ void PlotWidget::setTransforms(const std::vector<std::shared_ptr<ITransform>>& t
     transforms_ = tx;
     for (auto& te : traces_) {
         if (te.no_pipeline) continue;   // pre-computed result — never reprocessed
-        te.transforms.clear();
-        for (const auto& t : tx) te.transforms.push_back(t->clone());
+        te.transforms = clonePipeline(tx);
         te.cache.valid = false;
     }
     update();

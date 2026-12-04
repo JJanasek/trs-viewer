@@ -6,9 +6,6 @@
 #include <chrono>
 #include <cmath>
 
-#ifdef _OPENMP
-#  include <omp.h>
-#endif
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -100,6 +97,28 @@ static int64_t argPeak(const float* buf, int64_t n, bool use_abs)
     return best;
 }
 
+// Checks the reference traces against the num_traces aligned and clamps them
+// and the reference sample window into the file; the window must keep at
+// least min_len samples.
+static bool checkReference(const TrsHeader& h, int32_t num_traces, int32_t ref_trace_offset,
+                           int32_t& ref_trace_count, int64_t& ref_first_sample,
+                           int64_t& ref_num_samples, int64_t min_len, std::string& error)
+{
+    if (ref_trace_offset < 0 || ref_trace_offset >= num_traces) {
+        error = "Reference trace offset out of range.";
+        return false;
+    }
+    ref_trace_count  = std::clamp(ref_trace_count, 1, num_traces - ref_trace_offset);
+    ref_first_sample = std::max<int64_t>(0, ref_first_sample);
+    ref_num_samples  = std::min(ref_num_samples, h.num_samples - ref_first_sample);
+    if (ref_num_samples < min_len) {
+        error = min_len > 1 ? "Reference region too short (need ≥ " + std::to_string(min_len) + " samples)."
+                            : "Reference region is empty or outside trace bounds.";
+        return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Peak alignment
 // ---------------------------------------------------------------------------
@@ -122,19 +141,9 @@ bool alignByPeak(
     out.shifts.assign(static_cast<size_t>(num_traces), 0);
 
     const TrsHeader& h = file->header();
-    if (ref_trace_offset < 0 || ref_trace_offset >= num_traces) {
-        error = "Reference trace offset out of range.";
+    if (!checkReference(h, num_traces, ref_trace_offset, ref_trace_count, ref_first_sample,
+                        ref_num_samples, 1, error))
         return false;
-    }
-    ref_trace_count = std::clamp(ref_trace_count, 1, num_traces - ref_trace_offset);
-
-    ref_first_sample = std::max<int64_t>(0, ref_first_sample);
-    ref_num_samples  = std::min(ref_num_samples,
-                                h.num_samples - ref_first_sample);
-    if (ref_num_samples <= 0) {
-        error = "Reference region is empty or outside trace bounds.";
-        return false;
-    }
 
     // Find peak in the reference template — a single trace, or the
     // elementwise average of ref_trace_count consecutive traces starting at
@@ -214,19 +223,9 @@ bool alignByXCorr(
     out.scores.assign(static_cast<size_t>(num_traces), 0.0f);
 
     const TrsHeader& h = file->header();
-    if (ref_trace_offset < 0 || ref_trace_offset >= num_traces) {
-        error = "Reference trace offset out of range.";
+    if (!checkReference(h, num_traces, ref_trace_offset, ref_trace_count, ref_first_sample,
+                        ref_num_samples, 2, error))
         return false;
-    }
-    ref_trace_count = std::clamp(ref_trace_count, 1, num_traces - ref_trace_offset);
-
-    ref_first_sample = std::max<int64_t>(0, ref_first_sample);
-    ref_num_samples  = std::min(ref_num_samples,
-                                h.num_samples - ref_first_sample);
-    if (ref_num_samples < 2) {
-        error = "Reference region too short (need ≥ 2 samples).";
-        return false;
-    }
 
     const int64_t M = ref_num_samples;
 
@@ -268,10 +267,7 @@ bool alignByXCorr(
     // instance (e.g. STFT, which caches its FFT plan) isn't safe to call
     // apply() on concurrently. Capped at 8 threads to keep memory bounded.
     const int n_threads = workerThreads(8);
-    std::vector<std::vector<std::shared_ptr<ITransform>>> thread_pipelines(
-        static_cast<size_t>(n_threads));
-    for (auto& tp : thread_pipelines)
-        for (const auto& t : pipeline) tp.push_back(t->clone());
+    auto thread_pipelines = pipelinePerThread(pipeline, n_threads);
 
     // Processed in batches so `progress` (which may touch a GUI, e.g. the
     // caller's QProgressDialog) is only ever invoked from this thread,
@@ -305,11 +301,7 @@ bool alignByXCorr(
                 continue;
             }
 
-#ifdef _OPENMP
-            auto& pipeline_local = thread_pipelines[static_cast<size_t>(omp_get_thread_num())];
-#else
-            auto& pipeline_local = thread_pipelines[0];
-#endif
+            auto& pipeline_local = thread_pipelines[static_cast<size_t>(workerIndex())];
             auto sbuf = loadProcessed(file, pipeline_local, first_trace + ti, sbuf_first, sbuf_len);
             const int64_t L_proc = static_cast<int64_t>(sbuf.size());
 

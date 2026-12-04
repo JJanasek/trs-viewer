@@ -43,6 +43,11 @@ public:
         total.store(total_now, std::memory_order_relaxed);
     }
 
+    // progress(done, total) for a core function: reports it, false once cancelled.
+    std::function<bool(int64_t, int64_t)> progressFn() {
+        return [this](int64_t d, int64_t t) { setProgress(d, t); return !cancelled(); };
+    }
+
     // How many threads this job should use for its own parallel loops.
     // Divided up between the jobs that were running when this one started,
     // so N concurrent jobs don't each spawn a full machine's worth of

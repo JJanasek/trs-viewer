@@ -318,6 +318,10 @@ private:
     // the pipeline was when alignment was applied. No-op for file-backed or
     // unaligned/result tabs.
     void rebakeAlignedView();
+    bool addAlignedTraces(PlotWidget* pw, TrsFile* file, const Pipeline& pipeline,
+                          const std::vector<int32_t>& shifts, int32_t first_tr,
+                          int64_t out_start, int64_t out_len, int64_t read_lo, int64_t read_hi,
+                          bool avg_pad, int max_traces, const QString& busy_text);
 
 
     // Build an aligned preview using the resolved shifts and source window.

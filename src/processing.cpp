@@ -3,17 +3,45 @@
 
 #include <cmath>
 #include <complex>
+#include <cstdarg>
 #include <cstdio>
 #include <stdexcept>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
+// printf into a std::string, for the stages' name()s.
+__attribute__((format(printf, 1, 2)))
+static std::string fmt(const char* f, ...) {
+    char buf[160];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof(buf), f, ap);
+    va_end(ap);
+    return buf;
+}
+
 int workerThreads(int cap) {
 #ifdef _OPENMP
     return std::clamp(omp_get_max_threads(), 1, std::max(1, cap));
 #else
     (void)cap;
+    return 1;
+#endif
+}
+
+int workerIndex() {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
+int workerCount() {
+#ifdef _OPENMP
+    return omp_get_num_threads();
+#else
     return 1;
 #endif
 }
@@ -40,9 +68,7 @@ int64_t NegateTransform::apply(float* buf, int64_t count, int64_t) {
 // OffsetTransform
 // ---------------------------------------------------------------------------
 std::string OffsetTransform::name() const {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "Offset (%+.4g)", offset_);
-    return buf;
+    return fmt("Offset (%+.4g)", offset_);
 }
 
 int64_t OffsetTransform::apply(float* buf, int64_t count, int64_t) {
@@ -55,9 +81,7 @@ int64_t OffsetTransform::apply(float* buf, int64_t count, int64_t) {
 // ScaleTransform
 // ---------------------------------------------------------------------------
 std::string ScaleTransform::name() const {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "Scale (×%.4g)", scale_);
-    return buf;
+    return fmt("Scale (×%.4g)", scale_);
 }
 
 int64_t ScaleTransform::apply(float* buf, int64_t count, int64_t) {
@@ -79,9 +103,7 @@ MovingAverageTransform::MovingAverageTransform(int window_size)
 }
 
 std::string MovingAverageTransform::name() const {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "Moving Average (w=%d)", window_size_);
-    return buf;
+    return fmt("Moving Average (w=%d)", window_size_);
 }
 
 void MovingAverageTransform::reset() {
@@ -125,9 +147,7 @@ int64_t MovingAverageTransform::apply(float* buf, int64_t count, int64_t) {
 // GaussianNoiseTransform
 // ---------------------------------------------------------------------------
 std::string GaussianNoiseTransform::name() const {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "Gaussian Noise (%.4g × trace std)", noise_std_);
-    return buf;
+    return fmt("Gaussian Noise (%.4g × trace std)", noise_std_);
 }
 
 int64_t GaussianNoiseTransform::apply(float* buf, int64_t count, int64_t) {
@@ -159,10 +179,8 @@ std::string BiquadFilterTransform::name() const {
     const char* t = type_ == FilterType::Lowpass  ? "Lowpass"  :
                     type_ == FilterType::Highpass ? "Highpass" :
                     type_ == FilterType::Bandpass ? "Bandpass" : "Notch";
-    char buf[96];
-    std::snprintf(buf, sizeof(buf), "%s Filter (fc=%.3f×Nyq, Q=%.2f)",
-                  t, static_cast<double>(cutoff_), static_cast<double>(q_));
-    return buf;
+    return fmt("%s Filter (fc=%.3f×Nyq, Q=%.2f)",
+               t, static_cast<double>(cutoff_), static_cast<double>(q_));
 }
 
 void BiquadFilterTransform::computeCoeffs() {
@@ -192,10 +210,8 @@ WindowResampleTransform::WindowResampleTransform(int window_size, float overlap)
 }
 
 std::string WindowResampleTransform::name() const {
-    char buf[80];
-    std::snprintf(buf, sizeof(buf), "Window Resample (w=%d, overlap=%.2f)",
-                 window_size_, static_cast<double>(overlap_));
-    return buf;
+    return fmt("Window Resample (w=%d, overlap=%.2f)",
+               window_size_, static_cast<double>(overlap_));
 }
 
 int WindowResampleTransform::hopSize() const {
@@ -262,9 +278,7 @@ StrideResampleTransform::StrideResampleTransform(int stride)
 {}
 
 std::string StrideResampleTransform::name() const {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "Stride Resample (s=%d)", stride_);
-    return buf;
+    return fmt("Stride Resample (s=%d)", stride_);
 }
 
 int64_t StrideResampleTransform::transformedCount(int64_t input_count) const {
@@ -422,11 +436,9 @@ std::vector<SpectralBand> harmonicComb(double f0_norm, double halfwidth_norm,
 // SpectralExciseTransform
 // ---------------------------------------------------------------------------
 std::string SpectralExciseTransform::name() const {
-    char buf[96];
-    std::snprintf(buf, sizeof(buf), "Spectral Excise (%zu band%s, %s phase)",
-                  bands_.size(), bands_.size() == 1 ? "" : "s",
-                  phase_ == PhaseMode::Preserve ? "keep" : "random");
-    return buf;
+    return fmt("Spectral Excise (%zu band%s, %s phase)",
+               bands_.size(), bands_.size() == 1 ? "" : "s",
+               phase_ == PhaseMode::Preserve ? "keep" : "random");
 }
 
 int64_t SpectralExciseTransform::apply(float* buf, int64_t count, int64_t) {
@@ -630,14 +642,9 @@ void applyBiquadCascadeZeroPhase(const std::vector<BiquadCoeffs>& sections,
 // ---------------------------------------------------------------------------
 void HarmonicNotchTransform::rebuild() {
     sections_.clear();
-    for (int k = 1, emitted = 0; emitted < n_harmonics_; ++k) {
-        if (odd_only_ && (k % 2) == 0) continue;
-        const double c = static_cast<double>(f0_) * static_cast<double>(k);
-        if (c >= 1.0) break;              // past Nyquist: nothing to notch
-        sections_.push_back(designBiquad(BiquadFilterTransform::FilterType::Notch, c,
+    for (const SpectralBand& b : harmonicComb(static_cast<double>(f0_), 0.0, n_harmonics_, odd_only_))
+        sections_.push_back(designBiquad(BiquadFilterTransform::FilterType::Notch, b.center,
                                           static_cast<double>(q_)));
-        ++emitted;
-    }
     z1_.assign(sections_.size(), 0.0);
     z2_.assign(sections_.size(), 0.0);
 }
@@ -648,13 +655,10 @@ void HarmonicNotchTransform::reset() {
 }
 
 std::string HarmonicNotchTransform::name() const {
-    char buf[128];
-    std::snprintf(buf, sizeof(buf),
-                  "Harmonic Notch (f0=%.4f×Nyq, %d%s, Q=%.1f, %s)",
-                  static_cast<double>(f0_), activeNotches(),
-                  odd_only_ ? " odd" : "", static_cast<double>(q_),
-                  zero_phase_ ? "zero-phase" : "causal");
-    return buf;
+    return fmt("Harmonic Notch (f0=%.4f×Nyq, %d%s, Q=%.1f, %s)",
+               static_cast<double>(f0_), activeNotches(),
+               odd_only_ ? " odd" : "", static_cast<double>(q_),
+               zero_phase_ ? "zero-phase" : "causal");
 }
 
 int64_t HarmonicNotchTransform::apply(float* buf, int64_t count, int64_t) {
@@ -681,13 +685,9 @@ int64_t HarmonicNotchTransform::apply(float* buf, int64_t count, int64_t) {
 // PeriodicSubtractTransform
 // ---------------------------------------------------------------------------
 std::string PeriodicSubtractTransform::name() const {
-    char buf[96];
-    if (period_ > 0.0)
-        std::snprintf(buf, sizeof(buf), "Periodic Subtract (T=%.3f samples)", period_);
-    else
-        std::snprintf(buf, sizeof(buf), "Periodic Subtract (auto T in [%lld, %lld])",
-                      static_cast<long long>(auto_min_), static_cast<long long>(auto_max_));
-    return buf;
+    if (period_ > 0.0) return fmt("Periodic Subtract (T=%.3f samples)", period_);
+    return fmt("Periodic Subtract (auto T in [%lld, %lld])",
+               static_cast<long long>(auto_min_), static_cast<long long>(auto_max_));
 }
 
 int64_t PeriodicSubtractTransform::apply(float* buf, int64_t count, int64_t) {
@@ -756,11 +756,9 @@ int64_t PeriodicSubtractTransform::apply(float* buf, int64_t count, int64_t) {
 // ComplexDemodulateTransform
 // ---------------------------------------------------------------------------
 std::string ComplexDemodulateTransform::name() const {
-    char buf[112];
-    std::snprintf(buf, sizeof(buf), "Demodulate (f=%.4f×Nyq, BW=±%.4f, %s)",
-                  static_cast<double>(center_), static_cast<double>(bandwidth_),
-                  output_ == Output::Envelope ? "envelope" : "baseband");
-    return buf;
+    return fmt("Demodulate (f=%.4f×Nyq, BW=±%.4f, %s)",
+               static_cast<double>(center_), static_cast<double>(bandwidth_),
+               output_ == Output::Envelope ? "envelope" : "baseband");
 }
 
 int64_t ComplexDemodulateTransform::apply(float* buf, int64_t count, int64_t) {

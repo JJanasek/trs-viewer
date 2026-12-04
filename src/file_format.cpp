@@ -57,7 +57,7 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
     const int32_t n_req = std::min(range.count, h.num_traces - range.first_trace);
     if (n_req <= 0) { err = "No traces to export."; return false; }
     const int64_t first_sample = range.first_sample;
-    const int64_t window = range.num_samples > 0 ? range.num_samples : h.num_samples - first_sample;
+    const int64_t window = rawWindowLength(h.num_samples, first_sample, range.num_samples);
     if (window <= 0) { err = "No samples to export."; return false; }
     int64_t read_lo = range.read_lo, read_hi = range.read_hi;
     if (read_hi <= read_lo) { read_lo = first_sample; read_hi = first_sample + window; }

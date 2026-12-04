@@ -689,3 +689,18 @@ TEST(TransformedCountConsistency, AllTransforms) {
         }
     }
 }
+
+TEST(RawWindowLength, ZeroMeansToTheEndOfTheTrace) {
+    EXPECT_EQ(rawWindowLength(1000, 200, 0), 800);
+    EXPECT_EQ(rawWindowLength(1000, 200, -5), 800);
+}
+
+TEST(RawWindowLength, ARequestIsCutAtTheTraceEnd) {
+    EXPECT_EQ(rawWindowLength(1000, 200, 300), 300);
+    EXPECT_EQ(rawWindowLength(1000, 900, 300), 100);
+}
+
+TEST(RawWindowLength, AStartPastTheEndIsEmpty) {
+    EXPECT_EQ(rawWindowLength(1000, 1000, 0), 0);
+    EXPECT_EQ(rawWindowLength(1000, 1200, 50), 0);
+}

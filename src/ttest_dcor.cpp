@@ -2,6 +2,7 @@
 #include "align.h"
 #include "dcor.h"
 #include "pattern_align.h"
+#include "trace_window.h"
 #include "ttest_run.h"
 
 #include <QStringList>
@@ -9,9 +10,6 @@
 #include <algorithm>
 #include <cmath>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace {
 
@@ -45,52 +43,19 @@ Classes classify(TrsFile* file, int32_t first, int32_t count, GroupBy groups,
     return c;
 }
 
-// Rows of `out` (len values each): processed samples [skip, skip + len) of
-// the raw range [raw_start, raw_start + raw_len) of each trace, through the
-// pipeline with the window's shifts; zeros where a trace runs short or fails
-// to read (counted in failed). progress(k) after every batch of traces;
-// false from it cancels.
+// The block's rows for `traces` through the pipeline with the window's
+// shifts (loadBlockRows); rows that fail to load are zeros, counted in failed.
 bool loadRows(TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
-              const std::vector<int32_t>& traces, const BivariateWindow& w,
-              int64_t raw_start, int64_t raw_len, int64_t read_lo, int64_t read_hi,
-              int64_t skip, int64_t len, float* out, int32_t& failed,
+              const std::vector<int32_t>& traces, const BivariateWindow& w, const BlockSpan& span,
+              int64_t len, int64_t read_lo, int64_t read_hi, float* out, int32_t& failed,
               const std::function<bool(int64_t)>& progress)
 {
-    const int threads = workerThreads(kTTestMaxThreads);
-    std::vector<std::vector<std::shared_ptr<ITransform>>> pls(static_cast<size_t>(threads));
-    for (auto& pl : pls)
-        for (const auto& t : pipeline) pl.push_back(t->clone());
-    std::vector<std::vector<float>> bufs(static_cast<size_t>(threads));
-    std::vector<int32_t> fails(static_cast<size_t>(threads), 0);
-    const int64_t n = static_cast<int64_t>(traces.size());
-    const int64_t batch = std::max<int64_t>(threads * 8, 64);
-    for (int64_t b0 = 0; b0 < n; b0 += batch) {
-        const int64_t b1 = std::min(n, b0 + batch);
-        #pragma omp parallel for schedule(dynamic) num_threads(threads)
-        for (int64_t k = b0; k < b1; k++) {
-#ifdef _OPENMP
-            const size_t tid = static_cast<size_t>(omp_get_thread_num());
-#else
-            const size_t tid = 0;
-#endif
-            float* row = out + k * len;
-            int64_t n_out = 0;
-            const TraceLoad ld = loadProcessedTrace(file, pls[tid], traces[static_cast<size_t>(k)],
-                                                    raw_start, raw_len, w.shifts, w.shifts_first_trace,
-                                                    read_lo, read_hi, bufs[tid], n_out);
-            if (ld != TraceLoad::Ok) {
-                fails[tid]++;
-                std::fill(row, row + len, 0.0f);
-                continue;
-            }
-            const float* src = bufs[tid].data();
-            for (int64_t i = 0; i < len; i++)
-                row[i] = skip + i < n_out ? src[skip + i] : 0.0f;
-        }
-        if (progress && !progress(b1)) return false;
-    }
-    failed = 0;
-    for (int32_t f : fails) failed += f;
+    std::vector<TraceLoad> loads;
+    if (!loadBlockRows(file, pipeline, traces, w.raw_start, span, len,
+                       ShiftedReads{w.shifts, w.shifts_first_trace, read_lo, read_hi}, out, progress, &loads))
+        return false;
+    failed = static_cast<int32_t>(std::count_if(loads.begin(), loads.end(),
+                                                [](TraceLoad l) { return l != TraceLoad::Ok; }));
     return true;
 }
 
@@ -130,18 +95,14 @@ bool computeDcorCurve(TrsFile* file,
 
     // Blocks of samples whose values for every trace fit the memory budget.
     const int64_t block = std::clamp<int64_t>(memory_bytes / (n * static_cast<int64_t>(sizeof(float))), 1, L);
-    const int64_t n_blocks = (L + block - 1) / block;
-    if (n_blocks > 1 && pipelineRequiresWholeTrace(pipeline)) {
-        err = QString("The pipeline has a stage that needs whole traces, but %1 traces × %2 samples "
-                      "don't fit in memory at once. Shorten the range to at most %3 samples (after "
-                      "the pipeline), or remove that stage.").arg(n).arg(L).arg(block);
+    int64_t n_blocks = 0;
+    std::string plan_err;
+    if (!planSampleBlocks(pipeline, n, L, block, n_blocks, plan_err)) {
+        err = QString::fromStdString(plan_err);
         return false;
     }
     // Raw 8-bit samples with no pipeline: integers −128…127, binned in O(n).
     const bool int8 = pipeline.empty() && file->header().sample_type == SampleType::INT8;
-    // A pipeline starts each block early by this many processed samples so
-    // filters settle before the block's own samples.
-    constexpr int64_t kMargin = 4096;
 
     out.z.assign(static_cast<size_t>(L), 0.0f);
     out.n0 = c.n0;
@@ -151,16 +112,12 @@ bool computeDcorCurve(TrsFile* file,
     const int64_t total = n_blocks * 2 * n;
     int32_t failed_total = 0;
     for (int64_t bi = 0; bi < n_blocks; bi++) {
-        const int64_t p0 = bi * block, p1 = std::min(L, p0 + block), len = p1 - p0;
-        const int64_t m  = pipeline.empty() ? 0 : std::min(p0, kMargin);
-        const int64_t rs = rawStartForProcessedIndex(pipeline, p0 - m, range.raw_len);
-        const int64_t re = p1 >= L ? range.raw_len
-                         : std::min(range.raw_len, rawCountForProcessedCount(pipeline, p1, range.raw_len));
+        const int64_t p0 = bi * block, len = std::min(block, L - p0);
         mat.assign(static_cast<size_t>(n * len), 0.0f);
         int32_t failed = 0;
         const int64_t base = bi * 2 * n;
-        if (!loadRows(file, pipeline, c.traces, range, range.raw_start + rs, re - rs, read_lo, read_hi,
-                      m, len, mat.data(), failed,
+        if (!loadRows(file, pipeline, c.traces, range, blockSpan(pipeline, range.raw_len, L, p0, len),
+                      len, read_lo, read_hi, mat.data(), failed,
                       [&](int64_t done) { return !progress || progress(base + done, total); })) {
             err = "Cancelled.";
             return false;
@@ -238,8 +195,8 @@ bool computeWindowDcor(TrsFile* file,
         mat.assign(static_cast<size_t>(n * len), 0.0f);
         int32_t failed = 0;
         const int64_t base = wi * 2 * trace_count;
-        if (!loadRows(file, pipeline, c.traces, w, w.raw_start, w.raw_len, read_lo, read_hi,
-                      0, len, mat.data(), failed,
+        if (!loadRows(file, pipeline, c.traces, w, BlockSpan{0, w.raw_len, 0},
+                      len, read_lo, read_hi, mat.data(), failed,
                       [&](int64_t done) { return !progress || progress(base + done, total); })) {
             err = "Cancelled.";
             return false;

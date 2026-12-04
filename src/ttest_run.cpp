@@ -1,5 +1,6 @@
 #include "ttest_run.h"
 #include "align.h"
+#include "trace_window.h"
 
 #include <QStringList>
 
@@ -10,9 +11,6 @@
 #include <random>
 #include <thread>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 std::vector<int32_t> makeInterleavedOrder(int32_t n, uint64_t seed) {
     std::vector<int32_t> order(static_cast<size_t>(std::max(0, n)));
@@ -40,11 +38,7 @@ void summarizeTStat(const std::vector<float>& t, float threshold,
 }
 
 int ttestWorkers(int64_t n_traces) {
-#ifdef _OPENMP
-    const int64_t avail = omp_get_max_threads();
-#else
-    const int64_t avail = 1;
-#endif
+    const int64_t avail = workerThreads();
     return static_cast<int>(std::clamp<int64_t>(std::min(avail, n_traces), 1, kTTestMaxThreads));
 }
 
@@ -77,14 +71,10 @@ bool computeTTestCore(TrsFile* file,
     const bool use_order = live && static_cast<int32_t>(live->order.size()) == eff_count;
 
     // Effective raw sample count for the window
-    const int64_t raw_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
+    const int64_t raw_ns = rawWindowLength(h.num_samples, eff_first_sample, eff_n_samples);
 
     // Effective sample count after pipeline
-    int64_t effective_samples = raw_ns;
-    for (const auto& t : pipeline)
-        effective_samples = t->transformedCount(effective_samples);
+    const int64_t effective_samples = processedCountForRaw(pipeline, raw_ns);
 
     // Accumulation is parallelised in two steps per group of traces: each
     // worker thread reads and transforms one trace into its own slot buffer
@@ -102,10 +92,7 @@ bool computeTTestCore(TrsFile* file,
     auto acc_ptr = std::make_shared<TTestAccumulator>(static_cast<int32_t>(effective_samples));
     TTestAccumulator& acc = *acc_ptr;
 
-    std::vector<std::vector<std::shared_ptr<ITransform>>> thread_pipelines(
-        static_cast<size_t>(n_threads));
-    for (auto& tp : thread_pipelines)
-        for (const auto& t : pipeline) tp.push_back(t->clone());
+    auto thread_pipelines = pipelinePerThread(pipeline, n_threads);
     // Sized one at a time: a filled prototype would hold one more peak-sized buffer.
     std::vector<std::vector<float>> slot_bufs(static_cast<size_t>(n_threads));
     for (auto& b : slot_bufs) b.resize(static_cast<size_t>(peakCountForRaw(pipeline, raw_ns)));
@@ -213,11 +200,7 @@ bool computeTTestCore(TrsFile* file,
             const int m = std::min<int32_t>(n_threads, batch_end - chunk);
             #pragma omp parallel for schedule(dynamic) num_threads(n_threads)
             for (int k = 0; k < m; k++) {
-#ifdef _OPENMP
-                const size_t tid = static_cast<size_t>(omp_get_thread_num());
-#else
-                const size_t tid = 0;
-#endif
+                const size_t tid = static_cast<size_t>(workerIndex());
                 const int32_t ti = chunk + k;
                 std::vector<std::shared_ptr<ITransform>>& pipeline_local = thread_pipelines[tid];
                 std::vector<float>&                      trace_buf  = slot_bufs[static_cast<size_t>(k)];

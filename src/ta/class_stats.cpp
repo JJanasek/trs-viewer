@@ -4,14 +4,11 @@
 
 #include <algorithm>
 #include <cmath>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace ta {
 
-// Positions of the traces with every label known (pass 1 and 2 need them all).
-std::vector<int64_t> knownRows(const VariableSet& vs, size_t n) {
+// Positions (into ds.traces) of the traces with every label known.
+static std::vector<int64_t> knownRows(const VariableSet& vs, size_t n) {
     const size_t V = vs.vars.size();
     std::vector<int64_t> pos;
     pos.reserve(n);
@@ -70,11 +67,7 @@ void ClassStats::add(const float* x, int64_t nb, const uint16_t* classes) {
     // Threads own sample ranges: the result is the same for any thread count.
     #pragma omp parallel
     {
-#ifdef _OPENMP
-        const int64_t nt = omp_get_num_threads(), tid = omp_get_thread_num();
-#else
-        const int64_t nt = 1, tid = 0;
-#endif
+        const int64_t nt = workerCount(), tid = workerIndex();
         const int64_t chunk = (ns_ + nt - 1) / nt;
         const int64_t s0 = std::min(ns_, tid * chunk), s1 = std::min(ns_, s0 + chunk);
         std::vector<double> d(static_cast<size_t>(std::max<int64_t>(0, s1 - s0)));
@@ -187,20 +180,31 @@ bool ClassStats::fromRaw(Raw r, ClassStats& out, std::string& err) {
     return true;
 }
 
-bool accumulate(const Dataset& ds, const VariableSet& vs, ClassStats& stats, int64_t mem_budget,
-                const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err) {
+bool streamKnown(const Dataset& ds, const VariableSet& vs, size_t min_traces, int64_t mem_budget,
+                 const std::function<bool(int64_t, int64_t)>& progress,
+                 const std::function<void(const float*, int64_t, const uint16_t*)>& sink,
+                 DropCounts& drops, std::string& err) {
     const size_t V = vs.vars.size();
     const std::vector<int64_t> pos = knownRows(vs, ds.traces.size());
-    if (pos.size() < 2) { err = "Fewer than 2 traces with every label known."; return false; }
+    if (pos.size() < min_traces) {
+        err = "Fewer than " + std::to_string(min_traces) + " traces with every label known.";
+        return false;
+    }
     std::vector<uint16_t> cls;
     return streamRows(ds, pos, mem_budget, progress, [&](const float* x, int64_t nb, const int64_t* at) {
         cls.resize(static_cast<size_t>(nb) * V);
         for (int64_t i = 0; i < nb; i++)
             std::copy_n(vs.classes.begin() + pos[static_cast<size_t>(at[i])] * static_cast<int64_t>(V), V,
                         cls.begin() + i * static_cast<int64_t>(V));
-        stats.add(x, nb, cls.data());
+        sink(x, nb, cls.data());
         return true;
     }, drops, err);
+}
+
+bool accumulate(const Dataset& ds, const VariableSet& vs, ClassStats& stats, int64_t mem_budget,
+                const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err) {
+    return streamKnown(ds, vs, 2, mem_budget, progress,
+                       [&](const float* x, int64_t nb, const uint16_t* c) { stats.add(x, nb, c); }, drops, err);
 }
 
 }  // namespace ta
