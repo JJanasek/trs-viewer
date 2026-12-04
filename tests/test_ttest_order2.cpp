@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "support/trs_test.h"
 #include "ttest_run.h"
 
 #include <algorithm>
@@ -16,17 +17,8 @@ namespace {
 constexpr int kNS   = 64;
 constexpr int kLeak = 30;
 
-double u01(uint64_t x) {   // deterministic uniform in [0,1)
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    x ^= x >> 31;
-    return static_cast<double>(x >> 11) / 9007199254740992.0;
-}
-double gauss(uint64_t seed) {   // Box–Muller
-    const double a = std::max(1e-12, u01(seed * 2 + 1)), b = u01(seed * 2 + 2);
-    return std::sqrt(-2 * std::log(a)) * std::cos(6.283185307179586 * b);
-}
+using trs_test::gauss;
+using trs_test::u01;
 
 struct Masked {
     std::vector<float>   samples;

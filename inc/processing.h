@@ -342,9 +342,7 @@ private:
     // the dominant cost when the same instance is applied to many traces in
     // a row (e.g. t-test/CPA accumulation), so only rebuild when the input
     // size or window type actually changes.
-    std::vector<float> window_cache_;
-    int64_t            window_cache_size_ = -1;
-    Window             window_cache_type_ = Window::Rectangular;
+    WindowCache window_cache_;
     Fft                fft_;
 };
 
@@ -534,9 +532,7 @@ private:
     Window window_;
 
     // Cached across calls — see FFTMagnitudeTransform for rationale.
-    std::vector<float> window_cache_;
-    int                window_cache_size_ = -1;
-    Window             window_cache_type_ = Window::Rectangular;
+    WindowCache window_cache_;
     Fft                fft_;
 };
 

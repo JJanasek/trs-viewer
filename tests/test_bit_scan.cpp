@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "support/trs_test.h"
 #include <utility>
 #include "bit_scan.h"
 #include "cpa.h"
@@ -11,10 +12,7 @@ namespace {
 
 constexpr int kN = 500, kNS = 64, kBytes = 3;
 
-float noise(int t, int s) {
-    const double x = std::sin((t * 131 + s * 17) * 12.9898) * 43758.5453;
-    return static_cast<float>(x - std::floor(x)) - 0.5f;
-}
+float noise(int t, int s) { return trs_test::hashNoise(t, s); }
 uint8_t randomByte(int t, int b) {
     const double x = std::sin((t * 71 + b * 311 + 5) * 78.233) * 12543.123;
     return static_cast<uint8_t>(static_cast<int>((x - std::floor(x)) * 256.0));

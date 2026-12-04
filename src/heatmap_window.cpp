@@ -137,12 +137,12 @@ void layoutHeatmapWindow(QWidget* dlg, HeatmapWidget* heatmap,
     auto* toggle = new QPushButton("Display");
     toggle->setCheckable(true);
     toggle->setToolTip("Show or hide the colour, region, navigation and annotation settings");
-    const bool shown = QSettings("trs-viewer", "trs-viewer").value("heatmap/panel", true).toBool();
+    const bool shown = appSettings().value("heatmap/panel", true).toBool();
     toggle->setChecked(shown);
     scroll->setVisible(shown);
     QObject::connect(toggle, &QPushButton::toggled, scroll, [scroll](bool on) {
         scroll->setVisible(on);
-        QSettings("trs-viewer", "trs-viewer").setValue("heatmap/panel", on);
+        appSettings().setValue("heatmap/panel", on);
     });
     toolbar_l->addWidget(toggle);
 

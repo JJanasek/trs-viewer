@@ -68,19 +68,6 @@ bool cropRangeForShifts(const std::vector<int32_t>& shifts, int32_t shifts_first
     return true;
 }
 
-// One untiled alignment, by peak or by cross-correlation.
-static bool alignOnce(TrsFile* file, const Pipeline& pipeline, int32_t first_trace, int32_t num_traces,
-                      int32_t ref_offset, int32_t ref_count, int64_t ref_first, int64_t ref_len,
-                      int32_t search_half, bool peak, bool peak_use_abs, float min_corr,
-                      AlignResult& out, AlignProgress progress, std::string& err)
-{
-    if (peak)
-        return alignByPeak(file, pipeline, first_trace, num_traces, ref_offset, ref_count, ref_first,
-                           ref_len, search_half, peak_use_abs, out, progress, err);
-    return alignByXCorr(file, pipeline, first_trace, num_traces, ref_offset, ref_count, ref_first,
-                        ref_len, search_half, min_corr, out, progress, err);
-}
-
 bool runTiledAlignment(
     TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
     int32_t first_trace, int32_t num_traces, int32_t ref_trace_offset,
@@ -116,8 +103,8 @@ bool runTiledAlignment(
             return progress ? progress(tile_idx * num_traces + done, n_tiles * num_traces) : true;
         };
 
-        if (!alignOnce(file, pipeline, first_trace, num_traces, ref_trace_offset, ref_trace_count,
-                       tile_ref_first, ref_num_samples, search_half, is_peak, peak_use_abs,
+        if (!alignWith(is_peak, file, pipeline, first_trace, num_traces, ref_trace_offset, ref_trace_count,
+                       tile_ref_first, ref_num_samples, search_half, peak_use_abs,
                        min_correlation, tile_result, tile_progress, error))
             return false;   // error/"Cancelled." already set by alignByPeak/alignByXCorr
 
@@ -161,8 +148,8 @@ bool runAlignStep(TrsFile* file, const Pipeline& pipeline, const ChainStep& s,
                                ref_len, shalf, s.align_tile_size, peak, s.peak_use_abs, min_corr, out,
                                progress, err);
     else
-        ok = alignOnce(file, pipeline, s.first_trace, num_tr, s.ref_offset, s.ref_count, ref_first, ref_len,
-                       shalf, peak, s.peak_use_abs, min_corr, out, progress, err);
+        ok = alignWith(peak, file, pipeline, s.first_trace, num_tr, s.ref_offset, s.ref_count, ref_first,
+                       ref_len, shalf, s.peak_use_abs, min_corr, out, progress, err);
     if (!ok && err.empty()) err = "Cancelled.";
     return ok;
 }

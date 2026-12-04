@@ -130,8 +130,8 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
             return true;
         });
     if (failed) return false;
-    if (cancelled) { err = "Export cancelled."; return false; }
-    if (progress && !progress(shape.num_traces, shape.num_traces)) { err = "Export cancelled."; return false; }
+    if (cancelled) { err = kExportCancelled; return false; }
+    if (progress && !progress(shape.num_traces, shape.num_traces)) { err = kExportCancelled; return false; }
     if (!writer->finish(err)) {
         if (err.isEmpty()) err = "Writing " + path + " failed.";
         return false;

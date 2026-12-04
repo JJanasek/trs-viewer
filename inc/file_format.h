@@ -136,9 +136,12 @@ std::vector<uint8_t> buildTrsHeader(const TrsHeader& source, int32_t n_traces, i
 bool saveTrsMatrix(const QString& path, const float* data, int32_t n_traces, int64_t n_samples,
                    QString& err);
 
+// The error an export gives when the user cancelled it (not a failure to report).
+inline const QString kExportCancelled = QStringLiteral("Export cancelled.");
+
 // Writes the traces of `src` in `range`, through `pipeline` (each trace from a
 // reset pipeline), with `format`. progress(done, total) → false cancels.
-// False with err set on failure ("Export cancelled." when cancelled); a
+// False with err set on failure (kExportCancelled when cancelled); a
 // cancelled or failed export leaves no file behind for the built-in formats.
 // n_written: traces written (fewer than range.count when the alignment leaves
 // some out). note: the writer's note() after success (empty: nothing to say).

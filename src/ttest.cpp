@@ -171,7 +171,6 @@ bool TTestAccumulator::compute(std::vector<float>& out, std::string& error, int 
     out.resize(num_samples_);
     const double n0 = static_cast<double>(N_[0]);
     const double n1 = static_cast<double>(N_[1]);
-    (void)threads;
     #pragma omp parallel for schedule(static) num_threads(std::max(1, threads)) if(threads > 1 && num_samples_ > (1 << 16))
     for (int32_t s = 0; s < num_samples_; s++)
         out[s] = welchT(sum_[0][s], sum2_[0][s], sum_[1][s], sum2_[1][s], n0, n1);
@@ -193,7 +192,6 @@ bool TTestAccumulator::computeMerged(const std::vector<TTestAccumulator>& parts,
     const double n1 = static_cast<double>(N1);
     const int np = static_cast<int>(parts.size());
     float* o = out.data();
-    (void)threads;
     #pragma omp parallel for schedule(static) num_threads(std::max(1, threads))
     for (int32_t s = 0; s < ns; s++) {
         // Starting from 0.0 and adding the parts in order matches

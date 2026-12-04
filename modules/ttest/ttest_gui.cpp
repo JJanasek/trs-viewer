@@ -1292,9 +1292,7 @@ bool runTTestChainStep(Workspace& ws, const ChainStep& step, QWidget* msg_parent
     // Deliberately synchronous, unlike the menu action: chain steps run in
     // order and a later one may depend on this result, so the Run loop has
     // to wait here rather than moving on while it computes.
-    const int64_t prompt_ns = (step.ttest_n_samples == 0)
-        ? (h.num_samples - step.ttest_first_sample)
-        : std::min<int64_t>(step.ttest_n_samples, h.num_samples - step.ttest_first_sample);
+    const int64_t prompt_ns = rawWindowLength(h.num_samples, step.ttest_first_sample, step.ttest_n_samples);
     const int prompt_threads = workerThreads(kTTestMaxThreads);
     if (!confirmTTestMemory(msg_parent, at_run.pipeline, prompt_ns, prompt_threads, topt.order)) {
         err = "Cancelled.";

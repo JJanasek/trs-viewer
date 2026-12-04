@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "support/trs_test.h"
 #include "align.h"
 #include "cpa.h"
 #include "trs_file.h"
@@ -14,10 +15,6 @@
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-static auto noProgress() {
-    return [](int32_t, int32_t) { return true; };
-}
 
 static int hammingWeight(uint8_t v) {
     int c = 0;
@@ -82,7 +79,7 @@ TEST(ComputeCpa, CorrectKeyRecovered) {
     CpaResult res;
     std::string err;
     bool ok = computeCpa(&file, 0, NT, 0, 0, 256, {}, {}, hwLeakage,
-                         res, noProgress(), err);
+                         res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     EXPECT_EQ(res.n_hypotheses, 256);
@@ -115,7 +112,7 @@ TEST(ComputeCpa, ResultDimensions) {
     CpaResult res;
     std::string err;
     bool ok = computeCpa(&file, 0, 50, 0, 0, 32, {}, {}, hwLeakage,
-                         res, noProgress(), err);
+                         res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
     EXPECT_EQ(res.n_hypotheses, 32);
     EXPECT_EQ(res.n_samples, 16);
@@ -141,7 +138,7 @@ TEST(ComputeCpa, PipelineScaleDoesNotChangeResult) {
     CpaResult res;
     std::string err;
     bool ok = computeCpa(&file, 0, NT, 0, 0, 256, {}, pipeline, hwLeakage,
-                         res, noProgress(), err);
+                         res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     float best_corr = 0.f;
@@ -179,7 +176,7 @@ TEST(ComputeCpa, PipelineFFTShrinkNoCrash) {
     CpaResult res;
     std::string err;
     bool ok = computeCpa(&file, 0, NT, 0, 0, 16, {}, pipeline, hwLeakage,
-                         res, noProgress(), err);
+                         res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     // Result should span the FFT output: NS/2+1 bins
@@ -208,7 +205,7 @@ TEST(ComputeCpa, PipelineSTFTExpandNoCrash) {
     CpaResult res;
     std::string err;
     bool ok = computeCpa(&file, 0, NT, 0, 0, 16, {}, pipeline, hwLeakage,
-                         res, noProgress(), err);
+                         res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     EXPECT_EQ(res.n_samples, static_cast<int>(expected_ns));
@@ -251,7 +248,7 @@ TEST(ComputeCpa, ZeroHypothesesGivesEmptyResult) {
     CpaResult res;
     std::string err;
     // 0 hypotheses: either returns false or produces an empty result — should not crash
-    computeCpa(&file, 0, 10, 0, 0, 0, {}, {}, hwLeakage, res, noProgress(), err);
+    computeCpa(&file, 0, 10, 0, 0, 0, {}, {}, hwLeakage, res, trs_test::noProgress, err);
     EXPECT_EQ(res.n_hypotheses, 0);
 }
 
@@ -271,7 +268,7 @@ TEST(ComputeCpa, SubsetOfTraces) {
     CpaResult res;
     std::string err;
     bool ok = computeCpa(&file, 50, 200, 0, 0, 256, {}, {}, hwLeakage,
-                         res, noProgress(), err);
+                         res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     float best_corr = 0.f;
@@ -302,7 +299,7 @@ TEST(ComputeCpa, DiscardedTraceExcludedFromStats) {
     CpaResult ref;
     std::string err;
     bool ok = computeCpa(&file, 0, NT, 0, 0, 256, {}, {}, hwLeakage,
-                         ref, noProgress(), err);
+                         ref, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     // Append NT_BAD traces with a huge, key-unrelated spike at the leak
@@ -322,7 +319,7 @@ TEST(ComputeCpa, DiscardedTraceExcludedFromStats) {
 
     CpaResult res;
     ok = computeCpa(&file2, 0, NT + NT_BAD, 0, 0, 256, shifts, {}, hwLeakage,
-                    res, noProgress(), err);
+                    res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     EXPECT_EQ(res.n_traces, NT);

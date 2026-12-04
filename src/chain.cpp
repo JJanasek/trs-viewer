@@ -47,8 +47,7 @@ QString ChainStep::summary() const {
     case Kind::Reload:
         return "Reload Traces";
     case Kind::Export: {
-        static const char* kFmt[3] = {"TRS", "NPY", "NPZ"};
-        QString fmt = (export_format >= 0 && export_format < 3) ? kFmt[export_format] : QString("?");
+        const QString fmt = export_format >= 0 && export_format < 3 ? chainExportFormat(export_format).name : "?";
         QString dest = path.isEmpty() ? QString("(prompt for path)") : path;
         return QString("Export %1 → %2%3%4%5").arg(fmt).arg(dest)
             .arg(use_last_alignment ? QString(", apply alignment") : QString())

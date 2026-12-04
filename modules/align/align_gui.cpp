@@ -15,7 +15,6 @@
 
 #include <QHeaderView>
 #include <QPointer>
-#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -25,7 +24,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
-#include <QProgressDialog>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -34,8 +32,6 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <cmath>
-#include <numeric>
 
 void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddToChain)
 {

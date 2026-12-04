@@ -13,11 +13,6 @@
 
 namespace {
 
-// Whether trace src_idx has a usable shift in window w (always, without shifts).
-bool usable(const BivariateWindow& w, int32_t src_idx) {
-    return shiftOf(w.shifts, w.shifts_first_trace, src_idx).has_value();
-}
-
 // The traces of the run that take part in window w, with their classes.
 struct Classes {
     std::vector<int32_t> traces;
@@ -31,7 +26,7 @@ Classes classify(TrsFile* file, int32_t first, int32_t count, GroupBy groups,
                  bool sanity_split, const BivariateWindow& w) {
     Classes c;
     for (int32_t t = first; t < first + count; t++) {
-        if (!usable(w, t)) { c.no_shift++; continue; }
+        if (!w.usable(t)) { c.no_shift++; continue; }
         int g = groups.groupOf(file->readData(t));
         if (g < 0) { c.no_byte++; continue; }
         if (sanity_split) g = sanitySplitGroup(g, t);

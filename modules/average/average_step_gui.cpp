@@ -10,8 +10,6 @@
 #include "transform_registry.h"
 #include "ttest_run.h"
 
-#include <QApplication>
-#include <QProgressDialog>
 
 #include <algorithm>
 

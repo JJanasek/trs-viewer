@@ -30,6 +30,23 @@
 #include <memory>
 #include <vector>
 
+// The formats an Export step writes, by ChainStep::export_format. The order
+// is stored in chain files: append only.
+struct ChainExportFormat {
+    const char* id;       // FileFormatRegistry id
+    const char* name;     // in the step list and the dialog
+    const char* filter;   // file dialog filter
+};
+inline constexpr ChainExportFormat kChainExportFormats[3] = {
+    {"trs", "TRS", "TRS files (*.trs)"},
+    {"npy", "NPY", "NumPy files (*.npy)"},
+    {"npz", "NPZ", "NumPy archives (*.npz)"},
+};
+// The step's format; an out-of-range index falls back to the nearest.
+inline const ChainExportFormat& chainExportFormat(int index) {
+    return kChainExportFormats[index < 0 ? 0 : index > 2 ? 2 : index];
+}
+
 struct ChainStep {
     enum class Kind {
         AddTransform, ClearPipeline, Align, Reload, Export,
@@ -79,7 +96,7 @@ struct ChainStep {
                                       // interactive "Apply to Main View" button.
 
     // --- Export -----------------------------------------------------------
-    int     export_format      = 0;  // 0 = TRS, 1 = NPY, 2 = NPZ
+    int     export_format      = 0;  // index into kChainExportFormats
     int32_t exp_first          = 0;
     int32_t exp_count          = 0;
     bool    use_last_alignment = true;

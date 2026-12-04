@@ -121,13 +121,13 @@ double NccTemplate::at(const float* x) const {
     return nccOf(dot, s, ss, m);
 }
 
-namespace {
-
 int64_t nextPow2(int64_t n) {
     int64_t p = 1;
     while (p < n) p <<= 1;
     return p;
 }
+
+namespace {
 
 // The FFT length of fftDots() for a template of m samples, and how many
 // offsets one FFT covers.

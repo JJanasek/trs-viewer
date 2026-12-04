@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "support/trs_test.h"
 #include "xcorr.h"
 #include "align.h"
 #include "trs_file.h"
@@ -15,10 +16,6 @@
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-static auto noProgress() {
-    return [](int32_t, int32_t) { return true; };
-}
 
 // All traces are scalar multiples of a single ramp pattern.
 // mem must outlive the TrsFile.
@@ -52,7 +49,7 @@ TEST(ComputeXCorr, OutputDimensions) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                           {}, {}, res, noProgress(), err);
+                           {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     EXPECT_EQ(res.rows, NS);
@@ -78,7 +75,7 @@ TEST(ComputeXCorr, PerfectlyCorrelatedTraces) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                           {}, {}, res, noProgress(), err);
+                           {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     const int M = res.rows;
@@ -103,7 +100,7 @@ TEST(ComputeXCorr, DiagonalIsOne) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                           {}, {}, res, noProgress(), err);
+                           {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     for (int i = 0; i < res.rows; ++i)
@@ -125,7 +122,7 @@ TEST(ComputeXCorr, MatrixIsSymmetric) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                           {}, {}, res, noProgress(), err);
+                           {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     const int M = res.rows;
@@ -151,7 +148,7 @@ TEST(ComputeXCorr, AntiCorrelatedAbsIsOne) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                           {}, {}, res, noProgress(), err);
+                           {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     const int M = res.rows;
@@ -174,7 +171,7 @@ TEST(ComputeXCorr, StrideReducesSize) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, STRIDE, XCorrMethod::Baseline,
-                           {}, {}, res, noProgress(), err);
+                           {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     EXPECT_EQ(res.rows, (NS + STRIDE - 1) / STRIDE);
@@ -193,7 +190,7 @@ TEST(ComputeXCorr, ZeroTracesReturnsError) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, 0, 0, 0, 1, XCorrMethod::Baseline,
-                           {}, {}, res, noProgress(), err);
+                           {}, {}, res, trs_test::noProgress, err);
     EXPECT_FALSE(ok);
     EXPECT_FALSE(err.empty());
 }
@@ -222,7 +219,7 @@ TEST(ComputeXCorr, DiscardedTraceExcludedFromStats) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT + 1, 0, 0, 1, XCorrMethod::Baseline,
-                           {}, shifts, res, noProgress(), err);
+                           {}, shifts, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     // n_traces reflects only the kept traces.
@@ -252,7 +249,7 @@ TEST(ComputeXCorr, BaselineMatchesPearson) {
     XCorrResult res_baseline;
     std::string err;
     ASSERT_TRUE(computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                              {}, {}, res_baseline, noProgress(), err)) << err;
+                              {}, {}, res_baseline, trs_test::noProgress, err)) << err;
 
     // Pearson r of sample columns a and b over the traces, directly.
     auto pearson = [&](int a, int b) {
@@ -289,9 +286,9 @@ TEST(ComputeXCorr, PipelineScaleInvariant) {
     XCorrResult res_plain, res_scaled;
     std::string err;
     ASSERT_TRUE(computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                              {}, {}, res_plain, noProgress(), err)) << err;
+                              {}, {}, res_plain, trs_test::noProgress, err)) << err;
     ASSERT_TRUE(computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                              pipeline, {}, res_scaled, noProgress(), err)) << err;
+                              pipeline, {}, res_scaled, trs_test::noProgress, err)) << err;
 
     for (size_t i = 0; i < res_plain.matrix.size(); ++i)
         EXPECT_NEAR(res_plain.matrix[i], res_scaled.matrix[i], 0.02f);
@@ -323,7 +320,7 @@ TEST(ComputeXCorr, PipelineFFTShrinkNoCrash) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                           pipeline, {}, res, noProgress(), err);
+                           pipeline, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     // Output should be NS/2+1 samples wide
@@ -355,7 +352,7 @@ TEST(ComputeXCorr, PipelineSTFTExpandNoCrash) {
     XCorrResult res;
     std::string err;
     bool ok = computeXCorr(&f, 0, NT, 0, 0, 1, XCorrMethod::Baseline,
-                           pipeline, {}, res, noProgress(), err);
+                           pipeline, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     const int64_t expected_m = stft->transformedCount(NS);
@@ -393,7 +390,7 @@ TEST(ComputeTemplateMatch, OutputDimensions) {
     std::string err;
     // Template length 10, search window covers the whole trace (100 samples)
     // -> n_lags = 100 - 10 + 1 = 91.
-    bool ok = computeTemplateMatch(&f, 0, 0, 10, 0, NT, 0, NS, 1, {}, {}, res, noProgress(), err);
+    bool ok = computeTemplateMatch(&f, 0, 0, 10, 0, NT, 0, NS, 1, {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     EXPECT_EQ(res.rows, NT);
@@ -416,7 +413,7 @@ TEST(ComputeTemplateMatch, SelfMatchPeaksAtKnownLag) {
     XCorrResult res;
     std::string err;
     bool ok = computeTemplateMatch(&f, 0, tmpl_first, tmpl_len,
-                                   0, NT, 0, NS, 1, {}, {}, res, noProgress(), err);
+                                   0, NT, 0, NS, 1, {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
 
     // lag = tmpl_first (search window starts at sample 0, so lag == absolute offset)
@@ -438,7 +435,7 @@ TEST(ComputeTemplateMatch, ConstantTemplateIsZeroVarianceError) {
 
     XCorrResult res;
     std::string err;
-    bool ok = computeTemplateMatch(&f, 0, 0, 10, 0, NT, 0, NS, 1, {}, {}, res, noProgress(), err);
+    bool ok = computeTemplateMatch(&f, 0, 0, 10, 0, NT, 0, NS, 1, {}, {}, res, trs_test::noProgress, err);
     EXPECT_FALSE(ok);
     EXPECT_FALSE(err.empty());
 }
@@ -452,7 +449,7 @@ TEST(ComputeTemplateMatch, TemplateLongerThanSearchIsError) {
     XCorrResult res;
     std::string err;
     // Template (40 samples) longer than search window (20 samples)
-    bool ok = computeTemplateMatch(&f, 0, 0, 40, 0, NT, 0, 20, 1, {}, {}, res, noProgress(), err);
+    bool ok = computeTemplateMatch(&f, 0, 0, 40, 0, NT, 0, 20, 1, {}, {}, res, trs_test::noProgress, err);
     EXPECT_FALSE(ok);
     EXPECT_FALSE(err.empty());
 }
@@ -466,7 +463,7 @@ TEST(ComputeTemplateMatch, LagStrideReducesColumnCount) {
     XCorrResult res;
     std::string err;
     // n_lags = (100 - 10) / 5 + 1 = 19
-    bool ok = computeTemplateMatch(&f, 0, 0, 10, 0, NT, 0, NS, 5, {}, {}, res, noProgress(), err);
+    bool ok = computeTemplateMatch(&f, 0, 0, 10, 0, NT, 0, NS, 5, {}, {}, res, trs_test::noProgress, err);
     ASSERT_TRUE(ok) << err;
     EXPECT_EQ(res.cols, 19);
     EXPECT_EQ(res.tm_lag_stride, 5);
@@ -482,7 +479,7 @@ TEST(ComputeTemplateMatch, DiscardedTracesGetNoRow) {
     XCorrResult res;
     std::string err;
     const std::vector<int32_t> shifts = {0, kAlignDiscardShift, 0, 0};
-    ASSERT_TRUE(computeTemplateMatch(&f, 0, 30, 10, 0, NT, 0, NS, 1, {}, shifts, res, noProgress(), err)) << err;
+    ASSERT_TRUE(computeTemplateMatch(&f, 0, 30, 10, 0, NT, 0, NS, 1, {}, shifts, res, trs_test::noProgress, err)) << err;
     EXPECT_EQ(res.rows, NT - 1);
     EXPECT_EQ(res.n_traces, NT - 1);
     EXPECT_EQ(res.tm_traces, (std::vector<int32_t>{0, 2, 3}));
@@ -490,7 +487,7 @@ TEST(ComputeTemplateMatch, DiscardedTracesGetNoRow) {
         EXPECT_NEAR(res.matrix[static_cast<size_t>(r) * res.cols + 30], 1.0f, 1e-3f) << r;
 
     const std::vector<int32_t> all_out(NT, kAlignDiscardShift);
-    EXPECT_FALSE(computeTemplateMatch(&f, 0, 30, 10, 0, NT, 0, NS, 1, {}, all_out, res, noProgress(), err));
+    EXPECT_FALSE(computeTemplateMatch(&f, 0, 30, 10, 0, NT, 0, NS, 1, {}, all_out, res, trs_test::noProgress, err));
 }
 
 // The Template Match peak finder behind "Show on main plot".

@@ -50,13 +50,16 @@
 #include <utility>
 #include <vector>
 
+// The app's settings store.
+inline QSettings appSettings() { return QSettings("trs-viewer", "trs-viewer"); }
+
 // Last directory used for a kind of file ("npy", "export", …), so file
 // dialogs reopen where the user was.
 inline QString recentDir(const QString& key) {
-    return QSettings("trs-viewer", "trs-viewer").value("recentDir/" + key).toString();
+    return appSettings().value("recentDir/" + key).toString();
 }
 inline void updateRecentDir(const QString& key, const QString& file_path) {
-    QSettings("trs-viewer", "trs-viewer")
+    appSettings()
         .setValue("recentDir/" + key, QFileInfo(file_path).absolutePath());
 }
 
@@ -114,7 +117,7 @@ public:
     }
 
     void restore() const {
-        QSettings st("trs-viewer", "trs-viewer");
+        QSettings st = appSettings();
         for (const auto& f : fields_) {
             if (!f.w || !st.contains(prefix_ + f.key)) continue;
             const QVariant v = st.value(prefix_ + f.key);
@@ -134,7 +137,7 @@ public:
     }
 
     void save() const {
-        QSettings st("trs-viewer", "trs-viewer");
+        QSettings st = appSettings();
         for (const auto& f : fields_) {
             if (!f.w) continue;
             QVariant v;

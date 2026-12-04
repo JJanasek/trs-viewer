@@ -125,7 +125,7 @@ bool computeBitScan(TrsFile* file, int32_t first_trace, const std::vector<int32_
                             peak = t;
                             out.peak_sample[static_cast<size_t>(k)] = static_cast<int32_t>(p0 + s);
                         }
-                        if (std::fabs(t) > 4.5f) out.n_over[static_cast<size_t>(k)]++;
+                        if (std::fabs(t) > kTvlaThreshold) out.n_over[static_cast<size_t>(k)]++;
                     }
                 }
             }

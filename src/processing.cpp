@@ -313,12 +313,7 @@ int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
     const int64_t N     = count;
     const int64_t out_n = N / 2 + 1;
 
-    if (window_cache_size_ != N || window_cache_type_ != window_) {
-        window_cache_ = windowCoeffs(window_, N);
-        window_cache_size_ = N;
-        window_cache_type_ = window_;
-    }
-    const std::vector<float>& win = window_cache_;
+    const std::vector<float>& win = window_cache_.get(window_, N);
 
     std::vector<float> in_vec(N);
     for (int64_t i = 0; i < N; ++i) in_vec[i] = buf[i] * win[i];
@@ -348,12 +343,7 @@ int64_t STFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
     const int64_t num_windows = (count - W) / hop_size_ + 1;
     const int64_t out_n       = num_windows * bins;
 
-    if (window_cache_size_ != W || window_cache_type_ != window_) {
-        window_cache_ = windowCoeffs(window_, W);
-        window_cache_size_ = static_cast<int>(W);
-        window_cache_type_ = window_;
-    }
-    const std::vector<float>& win = window_cache_;
+    const std::vector<float>& win = window_cache_.get(window_, W);
 
     // Write results to a separate buffer to avoid aliasing the input.
     std::vector<float> out(static_cast<size_t>(out_n));

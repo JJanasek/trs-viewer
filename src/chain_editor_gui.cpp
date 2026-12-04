@@ -158,14 +158,9 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
     case ChainStep::Kind::Export: {
         QString path = step.path;
         if (path.isEmpty()) {
-            QString title, filter;
-            switch (step.export_format) {
-            case 0: title = "Export processed TRS";   filter = "TRS files (*.trs)";        break;
-            case 1: title = "Export traces as NPY";    filter = "NumPy files (*.npy)";      break;
-            default: title = "Export traces as NPZ";   filter = "NumPy archives (*.npz)";   break;
-            }
-            path = pickSaveFile(msg_parent, title, recentDir("chain"), filter);
-            if (path.isEmpty()) { err = "Export cancelled."; return false; }
+            const ChainExportFormat& f = chainExportFormat(step.export_format);
+            path = pickSaveFile(msg_parent, QString("Export traces as %1").arg(f.name), recentDir("chain"), f.filter);
+            if (path.isEmpty()) { err = kExportCancelled; return false; }
             updateRecentDir("chain", path);
         }
 
@@ -214,15 +209,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
         // The progress dialog runs the event loop: the file and pipeline as they are now.
         const std::shared_ptr<TrsFile> exp_file = activeDs().file;
         const auto exp_pipeline = clonePipeline(activeDs().pipeline);
-        const char* ids[] = {"trs", "npy", "npz"};
-        const FileFormatInfo& fmt = *FileFormatRegistry::instance().find(ids[std::clamp(step.export_format, 0, 2)]);
-        if (fmt.id == "npz") {
-            // An archive is built in memory: the traces, and its bytes.
-            const int64_t ns = window_len > 0 ? window_len : exp_file->header().num_samples - base_sample;
-            const int64_t bytes = 2 * static_cast<int64_t>(step.exp_count)
-                                * processedCountForRaw(exp_pipeline, ns) * static_cast<int64_t>(sizeof(float));
-            if (!confirmMemory(msg_parent, bytes, "The export")) { err = "Export cancelled."; return false; }
-        }
+        const FileFormatInfo& fmt = *FileFormatRegistry::instance().find(chainExportFormat(step.export_format).id);
         int32_t n_written = 0;
         QString note;   // a clamped-values note isn't a failure
         ModalProgress prog(msg_parent, "Chain: exporting traces…");
@@ -243,7 +230,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
         if (path.isEmpty()) {
             path = pickSaveFile(msg_parent, "Export alignment shifts",
                                                  recentDir("chain"), "CSV files (*.csv)");
-            if (path.isEmpty()) { err = "Export cancelled."; return false; }
+            if (path.isEmpty()) { err = kExportCancelled; return false; }
             updateRecentDir("chain", path);
         }
         return saveShiftsCsv(path, activeDs().align_first_trace, activeDs().align_shifts, err);
@@ -303,10 +290,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
 // steps against the active dataset. See inc/chain.h for the step model.
 // ---------------------------------------------------------------------------
 void MainWindow::onChainEditor() {
-    if (!hasTraceDs()) {
-        QMessageBox::information(this, "Chain Editor", "No file loaded.");
-        return;
-    }
+    if (!requireTraceFile(this, "Chain Editor")) return;
 
     auto* dlg = new QDialog(this);
     dlg->setWindowTitle("Chain Editor");
@@ -389,7 +373,7 @@ void MainWindow::onChainEditor() {
         auto* fl = new QFormLayout(&d);
 
         auto* combo_fmt = new QComboBox;
-        combo_fmt->addItems({"TRS", "NPY", "NPZ"});
+        for (const ChainExportFormat& f : kChainExportFormats) combo_fmt->addItem(f.name);
         fl->addRow("Format:", combo_fmt);
 
         const bool ds_tiled_now = activeDs().align_tile_size > 0;
@@ -454,10 +438,8 @@ void MainWindow::onChainEditor() {
         path_hl->addWidget(btn_browse);
         fl->addRow("Output path:", path_row);
         connect(btn_browse, &QPushButton::clicked, &d, [&]() {
-            QString filter = combo_fmt->currentIndex() == 0 ? "TRS files (*.trs)"
-                            : combo_fmt->currentIndex() == 1 ? "NumPy files (*.npy)"
-                                                               : "NumPy archives (*.npz)";
-            QString p = pickSaveFile(&d, "Output path", recentDir("chain"), filter);
+            QString p = pickSaveFile(&d, "Output path", recentDir("chain"),
+                                     chainExportFormat(combo_fmt->currentIndex()).filter);
             if (!p.isEmpty()) le_path->setText(p);
         });
 
@@ -647,10 +629,7 @@ void MainWindow::onChainEditor() {
 
     connect(btn_run, &QPushButton::clicked, dlg, [=]() {
         if (steps->empty()) return;
-        if (!hasTraceDs()) {
-            QMessageBox::information(dlg, "Chain Editor", "No file loaded.");
-            return;
-        }
+        if (!requireTraceFile(dlg, "Chain Editor")) return;
         int n = static_cast<int>(steps->size());
         QProgressDialog prog("Running chain…", "Cancel", 0, n, dlg);
         prog.setWindowModality(Qt::WindowModal);

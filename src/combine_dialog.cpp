@@ -1,4 +1,5 @@
 #include "combine_dialog.h"
+#include "gui_common.h"
 #include "file_format.h"
 #include "npz.h"
 #include "theme.h"
@@ -154,7 +155,7 @@ bool showCombineDialog(QWidget* parent, const QStringList& paths, const QString&
     lbl_total->setWordWrap(true);
     vl->addWidget(lbl_total);
 
-    QSettings st("trs-viewer", "trs-viewer");
+    QSettings st = appSettings();
     auto* chk_save = new QCheckBox("Save the file list, to reopen the set later:");
     chk_save->setChecked(st.value("combine/save_list", true).toBool());
     chk_save->setToolTip("A small text file (.trslist) naming these files, one per line, "

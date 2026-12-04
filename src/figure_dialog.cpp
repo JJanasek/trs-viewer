@@ -1,4 +1,5 @@
 #include "figure_dialog.h"
+#include "gui_common.h"
 #include "movable_dialog.h"
 
 #include <QClipboard>
@@ -48,38 +49,28 @@ struct FigureSettings {
     int    format    = 0;          // 0 PDF, 1 SVG, 2 PNG
     int    dpi       = 600;
 
+    // Every field with its settings key, for load() and save().
+    template <class Self, class V> static void visit(Self& f, V&& v) {
+        v("preset", f.preset);       v("width_cm", f.width_cm);   v("height_cm", f.height_cm);
+        v("font", f.font);           v("font_pt", f.font_pt);     v("line_pt", f.line_pt);
+        v("legend", f.legend);       v("grid", f.grid);           v("box", f.box);
+        v("title", f.title);         v("transparent", f.transparent);
+        v("mono", f.mono);           v("format", f.format);       v("dpi", f.dpi);
+    }
     static FigureSettings load() {
-        QSettings st("trs-viewer", "trs-viewer");
+        QSettings st = appSettings();
         FigureSettings f;
         st.beginGroup("figure");
-        f.preset    = st.value("preset", f.preset).toInt();
-        f.width_cm  = st.value("width_cm", f.width_cm).toDouble();
-        f.height_cm = st.value("height_cm", f.height_cm).toDouble();
-        f.font      = st.value("font", f.font).toInt();
-        f.font_pt   = st.value("font_pt", f.font_pt).toDouble();
-        f.line_pt   = st.value("line_pt", f.line_pt).toDouble();
-        f.legend    = st.value("legend", f.legend).toInt();
-        f.grid      = st.value("grid", f.grid).toBool();
-        f.box       = st.value("box", f.box).toBool();
-        f.title     = st.value("title", f.title).toBool();
-        f.transparent = st.value("transparent", f.transparent).toBool();
-        f.mono      = st.value("mono", f.mono).toBool();
-        f.format    = st.value("format", f.format).toInt();
-        f.dpi       = st.value("dpi", f.dpi).toInt();
+        visit(f, [&st](const char* key, auto& field) {
+            field = st.value(key, field).template value<std::decay_t<decltype(field)>>();
+        });
         st.endGroup();
         return f;
     }
     void save() const {
-        QSettings st("trs-viewer", "trs-viewer");
+        QSettings st = appSettings();
         st.beginGroup("figure");
-        st.setValue("preset", preset);       st.setValue("width_cm", width_cm);
-        st.setValue("height_cm", height_cm); st.setValue("font", font);
-        st.setValue("font_pt", font_pt);     st.setValue("line_pt", line_pt);
-        st.setValue("legend", legend);       st.setValue("grid", grid);
-        st.setValue("box", box);             st.setValue("title", title);
-        st.setValue("transparent", transparent);
-        st.setValue("mono", mono);
-        st.setValue("format", format);       st.setValue("dpi", dpi);
+        visit(*this, [&st](const char* key, const auto& field) { st.setValue(key, field); });
         st.endGroup();
     }
     FigureStyle style() const {
@@ -397,16 +388,15 @@ void showFigureExportDialog(PlotWidget* pw, QWidget* parent) {
     });
     QObject::connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     QObject::connect(btn_export, &QPushButton::clicked, &dlg, [&]() {
-        QSettings st("trs-viewer", "trs-viewer");
         const QString ext = formatExt(cfg->format);
-        QString dir = st.value("recentDir/figure").toString();
+        const QString dir = recentDir("figure");
         QString base = data->title.isEmpty() ? QString("figure") : data->title;
         base.replace(QRegularExpression("[^A-Za-z0-9_-]+"), "_");
         const QString path = movableSaveFileName(&dlg, "Export Figure",
             QDir(dir).filePath(base.left(60) + "." + ext),
             QString("%1 (*.%2)").arg(cmb_fmt->currentText().section(" —", 0, 0)).arg(ext));
         if (path.isEmpty()) return;
-        st.setValue("recentDir/figure", QFileInfo(path).absolutePath());
+        updateRecentDir("figure", path);
         QString err;
         QString out = path;
         if (QFileInfo(out).suffix().toLower() != ext) out += "." + ext;

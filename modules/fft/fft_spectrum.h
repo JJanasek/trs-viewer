@@ -7,9 +7,6 @@
 #include <cstdint>
 #include <vector>
 
-// Smallest power of two ≥ n (n ≤ 1 → 1).
-int64_t nextPow2(int64_t n);
-
 // What spectrumOf() reports per bin.
 enum class SpectrumOut { Amplitude = 0, Decibel = 1, Phase = 2 };
 

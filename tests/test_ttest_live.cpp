@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "support/trs_test.h"
 #include "ttest_run.h"
 
 #include <algorithm>
@@ -16,10 +17,7 @@ namespace {
 constexpr int kNS       = 32;
 constexpr int kLeakAt   = 7;
 
-float noise(int t, int s) {
-    const double x = std::sin((t * 131 + s * 17) * 12.9898) * 43758.5453;
-    return static_cast<float>(x - std::floor(x)) - 0.5f;
-}
+float noise(int t, int s) { return trs_test::hashNoise(t, s); }
 
 struct TraceSet {
     std::vector<float>   samples;

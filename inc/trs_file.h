@@ -167,6 +167,9 @@ public:
     void willNeed(int32_t trace_idx, int64_t sample_offset, int64_t count) const;
 
 private:
+    // Opens and maps path (closing what was open); false, with error set, when
+    // it fails or the file is smaller than min_size (message too_small).
+    bool mapFile(const std::string& path, size_t min_size, const char* too_small, std::string& error);
     bool    parseHeader(const uint8_t* data, size_t size, std::string& error);
     // Combined mode: the part holding global trace_idx and the trace's index
     // in it; nullptr if out of range.

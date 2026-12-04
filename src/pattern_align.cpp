@@ -52,12 +52,10 @@ bool alignPattern(TrsFile* file,
     auto coarseProgress = [&](int done, int total) {
         return !progress || progress(done, 2 * std::max(1, total));
     };
-    const bool ok = (def.method == PatternDef::Method::Peak)
-        ? alignByPeak(file, pipeline, first_trace, num_traces, def.ref_offset, def.ref_count,
-                      start, L, def.search_half, def.peak_abs, coarse, coarseProgress, error)
-        : alignByXCorr(file, pipeline, first_trace, num_traces, def.ref_offset, def.ref_count,
-                       start, L, def.search_half, -2.0f, coarse, coarseProgress, error);
-    if (!ok) return false;
+    if (!alignWith(def.method == PatternDef::Method::Peak, file, pipeline, first_trace, num_traces,
+                   def.ref_offset, def.ref_count, start, L, def.search_half, def.peak_abs, -2.0f,
+                   coarse, coarseProgress, error))
+        return false;
     out.shifts = coarse.shifts;
     out.scores = coarse.scores;
     const std::vector<float> coarse_scores = coarse.scores;
@@ -123,13 +121,13 @@ bool alignPattern(TrsFile* file,
                     const int32_t ti = def.ref_offset + k;
                     const int32_t sh = out.shifts[static_cast<size_t>(ti)];
                     if (sh == kAlignDiscardShift) continue;
-                    readShiftedWindow(file, first_trace + ti, start + sh, L, 0, 0, buf.data());
+                    if (!readShiftedWindow(file, first_trace + ti, start + sh, L, 0, 0, buf.data())) continue;
                     applyPipeline(stages, buf.data(), L);
                     decimate(buf.data(), L, dec, small.data());
                     for (int64_t q = 0; q < Ld; q++) tmpl[static_cast<size_t>(q)] += small[static_cast<size_t>(q)];
                     used++;
                 }
-                if (used == 0) { error = "The reference trace was discarded."; return false; }
+                if (used == 0) { error = "The reference trace was discarded or can't be read."; return false; }
             }
             // The same NCC as the coarse stage (dsp.h).
             const NccTemplate ncc(tmpl.data(), Ld);
@@ -153,7 +151,11 @@ bool alignPattern(TrsFile* file,
                     const int32_t sh = out.shifts[static_cast<size_t>(ti)];
                     if (sh == kAlignDiscardShift) continue;
                     float* w = bufs[tid].data();
-                    readShiftedWindow(file, first_trace + ti, start + sh - r * dec, wlen, 0, 0, w);
+                    if (!readShiftedWindow(file, first_trace + ti, start + sh - r * dec, wlen, 0, 0, w)) {
+                        out.shifts[static_cast<size_t>(ti)] = kAlignDiscardShift;   // unreadable
+                        out.scores[static_cast<size_t>(ti)] = -1.0f;
+                        continue;
+                    }
                     applyPipeline(stages[tid], w, wlen);
                     const float* x = w;
                     if (dec > 1) { decimate(w, wlen, dec, smalls[tid].data()); x = smalls[tid].data(); }

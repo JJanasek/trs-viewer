@@ -21,6 +21,7 @@
 // points): each offset costs about one univariate pass, no resampling.
 
 #include "processing.h"
+#include "trace_window.h"   // shiftOf
 #include "ttest.h"
 #include "trs_file.h"
 
@@ -37,6 +38,11 @@ struct BivariateWindow {
     int64_t raw_len   = 0;
     std::vector<int32_t> shifts;     // empty = none; kAlignDiscardShift excludes a trace
     int32_t shifts_first_trace = 0;
+
+    // Whether trace src_idx has a usable shift here (always, without shifts).
+    bool usable(int32_t src_idx) const {
+        return shiftOf(shifts, shifts_first_trace, src_idx).has_value();
+    }
 };
 
 struct BivariateResult {

@@ -142,30 +142,27 @@ bool TrsFile::openFromArray(const float* samples, int32_t n_traces, int32_t n_sa
     return true;
 }
 
-bool TrsFile::open(const std::string& path, std::string& error) {
+bool TrsFile::mapFile(const std::string& path, size_t min_size, const char* too_small,
+                      std::string& error) {
     close();
     path_ = path;
-
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) {
         error = "Cannot open file: " + path;
         return false;
     }
-
     struct stat st;
     if (fstat(fd_, &st) != 0) {
         error = "Cannot stat file";
         ::close(fd_); fd_ = -1;
         return false;
     }
-
     mmap_size_ = static_cast<size_t>(st.st_size);
-    if (mmap_size_ == 0) {
-        error = "File is empty";
+    if (mmap_size_ < std::max<size_t>(1, min_size)) {
+        error = too_small;
         ::close(fd_); fd_ = -1;
         return false;
     }
-
     // Deliberately lazy (no MAP_POPULATE): pre-faulting the whole mapping
     // here would block this call — and the caller's UI thread — for as long
     // as it takes to read the entire file from disk, with no way to show
@@ -179,9 +176,13 @@ bool TrsFile::open(const std::string& path, std::string& error) {
         ::close(fd_); fd_ = -1;
         return false;
     }
-
-    // Sequential hint for header parsing; switch to random after
+    // Sequential hint for header parsing; open() switches to random after.
     madvise(mmap_ptr_, mmap_size_, MADV_SEQUENTIAL);
+    return true;
+}
+
+bool TrsFile::open(const std::string& path, std::string& error) {
+    if (!mapFile(path, 1, "File is empty", error)) return false;
 
     bool ok = parseHeader(static_cast<const uint8_t*>(mmap_ptr_), mmap_size_, error);
 
@@ -329,40 +330,8 @@ bool writeTraceList(const std::string& list_path, const std::vector<std::string>
 }
 
 bool TrsFile::openNpy(const std::string& path, std::string& error) {
-    close();
-    path_ = path;
-
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) {
-        error = "Cannot open file: " + path;
-        return false;
-    }
-
-    struct stat st;
-    if (fstat(fd_, &st) != 0) {
-        error = "Cannot stat file";
-        ::close(fd_); fd_ = -1;
-        return false;
-    }
-
-    mmap_size_ = static_cast<size_t>(st.st_size);
-    if (mmap_size_ < 10) {
-        error = "File is too small to be a NumPy (.npy) file";
-        ::close(fd_); fd_ = -1;
-        return false;
-    }
-
-    // See open() — lazy mapping on purpose, no MAP_POPULATE.
-    mmap_ptr_ = mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (mmap_ptr_ == MAP_FAILED) {
-        error = "mmap failed";
-        mmap_ptr_ = nullptr;
-        ::close(fd_); fd_ = -1;
-        return false;
-    }
-
+    if (!mapFile(path, 10, "File is too small to be a NumPy (.npy) file", error)) return false;
     const auto* base = static_cast<const uint8_t*>(mmap_ptr_);
-    madvise(mmap_ptr_, mmap_size_, MADV_SEQUENTIAL);
 
     NpyHeader npy;
     if (!parseNpyHeader(base, mmap_size_, npy, error)) { close(); return false; }

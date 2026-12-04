@@ -177,6 +177,45 @@ TEST(Npz, SavedArchiveReadsBack) {
     EXPECT_EQ(e.at("b.npy"), b);
 }
 
+// A corrupt archive's sizes are checked against the file before anything
+// is allocated or read: an error, not a 4 GB allocation or garbage.
+TEST(Npz, CorruptSizesAreRefused) {
+    QTemporaryDir dir;
+    const QString path = dir.filePath("a.npz");
+    QString err;
+    ASSERT_TRUE(saveNpz(path, {{"a.npy", std::vector<uint8_t>(100, 7)}}, err)) << err.toStdString();
+    QFile f(path);
+    ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+    const QByteArray good = f.readAll();
+    f.close();
+    const int eocd = good.size() - 22;
+    const auto u32 = [](const QByteArray& b, int at) {
+        return uint32_t(uint8_t(b[at])) | uint32_t(uint8_t(b[at + 1])) << 8
+             | uint32_t(uint8_t(b[at + 2])) << 16 | uint32_t(uint8_t(b[at + 3])) << 24;
+    };
+    const int cd = static_cast<int>(u32(good, eocd + 16));
+    auto writeVariant = [&](const QByteArray& bytes) {
+        QFile w(path);
+        EXPECT_TRUE(w.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        w.write(bytes);
+    };
+    Entries e;
+    // The entry claims 0xF0000000 bytes.
+    QByteArray huge = good;
+    for (int k : {20, 24}) {
+        huge[cd + k] = 0; huge[cd + k + 1] = 0; huge[cd + k + 2] = 0; huge[cd + k + 3] = char(0xF0);
+    }
+    writeVariant(huge);
+    EXPECT_FALSE(loadNpz(path, e, err));
+    EXPECT_TRUE(err.contains("corrupt")) << err.toStdString();
+    // The central directory claims to be larger than the file.
+    QByteArray big_cd = good;
+    big_cd[eocd + 14] = char(0x7F);
+    writeVariant(big_cd);
+    EXPECT_FALSE(loadNpz(path, e, err));
+    EXPECT_TRUE(err.contains("corrupt")) << err.toStdString();
+}
+
 TEST(Npz, LabelsNextToAMatrix) {
     QTemporaryDir dir;
     const QString npy_path = dir.filePath("traces.npy");

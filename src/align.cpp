@@ -18,15 +18,16 @@
 // an overlapping STFT can expand it) — the buffer is pre-sized for whichever
 // is larger, same contract as every other pipeline call site (t-test, CPA,
 // xcorr, main plot). The caller maps positions found in the returned buffer
-// back to raw offsets with rescaleIndex().
+// back to raw offsets with rescaleIndex(). Empty when the trace can't be read.
 static std::vector<float> loadProcessed(
     TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
     int32_t trace_idx, int64_t first_sample, int64_t count)
 {
-    // room for the largest stage of the in-place pipeline
-    std::vector<float> buf(static_cast<size_t>(std::max<int64_t>(0, peakCountForRaw(pipeline, count))), 0.0f);
-    readShiftedWindow(file, trace_idx, first_sample, count, 0, 0, buf.data());
-    const int64_t n_out = applyPipeline(pipeline, buf.data(), count);
+    std::vector<float> buf;
+    int64_t n_out = 0;
+    if (loadProcessedTrace(file, pipeline, trace_idx, first_sample, count, {}, 0, 0, 0, buf, n_out)
+        != TraceLoad::Ok)
+        return {};
     buf.resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
     return buf;
 }
@@ -184,7 +185,10 @@ bool alignByPeak(
         if (s_len <= 0) continue;
 
         auto sbuf = loadProcessed(file, pipeline, first_trace + ti, s_start, s_len);
-        if (sbuf.empty()) continue;
+        if (sbuf.empty()) {   // unreadable: no peak to align on
+            out.shifts[static_cast<size_t>(ti)] = kAlignDiscardShift;
+            continue;
+        }
         int64_t local_peak_proc = argPeak(sbuf.data(),
                                           static_cast<int64_t>(sbuf.size()), use_abs);
         int64_t local_peak = rescaleIndex(
@@ -198,6 +202,18 @@ bool alignByPeak(
 
     if (progress) progress(num_traces, num_traces);
     return true;
+}
+
+bool alignWith(bool peak, TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
+               int32_t first_trace, int32_t num_traces, int32_t ref_offset, int32_t ref_count,
+               int64_t ref_first, int64_t ref_len, int32_t search_half, bool peak_use_abs,
+               float min_corr, AlignResult& out, AlignProgress progress, std::string& err)
+{
+    if (peak)
+        return alignByPeak(file, pipeline, first_trace, num_traces, ref_offset, ref_count, ref_first,
+                           ref_len, search_half, peak_use_abs, out, progress, err);
+    return alignByXCorr(file, pipeline, first_trace, num_traces, ref_offset, ref_count, ref_first,
+                        ref_len, search_half, min_corr, out, progress, err);
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +319,11 @@ bool alignByXCorr(
 
             auto& pipeline_local = thread_pipelines[static_cast<size_t>(workerIndex())];
             auto sbuf = loadProcessed(file, pipeline_local, first_trace + ti, sbuf_first, sbuf_len);
+            if (sbuf.empty()) {   // unreadable: dropped whatever the threshold
+                out.scores[static_cast<size_t>(ti)] = -1.0f;
+                out.shifts[static_cast<size_t>(ti)] = kAlignDiscardShift;
+                continue;
+            }
             const int64_t L_proc = static_cast<int64_t>(sbuf.size());
 
             float   local_best_ncc = -2.0f;   // < any real NCC; stays if no window fits

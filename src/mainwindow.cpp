@@ -168,7 +168,7 @@ MainWindow::MainWindow(QWidget* parent)
         QMessageBox::critical(this, "Analysis failed", QString("%1\n\n%2").arg(title, why));
     });
 
-    theme_idx_ = std::clamp(QSettings("trs-viewer", "trs-viewer").value("ui/theme", 2).toInt(), 0, 2);
+    theme_idx_ = std::clamp(appSettings().value("ui/theme", 2).toInt(), 0, 2);
     applyAppTheme(themeChoiceIsDark(static_cast<ThemeChoice>(theme_idx_)));
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     // "System" follows the desktop's light/dark switch live (Qt 6.5+; older
@@ -1060,7 +1060,7 @@ void MainWindow::onTabMoved(int from, int to) {
 static constexpr int kMaxRecentFiles = 10;
 
 QStringList MainWindow::recentFiles() {
-    return QSettings("trs-viewer", "trs-viewer").value("recentFiles").toStringList();
+    return appSettings().value("recentFiles").toStringList();
 }
 
 void MainWindow::addRecentFile(const QString& path) {
@@ -1069,7 +1069,7 @@ void MainWindow::addRecentFile(const QString& path) {
     list.removeAll(abs);
     list.prepend(abs);
     while (list.size() > kMaxRecentFiles) list.removeLast();
-    QSettings("trs-viewer", "trs-viewer").setValue("recentFiles", list);
+    appSettings().setValue("recentFiles", list);
 }
 
 void MainWindow::openAnyFile(const QString& path) {
@@ -1097,7 +1097,7 @@ void MainWindow::refreshRecentLists() {
         else {
             recent_menu_->addSeparator();
             connect(recent_menu_->addAction("Clear List"), &QAction::triggered, this, [this]() {
-                QSettings("trs-viewer", "trs-viewer").remove("recentFiles");
+                appSettings().remove("recentFiles");
                 // Rebuilding the menu deletes this very action: not while
                 // it is still emitting.
                 QTimer::singleShot(0, this, [this]() { refreshRecentLists(); });
@@ -1667,10 +1667,7 @@ void MainWindow::onOpenFile() {
 // parameters (TRS v2 metadata such as scope settings and keys) and the
 // per-trace fields. Long values wrap; Copy puts it all on the clipboard as text.
 void MainWindow::onShowFileDetails() {
-    if (!hasTraceDs() || !activeDs().file) {
-        QMessageBox::information(this, "File Details", "No file loaded.");
-        return;
-    }
+    if (!requireTraceFile(this, "File Details")) return;
     const TrsFile& f = *activeDs().file;
     const TrsHeader& h = f.header();
     const QLocale loc;
@@ -1757,10 +1754,7 @@ void MainWindow::onShowFileDetails() {
 }
 
 void MainWindow::onWarmPageCache() {
-    if (!hasTraceDs() || !activeDs().file) {
-        QMessageBox::information(this, "Warm Page Cache", "No file loaded.");
-        return;
-    }
+    if (!requireTraceFile(this, "Warm Page Cache")) return;
     prefetchWithProgress(activeDs().file,
         "Warming page cache for " + activeDs().display_name + "…");
 }
@@ -2135,6 +2129,11 @@ bool MainWindow::addAlignedTraces(PlotWidget* pw, TrsFile* file, const Pipeline&
     return true;
 }
 
+// False, after telling the user, when the active tab has no trace file.
+bool MainWindow::requireTraceFile(QWidget* parent, const QString& title) {
+    return requireFile(hasTraceDs() ? activeDs().file : nullptr, parent, title);
+}
+
 void MainWindow::rebakeAlignedView() {
     Dataset& ds = activeDs();
     if (ds.plot_file_backed || ds.align_n_samples <= 0 || !ds.file) return;
@@ -2305,7 +2304,7 @@ void MainWindow::onMeasurementUpdated(int64_t s1, double v1,
 
 void MainWindow::onThemeChanged(int index) {
     theme_idx_ = std::clamp(index, 0, 2);
-    QSettings("trs-viewer", "trs-viewer").setValue("ui/theme", theme_idx_);
+    appSettings().setValue("ui/theme", theme_idx_);
     applyAppTheme(themeChoiceIsDark(static_cast<ThemeChoice>(theme_idx_)));
 
     // Every plot follows — main tabs, result tabs and plots in open dialogs.
@@ -2473,7 +2472,7 @@ struct TraceExportOptions {
 
 // Runs an export (file_format.h) behind a progress dialog. Reaching the
 // maximum resets a QProgressDialog, which clears a Cancel pressed during the
-// last trace, so the cancel is kept in a flag. err is "Export cancelled." when
+// last trace, so the cancel is kept in a flag. err is kExportCancelled when
 // the user cancelled.
 static bool runExport(QWidget* parent, const QString& label, const FileFormatInfo& fmt,
                       const QString& path, TrsFile* src, const TraceExportRange& range,
@@ -2587,9 +2586,7 @@ void MainWindow::onExportFormat(const QString& format_id) {
 // output window — the same choices for every format.
 void MainWindow::exportTraces(const FileFormatInfo& fmt) {
     const QString title = QString("Export as %1").arg(fmt.name);
-    if (!hasTraceDs()) {
-        QMessageBox::information(this, title, "No file loaded."); return;
-    }
+    if (!requireTraceFile(this, title)) return;
     // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
     const std::shared_ptr<TrsFile> run_file = activeDs().file;
     const TrsHeader& h = run_file->header();
@@ -2635,7 +2632,7 @@ void MainWindow::exportTraces(const FileFormatInfo& fmt) {
     const bool ok = runExport(this, "Exporting…", fmt, path, run_file.get(), output->range(),
                               output->pipeline, err, n_written, note);
     if (!ok) {
-        if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
+        if (err != kExportCancelled) QMessageBox::critical(this, "Export failed", err);
     } else {
         QMessageBox::information(this, "Exported",
             QString("Saved %1 traces of %2 samples to:\n%3%4").arg(n_written).arg(output->output_samples)
@@ -2695,7 +2692,7 @@ void MainWindow::onImportTraceSubset() {
     int32_t n_written = 0;
     if (!runExport(this, "Writing subset…", *FileFormatRegistry::instance().find("trs"), out_path, &src, range, {},
                    err, n_written, note)) {
-        if (err != "Export cancelled.") QMessageBox::critical(this, "Import failed", err);
+        if (err != kExportCancelled) QMessageBox::critical(this, "Import failed", err);
         return;
     }
     if (!note.isEmpty())
@@ -3246,10 +3243,7 @@ static bool runAddLabelDialog(QWidget* parent, int max_byte, LabelDef& def)
 }
 
 void MainWindow::onExportDataset() {
-    if (!hasTraceDs()) {
-        QMessageBox::information(this, "Export Dataset", "No file loaded.");
-        return;
-    }
+    if (!requireTraceFile(this, "Export Dataset")) return;
     // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
     const std::shared_ptr<TrsFile> run_file = activeDs().file;
     const TrsHeader& h = run_file->header();
@@ -3413,8 +3407,12 @@ void MainWindow::onExportDataset() {
                 label_vals[li][ti] = labels[li].compute(data_bytes);
         }
 
-        // Samples
-        readShiftedWindow(run_file.get(), src_idx, s_first, raw_ns, 0, 0, trace_buf.data());
+        // Samples: an unreadable trace fails the export rather than
+        // writing a row of zeros as if it were data.
+        if (!readShiftedWindow(run_file.get(), src_idx, s_first, raw_ns, 0, 0, trace_buf.data())) {
+            QMessageBox::critical(this, "Export Dataset", QString("Cannot read trace %1.").arg(src_idx));
+            return;
+        }
         const int64_t n_out = applyPipeline(ds_pipeline, trace_buf.data(), raw_ns);
 
         float* row = traces_flat.data() + static_cast<size_t>(ti) * static_cast<size_t>(eff_ns);

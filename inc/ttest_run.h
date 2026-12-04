@@ -41,7 +41,7 @@ struct TTestLive {
     // around 10% of the run time.
     int32_t snapshot_every  = 0;
     double  min_interval_ms = 400.0;
-    float   threshold       = 4.5f;   // for LiveTTestSnapshot::n_exceed
+    float   threshold       = kTvlaThreshold;   // for LiveTTestSnapshot::n_exceed
 
     // Called on the worker thread. Must not touch widgets directly.
     std::function<void(std::shared_ptr<const LiveTTestSnapshot>)> on_snapshot;

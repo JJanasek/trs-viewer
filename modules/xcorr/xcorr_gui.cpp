@@ -15,12 +15,10 @@
 #include "theme.h"
 #include "xcorr.h"
 
-#include <QToolButton>
 #include <QPointer>
 #include <QListWidgetItem>
 #include <QApplication>
 #include <QCheckBox>
-#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -607,10 +605,7 @@ void runXCorr(Workspace& ws) {
                                        .arg(kTraceColours));
         pfl->addRow(is_tm ? "First trace row:" : "First row:", sp_pick_first);
         pfl->addRow("Count:", sp_pick_count);
-        auto* pick_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        QObject::connect(pick_bb, &QDialogButtonBox::accepted, &pick, &QDialog::accept);
-        QObject::connect(pick_bb, &QDialogButtonBox::rejected, &pick, &QDialog::reject);
-        pfl->addRow(pick_bb);
+        addOkCancel(pfl, &pick);
         if (pick.exec() != QDialog::Accepted) return;
 
         int32_t sel_first = static_cast<int32_t>(sp_pick_first->value());

@@ -105,3 +105,9 @@ bool alignByXCorr(
     AlignResult&   out,
     AlignProgress  progress,
     std::string&   error);
+
+// alignByPeak (peak: peak_use_abs applies) or alignByXCorr (min_corr applies).
+bool alignWith(bool peak, TrsFile* file, const std::vector<std::shared_ptr<ITransform>>& pipeline,
+               int32_t first_trace, int32_t num_traces, int32_t ref_offset, int32_t ref_count,
+               int64_t ref_first, int64_t ref_len, int32_t search_half, bool peak_use_abs,
+               float min_corr, AlignResult& out, AlignProgress progress, std::string& err);

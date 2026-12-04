@@ -27,6 +27,19 @@ const char* windowName(WindowKind k);
 // n coefficients of the symmetric window (n − 1 in the denominator).
 std::vector<float> windowCoeffs(WindowKind kind, int64_t n);
 
+// windowCoeffs() of the last (window, n) asked for, kept for the next call.
+class WindowCache {
+public:
+    const std::vector<float>& get(WindowKind w, int64_t n) {
+        if (n != n_ || w != w_) { coeffs_ = windowCoeffs(w, n); n_ = n; w_ = w; }
+        return coeffs_;
+    }
+private:
+    std::vector<float> coeffs_;
+    int64_t n_ = -1;
+    WindowKind w_ = WindowKind::Rectangular;
+};
+
 // Forward and inverse FFTs of one length at a time. Eigen's FFT corrupts its
 // plan cache when one instance sees a new length, so the plan is rebuilt
 // whenever the length changes. Not thread-safe: one instance per thread.
@@ -49,6 +62,9 @@ private:
 // |X_k| / n, doubled for every bin that stands for two (a positive and a
 // negative frequency): all but DC and, for even n, Nyquist. half has
 // n/2 + 1 bins; out gets as many.
+// Smallest power of two ≥ n (n ≤ 1 → 1).
+int64_t nextPow2(int64_t n);
+
 void oneSidedAmplitude(const std::complex<float>* half, int64_t n, float* out);
 
 // A frequency as a fraction of Nyquist (0..1) and bin k of an n-point FFT:

@@ -12,7 +12,6 @@
 #include <QAbstractItemView>
 #include <QListWidget>
 #include <QPointer>
-#include <QApplication>
 #include <QCheckBox>
 #include <QDialog>
 #include <QFormLayout>
@@ -20,7 +19,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
-#include <QProgressDialog>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>

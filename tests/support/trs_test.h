@@ -12,6 +12,8 @@
 
 #include "trs_file.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <random>
 #include <vector>
@@ -20,6 +22,25 @@ namespace trs_test {
 
 // For the core runs' progress(done, total) parameter.
 inline bool noProgress(int64_t, int64_t) { return true; }
+
+// Deterministic noise from a seed (splitmix64): uniform in [0, 1), and
+// standard normal (Box–Muller). The same values on every platform.
+inline double u01(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return static_cast<double>(x >> 11) / 9007199254740992.0;
+}
+inline double gauss(uint64_t seed) {
+    const double a = std::max(1e-12, u01(seed * 2 + 1)), b = u01(seed * 2 + 2);
+    return std::sqrt(-2 * std::log(a)) * std::cos(6.283185307179586 * b);
+}
+// Hash noise in [-0.5, 0.5) for trace t, sample s.
+inline float hashNoise(int t, int s) {
+    const double x = std::sin((t * 131 + s * 17) * 12.9898) * 43758.5453;
+    return static_cast<float>(x - std::floor(x)) - 0.5f;
+}
 
 // One trace of a file as it is stored (no pipeline).
 inline std::vector<float> rowOf(const TrsFile& f, int32_t trace) {

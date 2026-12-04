@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 // ---------------------------------------------------------------------------
 // Minimal uncompressed NPZ writer (ZIP STORE method, no compression).
@@ -178,130 +179,141 @@ bool saveNpz(const QString& path,
 // Supports STORE (method 0) and DEFLATE (method 8) compression.
 // ---------------------------------------------------------------------------
 
+namespace {
+uint16_t rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+uint32_t rd32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8)
+         | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+}  // namespace
+
 bool loadNpz(const QString& path,
              std::map<std::string, std::vector<uint8_t>>& entries,
              QString& err)
 {
-    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "rb");
+    std::unique_ptr<FILE, int (*)(FILE*)> file(std::fopen(path.toLocal8Bit().constData(), "rb"), std::fclose);
+    FILE* fp = file.get();
     if (!fp) { err = "Cannot open: " + path; return false; }
+    // Reads n bytes at off; false when the file doesn't have them.
+    auto readAt = [fp](long off, void* out, size_t n) {
+        return std::fseek(fp, off, SEEK_SET) == 0 && std::fread(out, 1, n, fp) == n;
+    };
 
-    // Find end-of-central-directory by scanning backwards
-    std::fseek(fp, 0, SEEK_END);
-    long file_size = std::ftell(fp);
-    if (file_size < 22) { std::fclose(fp); err = "File too small to be NPZ."; return false; }
+    if (std::fseek(fp, 0, SEEK_END) != 0) { err = "Cannot read: " + path; return false; }
+    const long file_size = std::ftell(fp);
+    if (file_size < 22) { err = "File too small to be NPZ."; return false; }
 
-    const int max_search = std::min((long)65558, file_size);
+    // The end-of-central-directory record, searched for backwards.
+    const long max_search = std::min(65558L, file_size);
     std::vector<uint8_t> tail(static_cast<size_t>(max_search));
-    std::fseek(fp, file_size - max_search, SEEK_SET);
-    std::fread(tail.data(), 1, tail.size(), fp);
-
+    if (!readAt(file_size - max_search, tail.data(), tail.size())) { err = "Cannot read: " + path; return false; }
     int eocd_off = -1;
-    for (int i = static_cast<int>(tail.size()) - 22; i >= 0; i--) {
-        if (tail[i] == 0x50 && tail[i+1] == 0x4B && tail[i+2] == 0x05 && tail[i+3] == 0x06) {
-            eocd_off = i;
-            break;
-        }
-    }
-    if (eocd_off < 0) { std::fclose(fp); err = "No EOCD found; not a valid ZIP/NPZ."; return false; }
+    for (int i = static_cast<int>(tail.size()) - 22; i >= 0; i--)
+        if (rd32(tail.data() + i) == 0x06054b50u) { eocd_off = i; break; }
+    if (eocd_off < 0) { err = "No EOCD found; not a valid ZIP/NPZ."; return false; }
 
     const uint8_t* eocd = tail.data() + eocd_off;
-    uint16_t n_entries  = static_cast<uint16_t>(eocd[8])  | (static_cast<uint16_t>(eocd[9])  << 8);
-    uint32_t cd_size    = static_cast<uint32_t>(eocd[12]) | (static_cast<uint32_t>(eocd[13]) << 8)
-                        | (static_cast<uint32_t>(eocd[14]) << 16) | (static_cast<uint32_t>(eocd[15]) << 24);
-    uint32_t cd_offset  = static_cast<uint32_t>(eocd[16]) | (static_cast<uint32_t>(eocd[17]) << 8)
-                        | (static_cast<uint32_t>(eocd[18]) << 16) | (static_cast<uint32_t>(eocd[19]) << 24);
-
-    std::vector<uint8_t> cd(cd_size);
-    std::fseek(fp, static_cast<long>(cd_offset), SEEK_SET);
-    if (std::fread(cd.data(), 1, cd_size, fp) != cd_size) {
-        std::fclose(fp); err = "Cannot read central directory."; return false;
+    const uint16_t n_entries = rd16(eocd + 8);
+    const uint32_t cd_size   = rd32(eocd + 12);
+    const uint32_t cd_offset = rd32(eocd + 16);
+    // Sizes come from the file: check them against it before allocating.
+    if (static_cast<int64_t>(cd_offset) + cd_size > file_size) {
+        err = "The central directory runs past the end of the file (corrupt or truncated NPZ).";
+        return false;
     }
+    std::vector<uint8_t> cd(cd_size);
+    if (!readAt(static_cast<long>(cd_offset), cd.data(), cd_size)) { err = "Cannot read central directory."; return false; }
 
     size_t pos = 0;
     for (uint16_t ei = 0; ei < n_entries; ei++) {
-        if (pos + 46 > cd.size()) break;
-        if (cd[pos] != 0x50 || cd[pos+1] != 0x4B || cd[pos+2] != 0x01 || cd[pos+3] != 0x02) break;
-        uint16_t method   = static_cast<uint16_t>(cd[pos+10]) | (static_cast<uint16_t>(cd[pos+11]) << 8);
-        uint32_t comp_sz  = static_cast<uint32_t>(cd[pos+20]) | (static_cast<uint32_t>(cd[pos+21]) << 8)
-                          | (static_cast<uint32_t>(cd[pos+22]) << 16) | (static_cast<uint32_t>(cd[pos+23]) << 24);
-        uint32_t uncomp_sz= static_cast<uint32_t>(cd[pos+24]) | (static_cast<uint32_t>(cd[pos+25]) << 8)
-                          | (static_cast<uint32_t>(cd[pos+26]) << 16) | (static_cast<uint32_t>(cd[pos+27]) << 24);
-        uint16_t fname_len= static_cast<uint16_t>(cd[pos+28]) | (static_cast<uint16_t>(cd[pos+29]) << 8);
-        uint16_t extra_len= static_cast<uint16_t>(cd[pos+30]) | (static_cast<uint16_t>(cd[pos+31]) << 8);
-        uint16_t comm_len = static_cast<uint16_t>(cd[pos+32]) | (static_cast<uint16_t>(cd[pos+33]) << 8);
-        uint32_t lh_offset= static_cast<uint32_t>(cd[pos+42]) | (static_cast<uint32_t>(cd[pos+43]) << 8)
-                          | (static_cast<uint32_t>(cd[pos+44]) << 16) | (static_cast<uint32_t>(cd[pos+45]) << 24);
-        std::string fname(reinterpret_cast<const char*>(cd.data() + pos + 46), fname_len);
-        pos += 46 + fname_len + extra_len + comm_len;
+        if (pos + 46 > cd.size() || rd32(cd.data() + pos) != 0x02014b50u) break;
+        const uint8_t* e = cd.data() + pos;
+        const uint16_t method    = rd16(e + 10);
+        const uint32_t comp_sz   = rd32(e + 20);
+        const uint32_t uncomp_sz = rd32(e + 24);
+        const uint16_t fname_len = rd16(e + 28);
+        const uint32_t lh_offset = rd32(e + 42);
+        if (pos + 46 + fname_len > cd.size()) break;
+        const std::string fname(reinterpret_cast<const char*>(e + 46), fname_len);
+        const QString qname = QString::fromStdString(fname);
+        pos += 46 + fname_len + rd16(e + 30) + rd16(e + 32);
 
         if (method != 0 && method != 8) {
             err = QString("Entry '%1' uses compression method %2; only STORE (0) and DEFLATE (8) are supported.")
-                      .arg(QString::fromStdString(fname)).arg(method);
-            std::fclose(fp); return false;
+                      .arg(qname).arg(method);
+            return false;
         }
-
-        // Read local file header to find data offset
-        std::fseek(fp, static_cast<long>(lh_offset) + 26, SEEK_SET);
-        uint8_t lh_extra[4] = {};
-        std::fread(lh_extra, 1, 4, fp);
-        uint16_t lh_fname_len = static_cast<uint16_t>(lh_extra[0]) | (static_cast<uint16_t>(lh_extra[1]) << 8);
-        uint16_t lh_extra_len = static_cast<uint16_t>(lh_extra[2]) | (static_cast<uint16_t>(lh_extra[3]) << 8);
-        long data_off = static_cast<long>(lh_offset) + 30 + lh_fname_len + lh_extra_len;
-        std::fseek(fp, data_off, SEEK_SET);
+        // The local header gives where the data starts.
+        uint8_t lh[4];
+        if (!readAt(static_cast<long>(lh_offset) + 26, lh, 4)) {
+            err = QString("Truncated header for entry '%1'.").arg(qname);
+            return false;
+        }
+        const int64_t data_off = static_cast<int64_t>(lh_offset) + 30 + rd16(lh) + rd16(lh + 2);
+        // STORE keeps the bytes as they are; DEFLATE can't expand more than ~1032×.
+        if (data_off + comp_sz > file_size || (method == 0 && comp_sz != uncomp_sz)
+            || (method == 8 && uncomp_sz > static_cast<uint64_t>(comp_sz) * 1032 + 1024)) {
+            err = QString("Entry '%1' has sizes that don't fit the file (corrupt or truncated NPZ).").arg(qname);
+            return false;
+        }
 
         std::vector<uint8_t> data(uncomp_sz);
         if (method == 0) {
-            // STORE — raw bytes
-            if (std::fread(data.data(), 1, uncomp_sz, fp) != uncomp_sz) {
-                err = QString("Truncated data for entry '%1'.").arg(QString::fromStdString(fname));
-                std::fclose(fp); return false;
+            if (!readAt(static_cast<long>(data_off), data.data(), uncomp_sz)) {
+                err = QString("Truncated data for entry '%1'.").arg(qname);
+                return false;
             }
         } else {
             // DEFLATE (raw, no zlib wrapper) — inflate with -MAX_WBITS
             std::vector<uint8_t> comp(comp_sz);
-            if (std::fread(comp.data(), 1, comp_sz, fp) != comp_sz) {
-                err = QString("Truncated compressed data for entry '%1'.").arg(QString::fromStdString(fname));
-                std::fclose(fp); return false;
+            if (!readAt(static_cast<long>(data_off), comp.data(), comp_sz)) {
+                err = QString("Truncated compressed data for entry '%1'.").arg(qname);
+                return false;
             }
             z_stream zs{};
-            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
-                err = "zlib inflateInit2 failed."; std::fclose(fp); return false;
-            }
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { err = "zlib inflateInit2 failed."; return false; }
             zs.next_in  = comp.data();
             zs.avail_in = static_cast<uInt>(comp_sz);
             zs.next_out = data.data();
             zs.avail_out= static_cast<uInt>(uncomp_sz);
-            int zret = inflate(&zs, Z_FINISH);
+            const int zret = inflate(&zs, Z_FINISH);
             inflateEnd(&zs);
             if (zret != Z_STREAM_END) {
-                err = QString("DEFLATE decompression failed for entry '%1' (zlib code %2).")
-                          .arg(QString::fromStdString(fname)).arg(zret);
-                std::fclose(fp); return false;
+                err = QString("DEFLATE decompression failed for entry '%1' (zlib code %2).").arg(qname).arg(zret);
+                return false;
             }
         }
         entries[fname] = std::move(data);
     }
-
-    std::fclose(fp);
     return true;
 }
+
+// The header of an NPY in memory, checked: a dtype we read, and the data
+// its shape needs all there.
+static bool checkedNpyHeader(const std::vector<uint8_t>& buf, NpyHeader& h, QString& err) {
+    std::string e;
+    if (!parseNpyHeader(buf.data(), buf.size(), h, e)) { err = QString::fromStdString(e); return false; }
+    if (!npySupported(h)) {
+        err = QString("Unsupported NPY dtype '%1'.").arg(QString::fromStdString(h.descr));
+        return false;
+    }
+    if (npyElementCount(h) > static_cast<int64_t>((buf.size() - h.data_offset) / static_cast<size_t>(h.elem_size))) {
+        err = "NPY data truncated: shorter than its shape.";
+        return false;
+    }
+    return true;
+}
+
 bool parseNpyBytes(const std::vector<uint8_t>& buf, std::vector<float>& data,
                    std::vector<int64_t>& shape, QString& err)
 {
     NpyHeader h;
-    std::string e;
-    if (!parseNpyHeader(buf.data(), buf.size(), h, e)) { err = QString::fromStdString(e); return false; }
-    if (!npySupported(h)) {
-        err = QString("Unsupported NPY dtype '%1'.").arg(QString::fromStdString(h.descr)); return false;
-    }
+    if (!checkedNpyHeader(buf, h, err)) return false;
     if (h.shape.empty()) { err = "The NPY array is a scalar."; return false; }
     if (h.fortran_order && h.shape.size() > 1) {
         err = "Fortran-ordered (column-major) NPY arrays are not supported."; return false;
     }
     const int64_t n = npyElementCount(h);
-    if (n > static_cast<int64_t>((buf.size() - h.data_offset) / static_cast<size_t>(h.elem_size))) {
-        err = "NPY data truncated."; return false;
-    }
     shape = h.shape;
     data.resize(static_cast<size_t>(n));
     const uint8_t* src = buf.data() + h.data_offset;
@@ -346,16 +358,8 @@ bool saveNpy(const QString& path, const std::string& dtype, const std::vector<in
 bool parseNpyArray(const std::vector<uint8_t>& buf, NpyArray& out, QString& err)
 {
     out = NpyArray{};
-    std::string e;
-    if (!parseNpyHeader(buf.data(), buf.size(), out, e)) { err = QString::fromStdString(e); return false; }
-    if (!npySupported(out)) {
-        err = QString("Unsupported dtype '%1' in NPY entry.").arg(QString::fromStdString(out.descr));
-        return false;
-    }
+    if (!checkedNpyHeader(buf, out, err)) return false;
     out.payload.assign(buf.begin() + static_cast<std::ptrdiff_t>(out.data_offset), buf.end());
-    if (npyElementCount(out) > static_cast<int64_t>(out.payload.size()) / out.elem_size) {
-        err = "NPY entry is truncated: its data is shorter than its shape."; return false;
-    }
     return true;
 }
 

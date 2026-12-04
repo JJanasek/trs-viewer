@@ -16,6 +16,9 @@ inline float welchT(double s0, double q0, double s1, double q1, double n0, doubl
     return denom > 0.0 ? static_cast<float>((mean0 - mean1) / denom) : 0.0f;
 }
 
+// The usual TVLA pass/fail threshold on |t|.
+constexpr float kTvlaThreshold = 4.5f;
+
 // Adds samples x[0..n) to per-sample running sums: sum[i] += x[i] and
 // sum2[i] += x[i]^2, in double. The kernel every class / group accumulator uses.
 inline void addMoments(double* sum, double* sum2, const float* x, int64_t n) {

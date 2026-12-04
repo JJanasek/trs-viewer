@@ -35,6 +35,12 @@ TransformEditorRegistry& TransformEditorRegistry::instance() {
 
 namespace {
 
+// Says why the input was refused; the editor then returns no stage.
+std::shared_ptr<ITransform> rejectInput(QWidget* parent, const QString& title, const QString& why) {
+    QMessageBox::critical(parent, title, why);
+    return nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // Harmonic Notch — a comb of notches at f0, 2·f0, …
 // ---------------------------------------------------------------------------
@@ -96,28 +102,22 @@ std::shared_ptr<ITransform> editHarmonicNotch(QWidget* parent, const TrsHeader& 
     if (d.exec() != QDialog::Accepted) return nullptr;
 
     const double nrm = f0.normalized(re.effectiveHz());
-    if (nrm <= 0.0) {
-        QMessageBox::critical(parent, "Harmonic Notch",
-            "f0 could not be resolved to a frequency.\n\n"
-            "Either set a sample rate, or enter f0 in × Nyquist units.");
-        return nullptr;
-    }
-    if (nrm >= 1.0) {
-        QMessageBox::critical(parent, "Harmonic Notch",
-            QString("f0 works out to %1 × Nyquist, which is at or above the "
-                     "highest frequency this data can represent.\n\n"
-                     "Check the sample rate.").arg(nrm, 0, 'f', 4));
-        return nullptr;
-    }
+    if (nrm <= 0.0)
+        return rejectInput(parent, "Harmonic Notch",
+                           "f0 could not be resolved to a frequency.\n\n"
+                           "Either set a sample rate, or enter f0 in × Nyquist units.");
+    if (nrm >= 1.0)
+        return rejectInput(parent, "Harmonic Notch",
+                           QString("f0 works out to %1 × Nyquist, which is at or above the "
+                           "highest frequency this data can represent.\n\n"
+                           "Check the sample rate.").arg(nrm, 0, 'f', 4));
 
     auto tx = std::make_shared<HarmonicNotchTransform>(
         static_cast<float>(nrm), sp_n->value(), static_cast<float>(sp_q->value()),
         chk_odd->isChecked(), chk_zp->isChecked());
-    if (tx->activeNotches() == 0) {
-        QMessageBox::critical(parent, "Harmonic Notch",
-                              "No notch fits below Nyquist at that f0.");
-        return nullptr;
-    }
+    if (tx->activeNotches() == 0)
+        return rejectInput(parent, "Harmonic Notch",
+                           "No notch fits below Nyquist at that f0.");
     return tx;
 }
 
@@ -265,10 +265,7 @@ std::shared_ptr<ITransform> editSpectralExcise(QWidget* parent, const TrsHeader&
     phase_form->addRow("Phase:", cmb_phase);
     vl->addLayout(phase_form);
 
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    vl->addWidget(bb);
-    QObject::connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-    QObject::connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    addOkCancel(phase_form, &d);
 
     refresh();
     if (d.exec() != QDialog::Accepted) return nullptr;
@@ -376,27 +373,21 @@ std::shared_ptr<ITransform> editPeriodicSubtract(QWidget* parent, const TrsHeade
     } else if (mode == 2) {
         const double eff_fs = re.effectiveHz() > 0.0 ? re.effectiveHz() : fs;
         const double nrm = fe.normalized(eff_fs);
-        if (nrm <= 0.0 || eff_fs <= 0.0) {
-            QMessageBox::critical(parent, "Periodic Subtract",
-                "Converting a frequency to a period needs a sample rate.\n\n"
-                "Set one, or specify the period in samples instead.");
-            return nullptr;
-        }
+        if (nrm <= 0.0 || eff_fs <= 0.0)
+            return rejectInput(parent, "Periodic Subtract",
+                               "Converting a frequency to a period needs a sample rate.\n\n"
+                               "Set one, or specify the period in samples instead.");
         // period = fs / f, and f = nrm * fs/2, so period = 2 / nrm.
         period = 2.0 / nrm;
-        if (period < 2.0) {
-            QMessageBox::critical(parent, "Periodic Subtract",
-                "That frequency is at or above Nyquist — its period would be "
-                "under two samples, which this data cannot represent.");
-            return nullptr;
-        }
+        if (period < 2.0)
+            return rejectInput(parent, "Periodic Subtract",
+                               "That frequency is at or above Nyquist — its period would be "
+                               "under two samples, which this data cannot represent.");
     }
 
-    if (sp_hi->value() <= sp_lo->value() && mode == 0) {
-        QMessageBox::critical(parent, "Periodic Subtract",
-                              "The maximum period must exceed the minimum.");
-        return nullptr;
-    }
+    if (sp_hi->value() <= sp_lo->value() && mode == 0)
+        return rejectInput(parent, "Periodic Subtract",
+                           "The maximum period must exceed the minimum.");
     return std::make_shared<PeriodicSubtractTransform>(
         period, sp_lo->value(), sp_hi->value(), sp_corr->value());
 }
@@ -447,18 +438,14 @@ std::shared_ptr<ITransform> editDemodulate(QWidget* parent, const TrsHeader& h) 
     const double fs   = re.effectiveHz();
     const double c    = fc.normalized(fs);
     const double band = bw.normalized(fs);
-    if (c < 0.0 || band <= 0.0) {
-        QMessageBox::critical(parent, "Demodulate",
-            "Centre and bandwidth could not both be resolved.\n\n"
-            "Either set a sample rate, or enter them in × Nyquist units.");
-        return nullptr;
-    }
-    if (c > 1.0) {
-        QMessageBox::critical(parent, "Demodulate",
-            QString("The centre works out to %1 × Nyquist, above the highest "
-                     "frequency this data can represent.").arg(c, 0, 'f', 4));
-        return nullptr;
-    }
+    if (c < 0.0 || band <= 0.0)
+        return rejectInput(parent, "Demodulate",
+                           "Centre and bandwidth could not both be resolved.\n\n"
+                           "Either set a sample rate, or enter them in × Nyquist units.");
+    if (c > 1.0)
+        return rejectInput(parent, "Demodulate",
+                           QString("The centre works out to %1 × Nyquist, above the highest "
+                           "frequency this data can represent.").arg(c, 0, 'f', 4));
     return std::make_shared<ComplexDemodulateTransform>(
         static_cast<float>(c), static_cast<float>(band),
         cmb_out->currentIndex() == 1 ? ComplexDemodulateTransform::Output::Baseband

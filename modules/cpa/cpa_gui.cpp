@@ -177,9 +177,7 @@ void runCpa(Workspace& ws, const CpaRun& run) {
     }
 
     // ---- Step 5: memory — every curve if it fits easily, else the strongest ----
-    const int64_t raw_ns = eff_n_samples == 0
-        ? run.file->header().num_samples - eff_first_sample
-        : std::min<int64_t>(eff_n_samples, run.file->header().num_samples - eff_first_sample);
+    const int64_t raw_ns = rawWindowLength(run.file->header().num_samples, eff_first_sample, eff_n_samples);
     const int64_t ns_out = processedCountForRaw(run.pipeline, raw_ns);
     const int64_t n_tr   = static_cast<int64_t>(traces.size());
     // All curves: CPA's own, plus the heatmap's copy and its display matrix.

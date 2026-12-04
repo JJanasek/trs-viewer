@@ -62,13 +62,38 @@ void toInt(const float* in, int64_t n, uint8_t* out, int64_t& clipped) {
     }
 }
 
-class TrsTraceWriter : public TraceWriter {
+// A writer into one file, replaced only once finish() commits it.
+class SaveFileWriter : public TraceWriter {
+public:
+    explicit SaveFileWriter(const QString& path) : file_(path) {}
+    bool finish(QString& err) override {
+        if (!file_.commit()) { err = "Writing " + file_.fileName() + " failed."; return false; }
+        return true;
+    }
+
+protected:
+    bool create(QString& err) {
+        if (file_.open(QIODevice::WriteOnly)) return true;
+        err = "Cannot create " + file_.fileName();
+        return false;
+    }
+    bool put(const void* p, size_t n, QString& err) {
+        if (file_.write(static_cast<const char*>(p), static_cast<qint64>(n)) != static_cast<qint64>(n)) {
+            err = "Writing " + file_.fileName() + " failed: " + file_.errorString();
+            return false;
+        }
+        return true;
+    }
+    QSaveFile file_;
+};
+
+class TrsTraceWriter : public SaveFileWriter {
 public:
     TrsTraceWriter(const QString& path, const TraceSetShape& shape)
-        : file_(path), shape_(shape), type_(shape.source ? shape.source->sample_type : SampleType::FLOAT32) {}
+        : SaveFileWriter(path), shape_(shape), type_(shape.source ? shape.source->sample_type : SampleType::FLOAT32) {}
 
     bool start(QString& err) {
-        if (!file_.open(QIODevice::WriteOnly)) { err = "Cannot create " + file_.fileName(); return false; }
+        if (!create(err)) return false;
         static const TrsHeader kNone{};
         const auto hdr = buildTrsHeader(shape_.source ? *shape_.source : kNone, shape_.num_traces,
                                         shape_.num_samples, shape_.data_length,
@@ -92,11 +117,6 @@ public:
         return put(conv_.data(), conv_.size(), err);
     }
 
-    bool finish(QString& err) override {
-        if (!file_.commit()) { err = "Writing " + file_.fileName() + " failed."; return false; }
-        return true;
-    }
-
     QString note() const override {
         if (clipped_ == 0) return {};
         return QString("%1 sample value(s) were clamped to fit the original %2-bit format.")
@@ -104,15 +124,6 @@ public:
     }
 
 private:
-    bool put(const void* p, size_t n, QString& err) {
-        if (file_.write(static_cast<const char*>(p), static_cast<qint64>(n)) != static_cast<qint64>(n)) {
-            err = "Writing " + file_.fileName() + " failed: " + file_.errorString();
-            return false;
-        }
-        return true;
-    }
-
-    QSaveFile file_;
     TraceSetShape shape_;
     SampleType type_;
     std::vector<uint8_t> conv_, zeros_;
@@ -120,13 +131,13 @@ private:
 };
 
 // float32 matrix, one row per trace, streamed: the shape is known up front.
-class NpyTraceWriter : public TraceWriter {
+class NpyTraceWriter : public SaveFileWriter {
 public:
-    NpyTraceWriter(const QString& path, const TraceSetShape& shape) : file_(path), shape_(shape) {}
+    NpyTraceWriter(const QString& path, const TraceSetShape& shape) : SaveFileWriter(path), shape_(shape) {}
 
     bool start(QString& err) {
         const auto hdr = buildNpyHeader("<f4", {shape_.num_traces, shape_.num_samples});
-        if (!file_.open(QIODevice::WriteOnly)) { err = "Cannot create " + file_.fileName(); return false; }
+        if (!create(err)) return false;
         return put(hdr.data(), hdr.size(), err);
     }
 
@@ -134,21 +145,7 @@ public:
         return put(samples, static_cast<size_t>(shape_.num_samples) * sizeof(float), err);
     }
 
-    bool finish(QString& err) override {
-        if (!file_.commit()) { err = "Writing " + file_.fileName() + " failed."; return false; }
-        return true;
-    }
-
 private:
-    bool put(const void* p, size_t n, QString& err) {
-        if (file_.write(static_cast<const char*>(p), static_cast<qint64>(n)) != static_cast<qint64>(n)) {
-            err = "Writing " + file_.fileName() + " failed: " + file_.errorString();
-            return false;
-        }
-        return true;
-    }
-
-    QSaveFile file_;
     TraceSetShape shape_;
 };
 

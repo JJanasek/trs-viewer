@@ -5,12 +5,6 @@
 #include <complex>
 #include <limits>
 
-int64_t nextPow2(int64_t n) {
-    int64_t p = 1;
-    while (p < n) p <<= 1;
-    return p;
-}
-
 void spectrumOf(const float* x, int64_t n, const std::vector<float>& window, int64_t fft_in_n,
                 SpectrumOut out, Fft& fft, std::vector<float>& spectrum) {
     std::vector<float> in(static_cast<size_t>(fft_in_n), 0.0f);

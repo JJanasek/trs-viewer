@@ -318,6 +318,7 @@ private:
     // the pipeline was when alignment was applied. No-op for file-backed or
     // unaligned/result tabs.
     void rebakeAlignedView();
+    bool requireTraceFile(QWidget* parent, const QString& title);
     bool addAlignedTraces(PlotWidget* pw, TrsFile* file, const Pipeline& pipeline,
                           const std::vector<int32_t>& shifts, int32_t first_tr,
                           int64_t out_start, int64_t out_len, int64_t read_lo, int64_t read_hi,

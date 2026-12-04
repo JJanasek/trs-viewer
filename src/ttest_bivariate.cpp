@@ -30,11 +30,6 @@ int64_t passBytes(int64_t cells, int64_t raw_a, int64_t len_a, int64_t raw_b, in
          + std::clamp(threads, 1, kTTestMaxThreads) * raw * static_cast<int64_t>(sizeof(float));
 }
 
-// Whether trace src_idx has a usable shift in window w (always, without shifts).
-bool usable(const BivariateWindow& w, int32_t src_idx) {
-    return shiftOf(w.shifts, w.shifts_first_trace, src_idx).has_value();
-}
-
 bool sameWindow(const BivariateWindow& a, const BivariateWindow& b) {
     return a.raw_start == b.raw_start && a.raw_len == b.raw_len
         && a.shifts == b.shifts && a.shifts_first_trace == b.shifts_first_trace;
@@ -83,7 +78,7 @@ bool centredProductPasses(TrsFile* file, const std::vector<std::shared_ptr<ITran
 
     TTestHooks hooks;
     hooks.group_map = [&a, &b, sanity_split](int group, int32_t trace) {
-        if (!usable(a, trace) || !usable(b, trace)) return -1;
+        if (!a.usable(trace) || !b.usable(trace)) return -1;
         return sanity_split ? sanitySplitGroup(group, trace) : group;
     };
 
@@ -242,7 +237,7 @@ bool computeBivariateTTest(TrsFile* file,
             if (sym && j < i) continue;   // count each pair once
             const float av = std::fabs(v);
             if (av > out.max_abs) { out.max_abs = av; out.max_row = i; out.max_col = j; }
-            if (av > 4.5f) out.n_exceed++;
+            if (av > kTvlaThreshold) out.n_exceed++;
         }
     warn = passWarnings(trace_count, out.n0, out.n1, skipped, sanity_split,
                         QString("window %1 or %2").arg(a.name, b.name));
@@ -345,7 +340,7 @@ bool computeLagTTest(TrsFile* file,
             const float av = std::fabs(v);
             if (av > out.lag_max_abs[d]) out.lag_max_abs[d] = av;
             if (av > out.max_abs) { out.max_abs = av; out.max_lag = static_cast<int32_t>(d); out.max_t = t; }
-            if (av > 4.5f) out.n_exceed++;
+            if (av > kTvlaThreshold) out.n_exceed++;
         }
     out.best_lag.assign(static_cast<size_t>(L), 0);
     out.best.assign(static_cast<size_t>(L), 0.0f);

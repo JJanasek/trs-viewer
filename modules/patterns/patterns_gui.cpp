@@ -18,7 +18,6 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -53,12 +52,11 @@ void runPatternEditor(Workspace& ws) {
     // The editor stays bound to the file it was opened on, even if another
     // tab becomes active meanwhile.
     std::weak_ptr<TrsFile> bound = src.file;
-    // >= 0 while a tab still shows that file (the value itself means nothing
-    // more): the lambdas below ask before every use, then reach the tab
-    // through tabPatterns() / tab() / plot().
-    auto dsIndex = [wsp, bound]() -> int {
+    // True while a tab still shows that file: the lambdas below ask before
+    // every use, then reach the tab through tabPatterns() / tab() / plot().
+    auto alive = [wsp, bound]() {
         auto f = bound.lock();
-        return f && wsp->patternsOf(f) ? 0 : -1;
+        return f && wsp->patternsOf(f);
     };
     auto tabPatterns = [wsp, bound]() -> std::vector<Pattern>& { return *wsp->patternsOf(bound.lock()); };
     auto tab  = [wsp, bound]() { return wsp->tracesOf(bound.lock()); };
@@ -207,7 +205,7 @@ void runPatternEditor(Workspace& ws) {
     };
     // Raw <-> displayed units (see cmb_units).
     auto currentUnits = [=]() {
-        if (dsIndex() < 0) return PatternUnits{};
+        if (!alive()) return PatternUnits{};
         return PatternUnits::make(alignmentPipeline(), h.num_samples, cmb_units->currentIndex() == 0);
     };
     // ---- model <-> table ----
@@ -217,10 +215,9 @@ void runPatternEditor(Workspace& ws) {
     auto rebuild_holder = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> rebuild_ref = rebuild_holder;
     auto rebuild = [=]() {
-        const int idx = dsIndex();
         *refreshing = true;
         tbl->setRowCount(0);
-        if (idx >= 0) {
+        if (alive()) {
             const auto& pats = tabPatterns();
             tbl->setRowCount(static_cast<int>(pats.size()));
             for (int r = 0; r < static_cast<int>(pats.size()); r++) {
@@ -264,8 +261,7 @@ void runPatternEditor(Workspace& ws) {
                 sp_mc->setEnabled(p.def.method == PatternDef::Method::XCorr);
                 sp_mc->setToolTip(tbl->horizontalHeaderItem(CMinCorr)->toolTip());
                 QObject::connect(sp_mc, QOverload<double>::of(&QDoubleSpinBox::valueChanged), dlg, [=](double v) {
-                    const int i = dsIndex();
-                    if (i < 0 || r >= static_cast<int>(tabPatterns().size())) return;
+                    if (!alive() || r >= static_cast<int>(tabPatterns().size())) return;
                     auto& pat = tabPatterns()[static_cast<size_t>(r)];
                     pat.def.min_corr = v > 0.0 ? static_cast<float>(v) : -2.0f;
                     if (pat.res.aligned) {   // excluded traces lost their shift — realign
@@ -291,8 +287,7 @@ void runPatternEditor(Workspace& ws) {
                 cmb->addItems({"Cross-correlation", "Peak"});
                 cmb->setCurrentIndex(static_cast<int>(p.def.method));
                 QObject::connect(cmb, QOverload<int>::of(&QComboBox::currentIndexChanged), dlg, [=](int m) {
-                    const int i = dsIndex();
-                    if (i < 0 || r >= static_cast<int>(tabPatterns().size())) return;
+                    if (!alive() || r >= static_cast<int>(tabPatterns().size())) return;
                     auto& pat = tabPatterns()[static_cast<size_t>(r)];
                     pat.def.method = static_cast<PatternDef::Method>(m);
                     pat.res = PatternResult{};
@@ -307,8 +302,8 @@ void runPatternEditor(Workspace& ws) {
         }
         *refreshing = false;
         int aligned = 0, n = tbl->rowCount();
-        if (idx >= 0) for (const auto& p : tabPatterns()) aligned += p.res.aligned;
-        if (idx >= 0) {
+        if (alive()) for (const auto& p : tabPatterns()) aligned += p.res.aligned;
+        if (alive()) {
             const auto pl = alignmentPipeline();
             const bool view_has_pipeline = !tab().stages.empty();
             if (pl.empty())
@@ -322,18 +317,17 @@ void runPatternEditor(Workspace& ws) {
             else
                 lbl_on->setText(QString("<b>Aligning on:</b> %1").arg(describePipeline(pl).toHtmlEscaped()));
         }
-        lbl_status->setText(idx < 0 ? "The file this editor was opened on is closed."
+        lbl_status->setText(!alive() ? "The file this editor was opened on is closed."
                                     : QString("%1 pattern%2, %3 aligned.").arg(n).arg(n == 1 ? "" : "s").arg(aligned));
-        btn_align->setEnabled(idx >= 0 && n > 0);
-        btn_align_sel->setEnabled(idx >= 0 && !tbl->selectionModel()->selectedRows().isEmpty());
-        btn_save->setEnabled(idx >= 0 && aligned > 0);
+        btn_align->setEnabled(alive() && n > 0);
+        btn_align_sel->setEnabled(alive() && !tbl->selectionModel()->selectedRows().isEmpty());
+        btn_save->setEnabled(alive() && aligned > 0);
         wsp->refreshStateIndicators();
     };
     *rebuild_holder = rebuild;
     {
-        const int i = dsIndex();
         bool view_decimates = false, align_decimates = false;
-        if (i >= 0) {
+        if (alive()) {
             view_decimates  = rawStartForProcessedIndex(tab().stages, 1, h.num_samples) > 1;
             align_decimates = rawStartForProcessedIndex(alignmentPipeline(), 1, h.num_samples) > 1;
         }
@@ -346,8 +340,7 @@ void runPatternEditor(Workspace& ws) {
     QObject::connect(dlg, &QObject::destroyed, dlg, [rebuild_holder]() {});
     QObject::connect(tbl, &QTableWidget::itemChanged, dlg, [=](QTableWidgetItem* it) {
         if (*refreshing) return;
-        const int i = dsIndex();
-        if (i < 0) return;
+        if (!alive()) return;
         auto& pats = tabPatterns();
         const int r = it->row();
         if (r < 0 || r >= static_cast<int>(pats.size())) return;
@@ -369,8 +362,7 @@ void runPatternEditor(Workspace& ws) {
     });
 
     auto addPattern = [=](int64_t a, int64_t b) {
-        const int i = dsIndex();
-        if (i < 0 || b - a < 4) return;
+        if (!alive() || b - a < 4) return;
         auto& pats = tabPatterns();
         Pattern p;
         if (!newPattern(a, b, pats.size() + 1, h.num_samples, p.def)) return;
@@ -383,8 +375,7 @@ void runPatternEditor(Workspace& ws) {
     auto redraw_row = std::make_shared<int>(-1);   // >= 0: the next drag replaces this pattern
     auto stopDrawing = [=]() {
         QObject::disconnect(*draw_conn);
-        const int i = dsIndex();
-        if (i >= 0 && plot()) {
+        if (alive() && plot()) {
             plot()->setCropAutoConfirm(false);
             if (plot()->mode() == InteractionMode::CropSelect)
                 plot()->setMode(InteractionMode::Pan);
@@ -392,8 +383,7 @@ void runPatternEditor(Workspace& ws) {
         wsp->resetPlotMode();
     };
     QObject::connect(btn_draw, &QPushButton::toggled, dlg, [=](bool on) {
-        const int i = dsIndex();
-        if (!on || i < 0) { stopDrawing(); return; }
+        if (!on || !alive()) { stopDrawing(); return; }
         wsp->activateTraceTab(bound.lock());
         PlotWidget* pw = plot();
         wsp->clearPlotMode();
@@ -409,8 +399,7 @@ void runPatternEditor(Workspace& ws) {
             *known = cr.size() - 1;
             pw->removeCropRangeAt(static_cast<int>(cr.size()) - 1);
             const int row = *redraw_row;
-            const int di  = dsIndex();
-            if (row >= 0 && di >= 0
+            if (row >= 0 && alive()
                 && row < static_cast<int>(tabPatterns().size())
                 && std::abs(b - a) >= 4) {
                 auto& pat = tabPatterns()[static_cast<size_t>(row)];
@@ -439,31 +428,27 @@ void runPatternEditor(Workspace& ws) {
         btn_draw->setChecked(true);   // reuses the drawing mode; the handler sees redraw_row
     });
     QObject::connect(btn_view, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
+        if (!alive()) return;
         PlotWidget* pw = plot();
         addPattern(pw->viewStart(), pw->viewEnd());
     });
     QObject::connect(btn_remove, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
         const int r = tbl->currentRow();
-        if (i < 0 || r < 0) return;
+        if (!alive() || r < 0) return;
         auto& pats = tabPatterns();
         if (r < static_cast<int>(pats.size())) pats.erase(pats.begin() + r);
         rebuild();
     });
     QObject::connect(btn_clear, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0 || tabPatterns().empty()) return;
+        if (!alive() || tabPatterns().empty()) return;
         if (QMessageBox::question(dlg, "Patterns", "Remove all patterns and their shifts?")
                 != QMessageBox::Yes) return;
         tabPatterns().clear();
         rebuild();
     });
     QObject::connect(btn_repeat, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
         const int r = tbl->currentRow();
-        if (i < 0 || r < 0) { QMessageBox::information(dlg, "Repeat", "Select a pattern first."); return; }
+        if (!alive() || r < 0) { QMessageBox::information(dlg, "Repeat", "Select a pattern first."); return; }
         const PatternDef base = tabPatterns()[static_cast<size_t>(r)].def;
         QDialog d(dlg);
         d.setWindowTitle("Repeat pattern");
@@ -486,8 +471,7 @@ void runPatternEditor(Workspace& ws) {
 
     // ---- shifts files ----
     QObject::connect(btn_save, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
+        if (!alive()) return;
         const QString path = wsp->pickSaveFile(dlg, "Save pattern shifts",
             recentDir("chain"), "Shift tables (*.csv);;All files (*)");
         if (path.isEmpty()) return;
@@ -497,8 +481,7 @@ void runPatternEditor(Workspace& ws) {
             QMessageBox::critical(dlg, "Save failed", QString::fromStdString(err));
     });
     QObject::connect(btn_load, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
+        if (!alive()) return;
         const QString path = wsp->pickOpenFile(dlg, "Load pattern shifts",
             recentDir("chain"), "Shift tables (*.csv *.txt);;All files (*)");
         if (path.isEmpty()) return;
@@ -517,8 +500,7 @@ void runPatternEditor(Workspace& ws) {
 
     // ---- align all ----
     auto alignRows = [=](std::vector<int> rows) {
-        const int i = dsIndex();
-        if (i < 0 || rows.empty()) return;
+        if (!alive() || rows.empty()) return;
         btn_draw->setChecked(false);
         const TraceSource ds = tab();
         std::vector<PatternDef> defs;
@@ -562,8 +544,7 @@ void runPatternEditor(Workspace& ws) {
                 return true;
             },
             [=](bool ok) {
-                const int j = dsIndex();
-                if (j < 0) return;
+                if (!alive()) return;
                 if (!ok) {
                     if (*err != "Cancelled." && err->find("Cancelled.") == std::string::npos)
                         QMessageBox::critical(win, "Pattern alignment failed", QString::fromStdString(*err));
@@ -593,8 +574,7 @@ void runPatternEditor(Workspace& ws) {
             });
     };
     QObject::connect(btn_align, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
+        if (!alive()) return;
         std::vector<int> rows(tabPatterns().size());
         std::iota(rows.begin(), rows.end(), 0);
         alignRows(rows);
@@ -606,7 +586,7 @@ void runPatternEditor(Workspace& ws) {
         alignRows(rows);
     });
     QObject::connect(tbl->selectionModel(), &QItemSelectionModel::selectionChanged, dlg, [=]() {
-        btn_align_sel->setEnabled(dsIndex() >= 0 && !tbl->selectionModel()->selectedRows().isEmpty());
+        btn_align_sel->setEnabled(alive() && !tbl->selectionModel()->selectedRows().isEmpty());
     });
 
     QObject::connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
