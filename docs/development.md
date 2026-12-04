@@ -5,12 +5,29 @@ trs-viewer/
 ├── CMakeLists.txt
 ├── scripts/
 │   └── install-deps.sh         # Installs build deps for the detected distro
+├── modules/                    # Self-registering modules, one folder each (modules.md)
+│   ├── clip/                   # Example: a pipeline stage in one file
+│   ├── patterns/               # Pattern editor
+│   ├── snr/                    # Example: analyses (SNR, Static SNR) as a GUI module
+│   ├── align/                  # Align Traces dialog
+│   ├── average/                # Average Trace: the analysis and the chain step
+│   ├── csv/                    # CSV file format (open and export), the format example
+│   ├── cpa/                    # CPA dialog, run and result window
+│   ├── crop/                   # Crop & Merge dialog
+│   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies
+│   ├── ttest/                  # t-test dialog, every kind of run, result views, chain step
+│   ├── xcorr/                  # Cross-Correlation dialog and result window
+│   └── spectral_leakage/       # Leakage vs Frequency: core + GUI
 ├── inc/
 │   ├── mainwindow.h
 │   ├── trs_file.h              # TRS + in-memory trace source
 │   ├── plot_widget.h           # Interactive trace plot
 │   ├── heatmap_widget.h        # Interactive correlation heatmap
 │   ├── processing.h            # ITransform pipeline
+│   ├── transform_registry.h    # Every pipeline stage, by id (see modules.md)
+│   ├── analysis_registry.h     # Analyses that live in modules, by id
+│   ├── workspace.h             # What an analysis sees of the app
+│   ├── gui_common.h            # Shared dialog helpers (DialogMemory, GroupPicker, …)
 │   ├── align.h                 # Trace alignment (xcorr + peak methods)
 │   ├── chain.h                 # Saveable/replayable operation chains
 │   ├── job_manager.h           # Background analysis jobs (worker pool)
@@ -34,6 +51,9 @@ trs-viewer/
     ├── processing.cpp
     ├── align.cpp
     ├── chain.cpp               # Chain JSON persistence
+    ├── transform_registry.cpp
+    ├── transforms_builtin.cpp  # Registry entries of the built-in stages
+    ├── param_dialog.cpp        # Generic parameter dialog (from ParamSpecs)
     ├── job_manager.cpp
     ├── flow_layout.cpp
     ├── ttest.cpp
@@ -59,6 +79,8 @@ per-distribution package names.
 Targets: `trs-core` (static library: trace files, processing, every analysis,
 template attacks; Qt Core only), `trs-python` (the embedded interpreter),
 `trs-viewer` and `trs-cli` on top of them. The headless tests link `trs-core`.
+`trs-modules` and `trs-modules-gui` hold everything under `modules/`: to add
+a pipeline stage or an analysis of your own, see [Writing a module](modules.md).
 
 ## Running the tests
 

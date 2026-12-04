@@ -302,41 +302,13 @@ int64_t StrideResampleTransform::apply(float* buf, int64_t count, int64_t) {
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Shared helper: fill a vector with window coefficients.
-// ---------------------------------------------------------------------------
-namespace {
-enum class WinType { Rectangular, Hann, Hamming, Blackman };
-
-static void buildWindowCoeffs(std::vector<float>& w, int N, WinType type) {
-    w.resize(static_cast<size_t>(N));
-    if (type == WinType::Rectangular) {
-        std::fill(w.begin(), w.end(), 1.0f);
-        return;
-    }
-    const double N1 = static_cast<double>(N - 1);
-    for (int i = 0; i < N; ++i) {
-        double phi = 2.0 * M_PI * i / N1;
-        double v   = 1.0;
-        switch (type) {
-            case WinType::Hann:     v = 0.5  * (1.0 - std::cos(phi)); break;
-            case WinType::Hamming:  v = 0.54 - 0.46 * std::cos(phi);  break;
-            case WinType::Blackman: v = 0.42 - 0.5  * std::cos(phi)
-                                          + 0.08 * std::cos(2.0 * phi); break;
-            default: break;
-        }
-        w[i] = static_cast<float>(v);
-    }
-}
-} // namespace
 
 // ---------------------------------------------------------------------------
 // FFTMagnitudeTransform
 // ---------------------------------------------------------------------------
 
 std::string FFTMagnitudeTransform::name() const {
-    const char* wnames[] = { "Rectangular", "Hann", "Hamming", "Blackman" };
-    return std::string("FFT Magnitude (") + wnames[static_cast<int>(window_)] + ")";
+    return std::string("FFT Magnitude (") + windowName(static_cast<WindowKind>(window_)) + ")";
 }
 
 int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
@@ -346,15 +318,9 @@ int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
     const int64_t out_n = N / 2 + 1;
 
     if (window_cache_size_ != N || window_cache_type_ != window_) {
-        buildWindowCoeffs(window_cache_, static_cast<int>(N),
-                          static_cast<WinType>(static_cast<int>(window_)));
+        window_cache_ = windowCoeffs(static_cast<WindowKind>(window_), N);
         window_cache_size_ = N;
         window_cache_type_ = window_;
-        // Eigen's (unsupported) FFT module corrupts its internal kissfft
-        // plan cache when the same instance is reused across a size change
-        // — rebuild it fresh whenever the size changes, matching the plan
-        // it would have built anyway had a new instance been used per call.
-        fft_ = Eigen::FFT<float>();
     }
     const std::vector<float>& win = window_cache_;
 
@@ -362,15 +328,9 @@ int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
     for (int64_t i = 0; i < N; ++i) in_vec[i] = buf[i] * win[i];
 
     std::vector<std::complex<float>> freq_vec;
-    fft_.SetFlag(Eigen::FFT<float>::HalfSpectrum);
-    fft_.fwd(freq_vec, in_vec);
-
-    const float norm = 1.0f / static_cast<float>(N);
-    for (int64_t k = 0; k < out_n; ++k) {
-        float mag = std::abs(freq_vec[k]) * norm;
-        if (k > 0 && k < out_n - 1) mag *= 2.0f;
-        buf[k] = mag;
-    }
+    fft_.forwardReal(in_vec, freq_vec);
+    if (static_cast<int64_t>(freq_vec.size()) < out_n) return 0;
+    oneSidedAmplitude(freq_vec.data(), N, buf);
     return out_n;
 }
 
@@ -379,10 +339,9 @@ int64_t FFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
 // ---------------------------------------------------------------------------
 
 std::string STFTMagnitudeTransform::name() const {
-    const char* wnames[] = { "Rectangular", "Hann", "Hamming", "Blackman" };
     return std::string("STFT Magnitude (W=") + std::to_string(window_size_)
          + ", H=" + std::to_string(hop_size_)
-         + ", " + wnames[static_cast<int>(window_)] + ")";
+         + ", " + windowName(static_cast<WindowKind>(window_)) + ")";
 }
 
 int64_t STFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
@@ -394,40 +353,25 @@ int64_t STFTMagnitudeTransform::apply(float* buf, int64_t count, int64_t) {
     const int64_t out_n       = num_windows * bins;
 
     if (window_cache_size_ != W || window_cache_type_ != window_) {
-        buildWindowCoeffs(window_cache_, static_cast<int>(W),
-                          static_cast<WinType>(static_cast<int>(window_)));
-        window_cache_size_ = W;
+        window_cache_ = windowCoeffs(static_cast<WindowKind>(window_), W);
+        window_cache_size_ = static_cast<int>(W);
         window_cache_type_ = window_;
-        // Eigen's (unsupported) FFT module corrupts its internal kissfft
-        // plan cache when the same instance is reused across a size change
-        // — rebuild it fresh whenever the size changes, matching the plan
-        // it would have built anyway had a new instance been used per call.
-        fft_ = Eigen::FFT<float>();
     }
     const std::vector<float>& win = window_cache_;
 
     // Write results to a separate buffer to avoid aliasing the input.
     std::vector<float> out(static_cast<size_t>(out_n));
 
-    fft_.SetFlag(Eigen::FFT<float>::HalfSpectrum);
     std::vector<float>               in_vec(static_cast<size_t>(W));
     std::vector<std::complex<float>> freq_vec;
-
-    const float norm = 1.0f / static_cast<float>(W);
 
     for (int64_t wi = 0; wi < num_windows; ++wi) {
         const int64_t pos = wi * hop_size_;
         for (int64_t i = 0; i < W; ++i)
             in_vec[i] = buf[pos + i] * win[i];
-
-        fft_.fwd(freq_vec, in_vec);
-
-        float* dst = out.data() + wi * bins;
-        for (int64_t k = 0; k < bins; ++k) {
-            float mag = std::abs(freq_vec[k]) * norm;
-            if (k > 0 && k < bins - 1) mag *= 2.0f;
-            dst[k] = mag;
-        }
+        fft_.forwardReal(in_vec, freq_vec);
+        if (static_cast<int64_t>(freq_vec.size()) < bins) return 0;
+        oneSidedAmplitude(freq_vec.data(), W, out.data() + wi * bins);
     }
 
     std::copy(out.begin(), out.end(), buf);
@@ -441,7 +385,7 @@ std::string encodeSpectralBands(const std::vector<SpectralBand>& bands) {
     std::string s;
     char tmp[80];
     for (size_t i = 0; i < bands.size(); ++i) {
-        std::snprintf(tmp, sizeof(tmp), "%.9g:%.9g", bands[i].center, bands[i].halfwidth);
+        std::snprintf(tmp, sizeof(tmp), "%.17g:%.17g", bands[i].center, bands[i].halfwidth);   // lossless for a double
         if (i) s += ',';
         s += tmp;
     }
@@ -509,30 +453,19 @@ int64_t SpectralExciseTransform::apply(float* buf, int64_t count, int64_t) {
     const int64_t N    = count;
     const int64_t bins = N / 2 + 1;     // one-sided; bin N/2 is Nyquist
 
-    // Eigen's FFT corrupts its kissfft plan cache when one instance is reused
-    // across a size change — same trap FFTMagnitudeTransform documents.
-    if (fft_size_ != N) {
-        fft_       = Eigen::FFT<float>();
-        fft_size_  = N;
-    }
-    fft_.SetFlag(Eigen::FFT<float>::HalfSpectrum);
-
     in_scratch_.assign(buf, buf + N);
-    fft_.fwd(freq_scratch_, in_scratch_);
+    fft_.forwardReal(in_scratch_, freq_scratch_);
     if (static_cast<int64_t>(freq_scratch_.size()) < bins) return count;
 
-    // Translate each normalised band into a bin range. Normalised frequency is
-    // a fraction of Nyquist, and bin `bins-1` *is* Nyquist, so the mapping is
-    // simply f * (bins - 1).
-    const double bin_scale = static_cast<double>(bins - 1);
+    // Each normalised band (fractions of Nyquist) as a bin range.
     std::uniform_real_distribution<float> phase_dist(-static_cast<float>(M_PI),
                                                       static_cast<float>(M_PI));
 
     for (const auto& band : bands_) {
         if (band.halfwidth < 0.0) continue;
 
-        int64_t lo = static_cast<int64_t>(std::floor(band.lo() * bin_scale));
-        int64_t hi = static_cast<int64_t>(std::ceil (band.hi() * bin_scale));
+        int64_t lo = static_cast<int64_t>(std::floor(binOfNormalized(band.lo(), N)));
+        int64_t hi = static_cast<int64_t>(std::ceil (binOfNormalized(band.hi(), N)));
         // Never touch DC: bin 0 carries the trace's offset, not interference,
         // and rewriting it shifts the whole trace vertically.
         lo = std::max<int64_t>(1, lo);
@@ -583,18 +516,19 @@ int64_t SpectralExciseTransform::apply(float* buf, int64_t count, int64_t) {
     }
 
     // The Nyquist bin of an even-length real signal has no conjugate partner,
-    // so it must stay real or the inverse transform is not a real signal.
+    // so it must stay real or the inverse transform is not a real signal. Its
+    // real part, sign included: |c| would flip a negative one even when no
+    // band touches it.
     if ((N % 2) == 0)
         freq_scratch_[static_cast<size_t>(bins - 1)] =
-            std::complex<float>(std::abs(freq_scratch_[static_cast<size_t>(bins - 1)]), 0.0f);
+            std::complex<float>(freq_scratch_[static_cast<size_t>(bins - 1)].real(), 0.0f);
 
     // N must be passed explicitly. Left to itself, Eigen's half-spectrum
     // inverse infers the output length as 2*(bins-1), which is N only when N
     // is even — an odd-length trace would come back one sample short, and
     // silently losing the last sample shifts everything a later analysis
     // indexes by sample number.
-    in_scratch_.assign(static_cast<size_t>(N), 0.0f);
-    fft_.inv(in_scratch_, freq_scratch_, static_cast<Eigen::Index>(N));
+    fft_.inverseReal(freq_scratch_, N, in_scratch_);
     const int64_t n_out = std::min<int64_t>(N, static_cast<int64_t>(in_scratch_.size()));
     std::copy(in_scratch_.begin(), in_scratch_.begin() + static_cast<ptrdiff_t>(n_out), buf);
     return n_out;
@@ -863,26 +797,19 @@ int64_t ComplexDemodulateTransform::apply(float* buf, int64_t count, int64_t) {
     if (count < 8) return count;
     const int64_t N = count;
 
-    if (fft_size_ != N) {            // Eigen's plan cache; see FFTMagnitudeTransform
-        fft_      = Eigen::FFT<float>();
-        fft_size_ = N;
-    }
     // Full complex spectrum, not half: the band is shifted to DC by an index
     // rotation, which needs the negative frequencies to be addressable.
-    fft_.ClearFlag(Eigen::FFT<float>::HalfSpectrum);
 
     in_scratch_.assign(static_cast<size_t>(N), std::complex<float>(0.0f, 0.0f));
     for (int64_t i = 0; i < N; ++i)
         in_scratch_[static_cast<size_t>(i)] = std::complex<float>(buf[i], 0.0f);
-    fft_.fwd(freq_scratch_, in_scratch_);
+    fft_.forward(in_scratch_, freq_scratch_);
     if (static_cast<int64_t>(freq_scratch_.size()) < N) return count;
 
     // Normalised frequency is a fraction of Nyquist, and bin N/2 is Nyquist,
     // so a fraction f maps to bin f * N/2.
-    const double half_n = static_cast<double>(N) / 2.0;
-    const int64_t k0  = static_cast<int64_t>(std::llround(static_cast<double>(center_) * half_n));
-    const int64_t kbw = std::max<int64_t>(1,
-        static_cast<int64_t>(std::llround(static_cast<double>(bandwidth_) * half_n)));
+    const int64_t k0  = std::llround(binOfNormalized(center_, N));
+    const int64_t kbw = std::max<int64_t>(1, std::llround(binOfNormalized(bandwidth_, N)));
 
     // Y[m] = X[k0 + m] for m in [-kbw, kbw], zero elsewhere — the selected
     // band, with k0 moved to DC. Only the positive-frequency half is taken, so
@@ -896,7 +823,7 @@ int64_t ComplexDemodulateTransform::apply(float* buf, int64_t count, int64_t) {
     }
 
     std::vector<std::complex<float>> base;
-    fft_.inv(base, band_scratch_, static_cast<Eigen::Index>(N));
+    fft_.inverse(band_scratch_, base);
     if (static_cast<int64_t>(base.size()) < N) return count;
 
     // The factor of 2 restores the amplitude discarded with the negative

@@ -2,7 +2,19 @@
 
 **File → Export → TRS… / Traces as NPY… / Traces as NPZ…**
 
-Each writes out the currently-configured pipeline applied to a chosen trace range:
+The export dialog lists the pipeline stages, alignment setting, and output
+size before you choose a filename. It uses those settings to write the
+selected trace range to a new file.
 
-- **Export TRS** preserves the source file's original sample coding — an `int16` file re-exported after processing stays `int16` (rounded and clamped to range, rather than silently forced to `float32` and doubling in size). NPY/NPZ are always `float32`, per the format.
-- **Apply last alignment shifts** — shown whenever the active dataset has a stored alignment (from [Trace Alignment](alignment.md) or a Chain's Align step), ticked by default. Each trace is read with its stored shift applied and zero-padded at the boundary it introduces; traces marked discarded (below the alignment's correlation threshold) are dropped from the output entirely rather than exported unshifted.
+- **Apply active trace alignment** starts on when the dataset has stored
+  whole-trace or tiled shifts. The export shifts samples before applying the
+  pipeline and skips traces without a usable shift. With alignment off, the
+  pipeline still applies to the selected source traces.
+- Aligned exports pad shifted edges with zeros or crop to the range all
+  selected aligned traces can fill. Tiled alignment exports one selected
+  tile. The dialog shows the edge handling and skipped trace count.
+- **Export TRS** preserves the source sample coding. Integer samples are
+  rounded and clamped to range. NPY and NPZ export samples as `float32`.
+
+**Dataset (NPZ)** applies the pipeline to unshifted samples and can add
+named label arrays. See [Dataset export](export-dataset.md).

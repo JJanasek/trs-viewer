@@ -19,6 +19,16 @@
 #include "leakage_model.h"
 #include "leakage_model_dialog.h"
 #include "chain.h"
+#include "transform_registry.h"
+#include "param_dialog.h"
+#include "gui_common.h"
+#include "freq_entry.h"
+#include "heatmap_window.h"
+#include "analysis_registry.h"
+#include "chain_step_registry.h"
+#include "file_format.h"
+#include "ttest_gui.h"
+#include "align_gui.h"
 #include "flow_layout.h"
 #include "job_manager.h"
 #include "npz.h"
@@ -104,519 +114,36 @@
 // ---------------------------------------------------------------------------
 // Statistical helpers for t-test threshold calculation
 // ---------------------------------------------------------------------------
-// Threshold formula follows:
-//   Zhang, Ding, Durvaux, Standaert, Fei — "Towards Sound and Optimal Leakage
-//   Detection Procedure", IACR ePrint 2017/287 (EuroS&P 2018).
-//
-// The correct per-sample significance level for an overall type I error rate α
-// over n_L independent tests is the Šidák correction (Section 3.1):
-//   α_TH = 1 − (1 − α)^(1/n_L)
-// The t-test threshold is then TH = CDF_t^{−1}(1 − α_TH/2, ν_s), where ν_s
-// are the Welch degrees of freedom.  For large ν_s this converges to the
-// standard normal quantile.
-// ---------------------------------------------------------------------------
-
-// Rational approximation for Φ^{-1}(p) — Abramowitz & Stegun 26.2.17
-// Max |error| ≤ 4.5×10^{-4}.
-static double invNormCdf(double p) {
-    if (p <= 0.0) return -1e300;
-    if (p >= 1.0) return  1e300;
-    bool upper = (p > 0.5);
-    double q = upper ? 1.0 - p : p;
-    double t = std::sqrt(-2.0 * std::log(q));
-    double z = t - (2.515517 + t * (0.802853 + t * 0.010328))
-                   / (1.0 + t * (1.432788 + t * (0.189269 + t * 0.001308)));
-    return upper ? z : -z;
-}
-
-// Inverse t-distribution CDF using Cornish-Fisher expansion (accurate for df > 5).
-// Falls back to normal approximation for df >= 200.
-static double invTCdf(double p, double df) {
-    double z = invNormCdf(p);
-    if (df >= 200.0) return z;
-    double g = (z*z*z + z) / (4.0 * df);
-    double h = (5.0*z*z*z*z*z + 16.0*z*z*z + 3.0*z) / (96.0 * df * df);
-    return z + g + h;
-}
-
-// ---------------------------------------------------------------------------
 // Pipeline stage help — shown as dropdown tooltips, in the help text under
-// the dropdown, and on hover over stages already in the pipeline. Index order
-// matches combo_transform_ / createTransform(). Anchors point at headings in
-// docs/features/pipeline.md.
+// the dropdown, and on hover over stages already in the pipeline. The text is
+// each stage's entry in the transform registry (transform_registry.h); anchors
+// point at headings in docs/features/pipeline.md.
 // ---------------------------------------------------------------------------
 namespace {
-struct StageHelp {
-    const char* summary;   // one line: tooltip
-    const char* use;       // "Use for"
-    const char* careful;   // "Watch out"
-    const char* anchor;    // pipeline.md heading anchor
-};
-const StageHelp kStageHelp[] = {
-    { "|x| for every sample.",
-      "Rectifying before smoothing or resampling, so positive and negative swings "
-      "don't cancel. Absolute Value → Moving Average gives an energy-like envelope "
-      "that makes operations easy to spot and to align on.",
-      "The sign is gone, so don't keep it for analyses where the sign of the "
-      "leakage matters.",
-      "absolute-value" },
-    { "−x for every sample.",
-      "Flipping probe polarity so the peaks you align on point upwards.",
-      "Doesn't change t-test or SNR magnitudes; it only flips signs.",
-      "negate" },
-    { "Mean of the last w samples (causal smoothing).",
-      "Removing high-frequency noise; combined with Absolute Value it gives an envelope.",
-      "Delays features by about w/2 samples, and the first w−1 output samples are a "
-      "start-up transient. A large w blurs short leakage peaks.",
-      "moving-average" },
-    { "Average blocks of w samples — shrinks traces, keeps the energy.",
-      "Making long, oversampled captures smaller so every analysis runs faster and "
-      "needs less memory.",
-      "Lowers time resolution; averaging also acts as a low-pass filter.",
-      "window-resample" },
-    { "Keep every N-th sample, drop the rest.",
-      "Quick decimation of data that is already band-limited.",
-      "No averaging, so high-frequency noise aliases (folds down) into the result. "
-      "Prefer Window Resample, or a lowpass Filter first.",
-      "stride-resample" },
-    { "Add a constant to every sample.",
-      "Removing a DC level or lining up baselines for display.",
-      "Has no effect on t-test, SNR or correlation results.",
-      "offset" },
-    { "Multiply every sample by a constant.",
-      "Converting ADC codes to volts, or normalising for display.",
-      "Has no effect on t-test or correlation results (a negative factor only flips the sign).",
-      "scale" },
-    { "Replace each trace by its amplitude spectrum.",
-      "Frequency-domain analysis of misaligned traces: magnitude ignores time "
-      "shifts, so a t-test or CPA then shows which frequencies leak.",
-      "All timing is lost. To see when and at which frequency, use STFT Magnitude.",
-      "fft-magnitude" },
-    { "Spectra of sliding windows, concatenated (short-time FFT).",
-      "Frequency-domain t-test/CPA that keeps coarse timing and tolerates jitter "
-      "smaller than one window.",
-      "Size the window for the jitter, not the frequency resolution. The output is "
-      "windows × bins long, window after window.",
-      "stft-magnitude" },
-    { "Add random noise scaled to each trace's standard deviation.",
-      "Robustness checks: how much extra noise before the leakage disappears.",
-      "Never leave it in for a real assessment — it is random on every run.",
-      "gaussian-noise" },
-    { "2nd-order lowpass / highpass / bandpass / notch filter.",
-      "Lowpass to remove HF noise, highpass to remove drift, bandpass to isolate a "
-      "clock band, notch for one interfering tone.",
-      "A causal filter shifts features in time. Tick Zero-phase to avoid that "
-      "(the filter then needs the whole trace at once).",
-      "filter" },
-    { "Notches at f0, 2·f0, 3·f0, … — removes a known interferer and its harmonics.",
-      "A clock or DC-DC converter at a known frequency.",
-      "Leakage can live at those harmonics too — measure SNR or a t-test before and after.",
-      "harmonic-notch" },
-    { "Flatten listed narrowband lines to the surrounding noise floor.",
-      "The best general way to remove spectral lines found with Analyze › FFT "
-      "Spectrum › Detect spectral lines. No phase distortion.",
-      "Needs the whole trace. Widen the band for a carrier that sits between FFT bins.",
-      "spectral-line-excision" },
-    { "Learn the interferer's repeating waveform and subtract it.",
-      "Periodic but non-sinusoidal interference such as a switching converter; "
-      "removes every harmonic without punching notches.",
-      "If the interferer is locked to the device's clock or trigger, this removes signal.",
-      "periodic-subtract" },
-    { "Shift a band down to baseband and take its envelope (AM demodulation).",
-      "When the leakage rides on a carrier — RF coupling, clock sidebands — instead "
-      "of the carrier being noise.",
-      "Notching that carrier would delete the signal; make the bandwidth wide enough "
-      "for the modulation.",
-      "demodulate" },
-};
-constexpr int kNumStageHelp = static_cast<int>(sizeof(kStageHelp) / sizeof(kStageHelp[0]));
-
 const char* kPipelineDocsUrl =
     "https://github.com/JJanasek/trs-viewer/blob/main/docs/features/pipeline.md";
 
-// Which help entry describes a stage already in the pipeline, from its name().
-int stageHelpIndexForName(const QString& n) {
-    static const char* prefixes[] = {
-        "Absolute Value", "Negate", "Moving Average", "Window Resample",
-        "Stride Resample", "Offset", "Scale", "FFT Magnitude", "STFT Magnitude",
-        "Gaussian Noise", nullptr /* filter: "<Type> Filter (" */, "Harmonic Notch",
-        "Spectral Excise", "Periodic Subtract", "Demodulate" };
-    for (int i = 0; i < kNumStageHelp; i++) {
-        if (prefixes[i] ? n.startsWith(prefixes[i]) : n.contains(" Filter ("))
-            return i;
-    }
-    return -1;
-}
-
 // Kept to one line under the drop-down; the full help is in the tooltip.
-QString stageHelpRichText(int i) {
-    const StageHelp& h = kStageHelp[i];
+QString stageHelpRichText(const TransformInfo& t) {
+    if (t.doc_anchor.isEmpty()) return t.summary.toHtmlEscaped();
     return QString("%1 <a href=\"%2#%3\">More…</a>")
-        .arg(QString(h.summary).toHtmlEscaped(), kPipelineDocsUrl, h.anchor);
+        .arg(t.summary.toHtmlEscaped(), kPipelineDocsUrl, t.doc_anchor);
 }
 
-QString stageHelpTooltip(int i) {
-    const StageHelp& h = kStageHelp[i];
-    return QString("<p style='white-space:pre-wrap'><b>%1</b><br>Use for: %2<br>Watch out: %3</p>")
-        .arg(QString(h.summary).toHtmlEscaped(), QString(h.use).toHtmlEscaped(),
-             QString(h.careful).toHtmlEscaped());
+QString stageHelpTooltip(const TransformInfo& t) {
+    QString html = QString("<p style='white-space:pre-wrap'><b>%1</b>")
+                       .arg((t.summary.isEmpty() ? t.name : t.summary).toHtmlEscaped());
+    if (!t.use_for.isEmpty())   html += "<br>Use for: " + t.use_for.toHtmlEscaped();
+    if (!t.watch_out.isEmpty()) html += "<br>Watch out: " + t.watch_out.toHtmlEscaped();
+    return html + "</p>";
+}
+
+static QString exportPipelineText(const std::vector<std::shared_ptr<ITransform>>& pipeline) {
+    return pipeline.empty() ? QString("Pipeline: Off")
+                            : QString("Pipeline: %1").arg(describePipeline(pipeline));
 }
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// DialogMemory — remembers an analysis dialog's *method* settings between
-// runs, in QSettings under "dialogs/<dialog>/<field>". Bind only method
-// parameters (grouping byte, window sizes, output modes, …) — never trace or
-// sample ranges or "apply alignment": those depend on the file that happens
-// to be open, and silently reusing a range from a different file would
-// analyse the wrong part of it.
-//
-// bind() registers fields as they are built; restore() applies the stored
-// values once the dialog's signal connections exist, so dependent labels
-// and enable-states update; save() is called on Run.
-// ---------------------------------------------------------------------------
-namespace {
-class DialogMemory {
-public:
-    explicit DialogMemory(const QString& dialog) : prefix_("dialogs/" + dialog + "/") {}
-
-    template <class W> W* bind(W* w, const QString& key) {
-        if (w) fields_.push_back({QPointer<QWidget>(w), key});
-        return w;
-    }
-
-    void restore() const {
-        QSettings st("trs-viewer", "trs-viewer");
-        for (const auto& f : fields_) {
-            if (!f.w || !st.contains(prefix_ + f.key)) continue;
-            const QVariant v = st.value(prefix_ + f.key);
-            if (auto* sp = qobject_cast<QSpinBox*>(f.w))            sp->setValue(v.toInt());
-            else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(f.w)) dsp->setValue(v.toDouble());
-            else if (auto* cb = qobject_cast<QComboBox*>(f.w)) {
-                const int i = v.toInt();
-                if (i >= 0 && i < cb->count()) cb->setCurrentIndex(i);
-            }
-            else if (auto* rb = qobject_cast<QRadioButton*>(f.w)) {
-                // Only ever *select* one: unchecking an auto-exclusive radio
-                // could leave the group with nothing chosen.
-                if (v.toBool()) rb->setChecked(true);
-            }
-            else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) ab->setChecked(v.toBool());
-        }
-    }
-
-    void save() const {
-        QSettings st("trs-viewer", "trs-viewer");
-        for (const auto& f : fields_) {
-            if (!f.w) continue;
-            QVariant v;
-            if (auto* sp = qobject_cast<QSpinBox*>(f.w))            v = sp->value();
-            else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(f.w)) v = dsp->value();
-            else if (auto* cb = qobject_cast<QComboBox*>(f.w))       v = cb->currentIndex();
-            else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) v = ab->isChecked();
-            if (v.isValid()) st.setValue(prefix_ + f.key, v);
-        }
-    }
-
-private:
-    struct Field { QPointer<QWidget> w; QString key; };
-    QString prefix_;
-    std::vector<Field> fields_;
-};
-
-// Chooses what splits the traces into two groups: a data byte, found through
-// the file's named labels if it has any, and optionally one bit of it. When
-// the data is in memory it also says how many traces each group would get.
-class GroupPicker : public QWidget {
-public:
-    explicit GroupPicker(const std::shared_ptr<TrsFile>& file, bool with_bit = true, bool with_scan = false)
-        : file_(file), with_bit_(with_bit) {
-        const TrsHeader& h = file->header();
-        for (const auto& kv : h.param_map) {
-            const uint8_t type = kv.second.type;
-            if (kv.first != "LEGACY_DATA" && kv.second.length > 0 && type != TrsParamType::FLOAT
-                && type != TrsParamType::DOUBLE && type != TrsParamType::STRING)
-                fields_.push_back(kv);
-        }
-        std::stable_sort(fields_.begin(), fields_.end(),
-                         [](const auto& a, const auto& b) { return a.second.offset < b.second.offset; });
-
-        cmb_field_ = new QComboBox;
-        cmb_field_->setObjectName("group_field");
-        cmb_field_->setToolTip("The label to use, from the file's named per-trace data.");
-        for (const auto& [name, p] : fields_)
-            cmb_field_->addItem(p.length > 1 ? QString("%1 (%2 bytes)").arg(QString::fromStdString(name)).arg(p.length)
-                                             : QString::fromStdString(name));
-        cmb_field_->setVisible(!fields_.empty());
-        lbl_byte_ = new QLabel("byte");
-        sp_byte_ = new QSpinBox;
-        sp_byte_->setObjectName("group_byte");
-        sp_byte_->setRange(0, std::max(0, static_cast<int>(h.data_length) - 1));
-        sp_byte_->setToolTip(fields_.empty() ? "Index of the data byte used." : "Byte of the label, from 0.");
-
-        auto* row = new QHBoxLayout;
-        row->setContentsMargins(0, 0, 0, 0);
-        row->addWidget(cmb_field_, 1);
-        row->addWidget(lbl_byte_);
-        row->addWidget(sp_byte_);
-        if (with_bit_) {
-            cmb_bit_ = new QComboBox;
-            cmb_bit_->setObjectName("group_bit");
-            cmb_bit_->addItem("any bit (byte ≠ 0)");
-            for (int b = 0; b < 8; b++)
-                cmb_bit_->addItem(QString("bit %1%2").arg(b).arg(b == 0 ? " (LSB)" : b == 7 ? " (MSB)" : ""));
-            if (with_scan) cmb_bit_->addItem("every bit (one test each)");
-            cmb_bit_->setToolTip("Group 1: the traces where this bit of the byte is set, group 0: the "
-                                 "others.\n\"any bit\" (zero or not) is for a byte that flags fixed vs "
-                                 "random. For a random value such as a key, split on one bit.\n"
-                                 "\"every bit\": a 1st-order t-test on each bit of the label (or of this "
-                                 "byte, if the file has no named labels), with all results in one window.");
-            row->addWidget(new QLabel("bit"));
-            row->addWidget(cmb_bit_);
-        }
-        auto* vl = new QVBoxLayout(this);
-        vl->setContentsMargins(0, 0, 0, 0);
-        vl->addLayout(row);
-        if (with_bit_ && file->dataInMemory() && h.num_traces <= kMaxTracesToCount) {
-            lbl_counts_ = new QLabel;
-            lbl_counts_->setObjectName("group_counts");
-            lbl_counts_->setWordWrap(true);
-            vl->addWidget(lbl_counts_);
-        }
-
-        connect(cmb_field_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { syncField(); });
-        connect(sp_byte_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this]() { updateCounts(); });
-        if (cmb_bit_)
-            connect(cmb_bit_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { updateCounts(); });
-        syncField();
-    }
-
-    void selectField(const std::string& name) {
-        for (size_t i = 0; i < fields_.size(); i++)
-            if (fields_[i].first == name) cmb_field_->setCurrentIndex(static_cast<int>(i));
-    }
-    int32_t byteIndex() const {
-        const int i = cmb_field_->currentIndex();
-        return (i >= 0 ? fields_[static_cast<size_t>(i)].second.offset : 0) + sp_byte_->value();
-    }
-    GroupBy groupBy() const {
-        const int bit = cmb_bit_ ? cmb_bit_->currentIndex() - 1 : -1;
-        return GroupBy(byteIndex(), bit < 0 || bit > 7 ? uint8_t(0xFF) : static_cast<uint8_t>(1u << bit));
-    }
-    QComboBox* bitCombo() const { return cmb_bit_; }
-    // Back to a single test: "every bit" isn't what a next run should start from.
-    void clearScan() {
-        if (!scanAll()) return;
-        cmb_bit_->setCurrentIndex(0);
-        syncField();
-    }
-    // "every bit" chosen: the bytes it covers, and the label's name if it has one.
-    bool scanAll() const { return cmb_bit_ && cmb_bit_->currentIndex() == 9; }
-    int32_t scanFirstByte() const {
-        const int i = cmb_field_->currentIndex();
-        return i >= 0 ? fields_[static_cast<size_t>(i)].second.offset : sp_byte_->value();
-    }
-    int32_t scanBytes() const {
-        const int i = cmb_field_->currentIndex();
-        return i >= 0 ? fields_[static_cast<size_t>(i)].second.length : 1;
-    }
-    QString scanLabel() const {
-        const int i = cmb_field_->currentIndex();
-        return i >= 0 ? QString::fromStdString(fields_[static_cast<size_t>(i)].first) : QString();
-    }
-    // In this order, so the restored byte fits the restored label's range.
-    void remember(DialogMemory& mem, const QString& byte_key = "group_byte") {
-        mem.bind(cmb_field_, "group_field");
-        mem.bind(sp_byte_, byte_key);
-        mem.bind(cmb_bit_, "group_bit");
-    }
-
-private:
-    static constexpr int32_t kMaxTracesToCount = 1'000'000;
-
-    void countGroups(const GroupBy& g, int64_t& n0, int64_t& n1) const {
-        n0 = n1 = 0;
-        for (int32_t t = 0; t < file_->header().num_traces; t++) {
-            const int group = g.groupOf(file_->readData(t));
-            if (group == 0) n0++;
-            else if (group == 1) n1++;
-        }
-    }
-    void syncField() {
-        const int i = cmb_field_->currentIndex();
-        if (i >= 0) {
-            const int len = fields_[static_cast<size_t>(i)].second.length;
-            sp_byte_->setRange(0, len - 1);
-            lbl_byte_->setVisible(len > 1);
-            sp_byte_->setVisible(len > 1);
-        }
-        // Zero or not only makes sense for a flag: on a random byte nearly
-        // every trace lands in group 1.
-        if (lbl_counts_ && cmb_bit_->currentIndex() == 0) {
-            int64_t n0, n1;
-            countGroups(GroupBy(byteIndex()), n0, n1);
-            if (std::min(n0, n1) * 10 < n0 + n1) cmb_bit_->setCurrentIndex(1);
-        }
-        updateCounts();
-    }
-    void updateCounts() {
-        sp_byte_->setEnabled(!scanAll() || fields_.empty());
-        if (!lbl_counts_) return;
-        if (scanAll()) {
-            lbl_counts_->setText(QString("A 1st-order t-test on each of the %1 bits, all in one window.")
-                                     .arg(scanBytes() * 8));
-            return;
-        }
-        int64_t n0, n1;
-        countGroups(groupBy(), n0, n1);
-        lbl_counts_->setText(QString("Of all traces: group 0 has %1, group 1 has %2.%3").arg(n0).arg(n1)
-            .arg(n0 == 0 || n1 == 0 ? QString(" One group is empty: this never changes, pick another.") : QString()));
-    }
-
-    std::shared_ptr<TrsFile> file_;
-    bool with_bit_;
-    std::vector<std::pair<std::string, TrsTraceParam>> fields_;
-    QComboBox* cmb_field_ = nullptr;
-    QComboBox* cmb_bit_   = nullptr;
-    QLabel*    lbl_byte_  = nullptr;
-    QLabel*    lbl_counts_ = nullptr;
-    QSpinBox*  sp_byte_   = nullptr;
-};
-}  // namespace
-
-// What a split is, for result titles: "lam[3] bit 1", "ok", "byte 2 bit 0".
-// Empty for the usual flag byte of a file without names.
-static QString groupNote(const TrsHeader& h, const GroupBy& g) {
-    QString what;
-    for (const auto& [name, p] : h.param_map) {
-        if (name == "LEGACY_DATA" || g.byte < p.offset || g.byte >= p.offset + p.length) continue;
-        if (name == "ttest") return {};
-        what = QString::fromStdString(name);
-        if (p.length > 1) what += QString("[%1]").arg(g.byte - p.offset);
-        break;
-    }
-    if (g.mask == 0xFF) return what;
-    if (what.isEmpty()) what = QString("byte %1").arg(g.byte);
-    int bit = 0;
-    while (bit < 7 && !((g.mask >> bit) & 1)) bit++;
-    return what + QString(" bit %1").arg(bit);
-}
-
-// Leakage models CPA can start from for a file's byte-array labels.
-struct LabelModel { QString name; int32_t M; QString code; };
-static std::vector<LabelModel> labelModels(const TrsHeader& h) {
-    std::vector<LabelModel> out;
-    if (h.param_map.count("LEGACY_DATA")) return out;
-    std::vector<std::pair<std::string, TrsTraceParam>> params(h.param_map.begin(), h.param_map.end());
-    std::stable_sort(params.begin(), params.end(),
-                     [](const auto& a, const auto& b) { return a.second.offset < b.second.offset; });
-    for (const auto& [std_name, p] : params) {
-        if (p.type != TrsParamType::BYTE || p.length < 2) continue;
-        const QString name = QString::fromStdString(std_name);
-        out.push_back({QString("%1: each bit").arg(name), p.length * 8,
-            QString("import numpy as np\n\n"
-                    "# One hypothesis per bit of %1: key_guess = 8 * byte + bit, so M = %2.\n"
-                    "def get_leakages(plaintexts, ciphertexts, key_guess):\n"
-                    "    %1 = plaintexts[:, %3:%4]\n"
-                    "    return ((%1[:, key_guess // 8] >> (key_guess %% 8)) & 1).astype(np.float32)\n")
-                .arg(name).arg(p.length * 8).arg(p.offset).arg(p.offset + p.length).replace("%%", "%")});
-        out.push_back({QString("%1: Hamming weight of each byte").arg(name), p.length,
-            QString("import numpy as np\n\n"
-                    "HW = np.array([bin(x).count('1') for x in range(256)], dtype=np.float32)\n\n"
-                    "# One hypothesis per byte of %1: key_guess = byte, so M = %2.\n"
-                    "def get_leakages(plaintexts, ciphertexts, key_guess):\n"
-                    "    %1 = plaintexts[:, %3:%4]\n"
-                    "    return HW[%1[:, key_guess]]\n")
-                .arg(name).arg(p.length).arg(p.offset).arg(p.offset + p.length)});
-    }
-    return out;
-}
-
-// For the dialogs that need per-trace data when a file has none.
-static QString noDataBytesText(const TrsFile& f) {
-    return QString::fromStdString(f.path()).endsWith(".npy", Qt::CaseInsensitive)
-        ? QString("This file has no per-trace data bytes.\n"
-                  "To give a .npy labels, put them next to it in labels.npz and open it again.")
-        : QString("This TRS file has no per-trace data bytes.");
-}
-
-
-// Physical axis metadata from a TRS header, for figure export: seconds per
-// sample and value scale, when the file carries them (SCALE_X / SCALE_Y,
-// usually with LABEL_X "s" / LABEL_Y "V"; absent tags read as 1.0).
-static double fileSampleInterval(const TrsHeader& h) {
-    return (!h.label_x.empty() || h.scale_x != 1.0f) && h.scale_x > 0 ? static_cast<double>(h.scale_x) : 0.0;
-}
-static double fileValueScale(const TrsHeader& h) {
-    return (!h.label_y.empty() || h.scale_y != 1.0f) && h.scale_y > 0 ? static_cast<double>(h.scale_y) : 0.0;
-}
-// Memory free right now: MemAvailable from /proc/meminfo — what can be
-// allocated without pushing other programs into swap. 0 if unknown.
-static int64_t memoryAvailableBytes() {
-    // For tests: pretend this much is free (the soak test's low-memory paths).
-    if (const int mb = qEnvironmentVariableIntValue("TRS_MEMORY_AVAILABLE_MB"); mb > 0)
-        return static_cast<int64_t>(mb) << 20;
-    QFile f("/proc/meminfo");
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
-    while (!f.atEnd()) {
-        const QByteArray line = f.readLine();
-        if (line.startsWith("MemAvailable:"))
-            return line.mid(13).trimmed().split(' ').value(0).toLongLong() * 1024;
-    }
-    return 0;
-}
-
-static QString gigabytes(int64_t bytes) {
-    return QString("%1 GB").arg(static_cast<double>(bytes) / (1024.0 * 1024 * 1024), 0, 'f', 1);
-}
-
-// Before a run that needs about `bytes`, compared with the memory free now:
-// silent below half of it, a question up to 90 %, and a refusal above —
-// running out takes the whole app down, with the work in every other tab.
-// `what` names the run ("The t-test"); `advice` says how to need less.
-static bool confirmMemory(QWidget* parent, int64_t bytes, const QString& what,
-                          const QString& advice = QString(
-                              "A narrower sample range, fewer traces, or a Window Resample "
-                              "step in the pipeline needs less."))
-{
-    const int64_t avail = memoryAvailableBytes();
-    if (avail <= 0) {   // unknown: ask above a fixed size, as before
-        if (bytes <= 2LL * 1024 * 1024 * 1024) return true;
-        return QMessageBox::warning(parent, "Memory",
-                   QString("%1 will need about %2.\n\n%3\n\nContinue?")
-                       .arg(what, gigabytes(bytes), advice),
-                   QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes;
-    }
-    if (bytes <= avail / 2) return true;
-    if (bytes > avail / 10 * 9) {
-        QMessageBox::warning(parent, "Not enough memory",
-            QString("%1 would need about %2, but only %3 is free.\n\n%4")
-                .arg(what, gigabytes(bytes), gigabytes(avail), advice));
-        return false;
-    }
-    return QMessageBox::warning(parent, "Memory",
-               QString("%1 will need about %2 of the %3 free.\n\n%4\n\nContinue?")
-                   .arg(what, gigabytes(bytes), gigabytes(avail), advice),
-               QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes;
-}
-
-// A private copy of a pipeline, for work that runs through processEvents()
-// (a progress dialog) or on a worker: the dataset's own list can change, or
-// go with its tab, while the work is still using it.
-static std::vector<std::shared_ptr<ITransform>> clonePipeline(
-    const std::vector<std::shared_ptr<ITransform>>& pl)
-{
-    std::vector<std::shared_ptr<ITransform>> out;
-    out.reserve(pl.size());
-    for (const auto& t : pl) out.push_back(t->clone());
-    return out;
-}
-
-// True if the pipeline keeps sample positions (so result index i is raw
-// sample first + i and time can be derived).
-static bool keepsSamplePositions(const std::vector<std::shared_ptr<ITransform>>& pl) {
-    return processedCountForRaw(pl, 1'000'000) == 1'000'000;
-}
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
@@ -702,8 +229,7 @@ MainWindow::MainWindow(QWidget* parent)
     spin_count_->setValue(1);
     btn_apply_ = new QPushButton("Reload Traces");
     btn_apply_->setToolTip("Load the trace range above from the file.\n"
-                           "A computed alignment is kept and shown as shifts; a baked "
-                           "\"Apply to Main View\" copy goes back to the live view.");
+                           "Return to the file-backed plot and keep the active alignment.");
     connect(btn_apply_, &QPushButton::clicked, this, &MainWindow::onApplyTraces);
     connect(spin_first_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, [this](int v){ spin_data_idx_->setValue(v); });
@@ -744,27 +270,14 @@ MainWindow::MainWindow(QWidget* parent)
     QVBoxLayout* txl    = new QVBoxLayout(grp_tx);
 
     combo_transform_ = new QComboBox;
-    combo_transform_->addItems({
-        "Absolute Value",
-        "Negate",
-        "Moving Average",
-        "Window Resample (avg)",
-        "Stride Resample (pick every Nth)",
-        "Offset  (add constant)",
-        "Scale   (multiply by constant)",
-        "FFT Magnitude",
-        "STFT Magnitude",
-        "Gaussian Noise",
-        "Filter (Lowpass/Highpass/Bandpass/Notch)",
-        "Harmonic Notch (comb at f0, 2·f0, …)",
-        "Spectral Line Excision",
-        "Periodic Subtract (remove a periodic interferer)",
-        "Demodulate (band → baseband envelope)",
-    });
-
-    // Help for the chosen stage, so "which one, and why?" is answered before Add.
-    for (int i = 0; i < combo_transform_->count() && i < kNumStageHelp; i++)
-        combo_transform_->setItemData(i, stageHelpTooltip(i), Qt::ToolTipRole);
+    // Every stage in the transform registry: the built-in ones, then the
+    // modules'. The item's data is the stage's id.
+    for (const TransformInfo& t : TransformRegistry::instance().all()) {
+        combo_transform_->addItem(t.name, t.id);
+        // Help for the chosen stage, so "which one, and why?" is answered before Add.
+        combo_transform_->setItemData(combo_transform_->count() - 1, stageHelpTooltip(t),
+                                      Qt::ToolTipRole);
+    }
     lbl_tx_help_ = new QLabel;
     lbl_tx_help_->setWordWrap(true);
     lbl_tx_help_->setTextFormat(Qt::RichText);
@@ -775,9 +288,10 @@ MainWindow::MainWindow(QWidget* parent)
         lbl_tx_help_->setFont(f);
     }
     auto showStageHelp = [this](int i) {
-        const bool ok = i >= 0 && i < kNumStageHelp;
-        lbl_tx_help_->setText(ok ? stageHelpRichText(i) : QString());
-        lbl_tx_help_->setToolTip(ok ? stageHelpTooltip(i) : QString());
+        const TransformInfo* t =
+            TransformRegistry::instance().find(combo_transform_->itemData(i).toString());
+        lbl_tx_help_->setText(t ? stageHelpRichText(*t) : QString());
+        lbl_tx_help_->setToolTip(t ? stageHelpTooltip(*t) : QString());
     };
     connect(combo_transform_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, showStageHelp);
@@ -809,7 +323,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     // Alignment & view state — the layers on top of the pipeline that used
     // to be invisible: a stored alignment (reused by reload, export and the
-    // analyses) and whether the plot is a baked "Apply to Main View" copy.
+    // analyses) and whether the plot is a baked "Use Alignment for This Dataset" copy.
     QGroupBox*   grp_align = new QGroupBox("Alignment && View");
     grp_align_ = grp_align;
     QVBoxLayout* al        = new QVBoxLayout(grp_align);
@@ -818,7 +332,7 @@ MainWindow::MainWindow(QWidget* parent)
     auto* btn_align_run = new QPushButton("Align…");
     btn_align_run->setToolTip("Open Process › Align Traces");
     connect(btn_align_run, &QPushButton::clicked, this, &MainWindow::onAlignTraces);
-    btn_align_discard_ = new QPushButton("Discard");
+    btn_align_discard_ = new QPushButton("Clear Alignment");
     btn_align_discard_->setToolTip("Forget the stored alignment and patterns, so reload, export "
                                    "and the analyses use unshifted traces again (Ctrl+Z undoes)");
     connect(btn_align_discard_, &QPushButton::clicked, this, &MainWindow::onDiscardAlignment);
@@ -828,8 +342,7 @@ MainWindow::MainWindow(QWidget* parent)
     lbl_view_state_ = new QLabel;
     lbl_view_state_->setWordWrap(true);
     btn_go_live_ = new QPushButton("Back to Live View");
-    btn_go_live_->setToolTip("Replace the baked \"Apply to Main View\" copy with the live, "
-                             "file-backed traces. The alignment is kept and shown as shifts.");
+    btn_go_live_->setToolTip("Return to the file-backed plot and keep the active alignment.");
     connect(btn_go_live_, &QPushButton::clicked, this, &MainWindow::onApplyTraces);
     al->addWidget(lbl_align_state_);
     al->addLayout(align_btns);
@@ -1333,6 +846,22 @@ bool MainWindow::returnToFile(const std::shared_ptr<TrsFile>& file, QWidget* par
     return false;
 }
 
+QString MainWindow::pickOpenFile(QWidget* parent, const QString& caption, const QString& dir,
+                                 const QString& filter) {
+    const std::shared_ptr<TrsFile> file =
+        hasActiveDs() && !activeDs().is_result ? activeDs().file : nullptr;
+    const QString p = movableOpenFileName(parent, caption, dir, filter);
+    return p.isEmpty() || !returnToFile(file, this) ? QString() : p;
+}
+
+QString MainWindow::pickSaveFile(QWidget* parent, const QString& caption, const QString& dir,
+                                 const QString& filter) {
+    const std::shared_ptr<TrsFile> file =
+        hasActiveDs() && !activeDs().is_result ? activeDs().file : nullptr;
+    const QString p = movableSaveFileName(parent, caption, dir, filter);
+    return p.isEmpty() || !returnToFile(file, this) ? QString() : p;
+}
+
 void MainWindow::activateDatasetForWidget(PlotWidget* pw) {
     int idx = datasetIndexForWidget(pw);
     if (idx < 0 || idx == active_idx_) return;
@@ -1359,8 +888,8 @@ void MainWindow::onToggleTile(bool on) {
     updateViewLayout();
 }
 
-void MainWindow::addResultTab(const std::vector<float>& result, const QString& title,
-                               const QColor& color, const QString& trace_label)
+PlotWidget* MainWindow::addResultTab(const std::vector<float>& result, const QString& title,
+                                      const QColor& color, const QString& trace_label)
 {
     Dataset ds;
     ds.is_result    = true;
@@ -1379,6 +908,157 @@ void MainWindow::addResultTab(const std::vector<float>& result, const QString& t
     rebuildTransformList();
     updateFileInfo();
     updateViewLayout();
+    return plotWidget();
+}
+
+// ---------------------------------------------------------------------------
+// Workspace (workspace.h): what analyses that live outside this file see.
+// ---------------------------------------------------------------------------
+static TraceSource traceSourceOf(const Dataset& ds) {
+    TraceSource src;
+    src.file     = ds.file;
+    src.pipeline = clonePipeline(ds.pipeline);
+    src.stages   = ds.pipeline;
+    src.pattern_stages     = ds.pattern_pipeline;
+    src.loaded_first_trace = ds.plot_first_trace;
+    src.name     = ds.display_name;
+    src.alignment.shifts       = ds.align_shifts;
+    src.alignment.first_trace  = ds.align_first_trace;
+    src.alignment.first_sample = ds.align_first_sample;
+    src.alignment.n_samples    = ds.align_n_samples;
+    src.alignment.tile_size    = ds.align_tile_size;
+    src.alignment.baked_tile   = ds.align_baked_tile;
+    return src;
+}
+
+TraceSource MainWindow::activeTraces() const {
+    if (!hasActiveDs() || activeDs().is_result) return {};
+    return traceSourceOf(activeDs());
+}
+
+TraceSource MainWindow::tracesOf(const std::shared_ptr<TrsFile>& file) const {
+    const Dataset* found = nullptr;
+    for (const Dataset& d : datasets_)
+        if (file && !d.is_result && d.file == file) found = &d;
+    return found ? traceSourceOf(*found) : TraceSource{};
+}
+
+int MainWindow::plannedThreadBudget() const { return jobs_->plannedThreadBudget(); }
+
+int MainWindow::submitJob(const QString& title, std::function<bool(JobContext&)> work,
+                          std::function<void(bool)> on_done) {
+    return jobs_->submit(title, std::move(work), std::move(on_done));
+}
+
+void MainWindow::setResultToolbar(QWidget* toolbar) {
+    if (!hasActiveDs()) { delete toolbar; return; }
+    activeDs().extra_toolbar = toolbar;
+    updateViewLayout();
+}
+
+bool MainWindow::activateTabOf(PlotWidget* plot) {
+    const int i = datasetIndexForWidget(plot);
+    if (i < 0) return false;
+    tab_bar_->setCurrentIndex(i);
+    return true;
+}
+
+bool MainWindow::activateTraceTab(const std::shared_ptr<TrsFile>& file) {
+    for (size_t i = 0; file && i < datasets_.size(); ++i) {
+        if (datasets_[i].is_result || datasets_[i].file != file) continue;
+        tab_bar_->setCurrentIndex(static_cast<int>(i));
+        return true;
+    }
+    return false;
+}
+
+bool MainWindow::addStageWithEditor(const QString& id, const QJsonObject& initial) {
+    if (!hasActiveDs() || activeDs().is_result) return false;
+    std::shared_ptr<ITransform> tx;
+    if (id == "spectral_excise") {
+        // The one built-in editor that takes a starting point: its band list.
+        std::vector<SpectralBand> bands;
+        decodeSpectralBands(paramText(initial, "bands").toStdString(), bands);
+        tx = createSpectralExciseTransform(bands);
+    } else {
+        tx = createTransformById(id);
+    }
+    if (!tx) return false;
+    const QString nm = QString::fromStdString(tx->name());
+    addTransformToPipeline(tx);
+    statusBar()->showMessage(QString("Added %1 to the pipeline.").arg(nm), 5000);
+    return true;
+}
+
+void MainWindow::showStatus(const QString& text, int ms) {
+    statusBar()->showMessage(text, ms);
+}
+
+std::vector<Pattern> MainWindow::activePatterns() const {
+    if (!hasActiveDs() || activeDs().is_result) return {};
+    return activeDs().patterns;
+}
+
+void MainWindow::cancelJob(int id) {
+    jobs_->cancel(id);
+}
+
+void MainWindow::clearPlotMode() {
+    mode_group_->setExclusive(false);
+    for (QAbstractButton* b : mode_group_->buttons()) b->setChecked(false);
+    mode_group_->setExclusive(true);
+}
+
+void MainWindow::onPlotModeChosen(QObject* context, std::function<void()> fn) {
+    connect(mode_group_, &QButtonGroup::idClicked, context, [fn = std::move(fn)]() { fn(); });
+}
+
+void MainWindow::onAlignTraces() {
+    showAlignDialog(*this, nullptr);
+}
+
+void MainWindow::onPipelineChanged(QObject* context, std::function<void()> fn) {
+    connect(this, &MainWindow::pipelineListChanged, context, [fn = std::move(fn)]() { fn(); });
+}
+
+// The dataset of the trace tab that shows `file`.
+Dataset* MainWindow::datasetOf(const std::shared_ptr<TrsFile>& file) {
+    Dataset* found = nullptr;
+    for (Dataset& d : datasets_)
+        if (file && !d.is_result && d.file == file) found = &d;
+    return found;
+}
+
+std::vector<Pattern>* MainWindow::patternsOf(const std::shared_ptr<TrsFile>& file) {
+    Dataset* d = datasetOf(file);
+    return d ? &d->patterns : nullptr;
+}
+
+void MainWindow::patternsChanged(const std::shared_ptr<TrsFile>& file) {
+    if (Dataset* d = datasetOf(file)) refreshPatternBands(*d);
+}
+
+PlotWidget* MainWindow::plotOf(const std::shared_ptr<TrsFile>& file) {
+    Dataset* d = datasetOf(file);
+    return d ? d->plot_widget : nullptr;
+}
+
+void MainWindow::setPatternPipeline(const std::shared_ptr<TrsFile>& file,
+                                    const std::vector<std::shared_ptr<ITransform>>& pipeline) {
+    if (Dataset* d = datasetOf(file)) d->pattern_pipeline = clonePipeline(pipeline);
+}
+
+void MainWindow::clearPipeline() {
+    if (!hasActiveDs() || activeDs().is_result || activeDs().pipeline.empty()) return;
+    Dataset& d = activeDs();
+    d.pipeline.clear();
+    rebuildTransformList();
+    d.plot_widget->setTransforms(d.pipeline);
+    onApplyTraces();
+}
+
+void MainWindow::runAnalysis(const QString& id) {
+    if (const AnalysisInfo* a = AnalysisRegistry::instance().find(id)) a->run(*this);
 }
 
 void MainWindow::onTabMoved(int from, int to) {
@@ -1425,6 +1105,18 @@ void MainWindow::openAnyFile(const QString& path) {
     if (lower.endsWith(".npy") || lower.endsWith(".npz")) {
         updateRecentDir("npy", path);
         openNpyTraces(path);
+    } else if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(path); fmt && fmt->open) {
+        // A format from a module (file_format.h).
+        updateRecentDir("trs", path);
+        crumb("open %s as %s", qPrintable(path), qPrintable(fmt->id));
+        auto f = std::make_shared<TrsFile>();
+        std::string err;
+        if (!fmt->open(*f, path.toStdString(), err)) {
+            QMessageBox::critical(this, QString("Error opening the %1 file").arg(fmt->name),
+                                  QString::fromStdString(err));
+            return;
+        }
+        showTraceSet(std::move(f), QFileInfo(path).fileName(), path);
     } else {
         updateRecentDir("trs", path);
         openFile(path);
@@ -1563,7 +1255,9 @@ QWidget* MainWindow::buildStartPage() {
 
 static bool isOpenableTraceFile(const QString& path) {
     const QString l = path.toLower();
-    return l.endsWith(".trs") || l.endsWith(".trslist") || l.endsWith(".npy") || l.endsWith(".npz");
+    if (l.endsWith(".trs") || l.endsWith(".trslist") || l.endsWith(".npy") || l.endsWith(".npz")) return true;
+    const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(path);
+    return fmt && fmt->open;
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent* e) {
@@ -1648,6 +1342,13 @@ void MainWindow::setupMenuBar() {
     auto* act_exp_npz = new QAction("Traces as NP&Z (traces + data)…", this);
     connect(act_exp_npz, &QAction::triggered, this, &MainWindow::onExportNpz);
     export_menu->addAction(act_exp_npz);
+    // The formats modules added (file_format.h).
+    for (const FileFormatInfo& fmt : FileFormatRegistry::instance().all()) {
+        if (!fmt.create) continue;
+        auto* act = new QAction(QString("Traces as %1…").arg(fmt.name), this);
+        connect(act, &QAction::triggered, this, [this, id = fmt.id]() { onExportFormat(id); });
+        export_menu->addAction(act);
+    }
     auto* act_exp_dataset = new QAction("&Dataset (NPZ)…", this);
     connect(act_exp_dataset, &QAction::triggered, this, &MainWindow::onExportDataset);
     export_menu->addAction(act_exp_dataset);
@@ -1735,12 +1436,12 @@ void MainWindow::setupMenuBar() {
     QAction* act_patterns = proc_menu->addAction("&Patterns…");
     act_patterns->setToolTip("Mark several regions, align each on its own and keep the shifts "
                              "for the t-test");
-    connect(act_patterns, &QAction::triggered, this, &MainWindow::onPatternEditor);
+    connect(act_patterns, &QAction::triggered, this, [this]() { runAnalysis("patterns"); });
     auto* act_align = new QAction("&Align Traces…", this);
     connect(act_align, &QAction::triggered, this, &MainWindow::onAlignTraces);
     proc_menu->addAction(act_align);
     auto* act_crop = new QAction("&Range Editor…", this);
-    connect(act_crop, &QAction::triggered, this, &MainWindow::onCropEdit);
+    connect(act_crop, &QAction::triggered, this, [this]() { runAnalysis("crop_merge"); });
     proc_menu->addAction(act_crop);
     proc_menu->addSeparator();
     auto* act_chain = new QAction("&Chain Editor…", this);
@@ -1752,37 +1453,25 @@ void MainWindow::setupMenuBar() {
 
     // ---- Analyze ----
     QMenu* sca_menu = addMenu("&Analyze");
-    auto* act_ttest = new QAction("Welch &t-test (TVLA)…", this);
-    connect(act_ttest, &QAction::triggered, this, &MainWindow::onRunTTest);
-    sca_menu->addAction(act_ttest);
-    auto* act_spec_leak = new QAction("&Leakage vs Frequency…", this);
-    act_spec_leak->setToolTip("Welch t-test per (time window, frequency bin) — tells "
-                               "which frequencies actually leak, as opposed to which "
-                               "merely carry energy.");
-    connect(act_spec_leak, &QAction::triggered, this, &MainWindow::onRunSpectralLeakage);
-    sca_menu->addAction(act_spec_leak);
+    // Every entry comes from the analysis registry (analysis_registry.h), by
+    // its order: the t-test (10), Leakage vs Frequency (50), a separator, Average Trace,
+    // SNR, Static SNR (90 to 110), a separator, and those from 150 on (CPA,
+    // Cross-Correlation, FFT Spectrum, and whatever modules add).
+    // Ranges in int64_t so the first and last groups cover every int order.
+    auto addRegistered = [this, sca_menu](int64_t from, int64_t below) {
+        for (const AnalysisInfo* a : AnalysisRegistry::instance().sorted()) {
+            if (!a->listed || a->order < from || a->order >= below) continue;
+            auto* act = new QAction(a->menu_text, this);
+            if (!a->tooltip.isEmpty()) act->setToolTip(a->tooltip);
+            connect(act, &QAction::triggered, this, [this, id = a->id]() { runAnalysis(id); });
+            sca_menu->addAction(act);
+        }
+    };
+    addRegistered(std::numeric_limits<int64_t>::min(), 90);
     sca_menu->addSeparator();
-    auto* act_avg = new QAction("&Average Trace…", this);
-    act_avg->setToolTip("Mean of a range of traces (± standard deviation), over all of them or "
-                        "per t-test group with the difference of the group means.");
-    connect(act_avg, &QAction::triggered, this, &MainWindow::onRunAverage);
-    sca_menu->addAction(act_avg);
-    auto* act_snr = new QAction("&SNR…", this);
-    connect(act_snr, &QAction::triggered, this, &MainWindow::onRunSNR);
-    sca_menu->addAction(act_snr);
-    auto* act_static_snr = new QAction("Static SN&R |μ/σ|…", this);
-    connect(act_static_snr, &QAction::triggered, this, &MainWindow::onRunStaticSNR);
-    sca_menu->addAction(act_static_snr);
+    addRegistered(90, 150);
     sca_menu->addSeparator();
-    auto* act_dpa = new QAction("C&PA…", this);
-    connect(act_dpa, &QAction::triggered, this, &MainWindow::onRunCpa);
-    sca_menu->addAction(act_dpa);
-    auto* act_xcorr = new QAction("&Cross-Correlation…", this);
-    connect(act_xcorr, &QAction::triggered, this, &MainWindow::onRunXCorr);
-    sca_menu->addAction(act_xcorr);
-    auto* act_fft = new QAction("&FFT Spectrum…", this);
-    connect(act_fft, &QAction::triggered, this, &MainWindow::onRunFFT);
-    sca_menu->addAction(act_fft);
+    addRegistered(150, std::numeric_limits<int64_t>::max());
 
     // ---- Help ----
     QMenu* help_menu = addMenu("&Help");
@@ -1920,7 +1609,7 @@ void MainWindow::updateStateIndicators() {
     for (int i = 0; i < tab_bar_->count() && i < static_cast<int>(datasets_.size()); i++) {
         const Dataset& d = datasets_[static_cast<size_t>(i)];
         QString text = d.display_name;
-        if (!d.is_result && !d.plot_file_backed && d.file) text += "  [baked]";
+        if (!d.is_result && !d.plot_file_backed && d.file) text += "  [aligned preview]";
         if (tab_bar_->tabText(i) != text) tab_bar_->setTabText(i, text);
         tab_bar_->setTabTextColor(i, d.is_result ? result_col : QColor());
         tab_bar_->setTabToolTip(i, d.is_result ? "Analysis result (no source file)"
@@ -1957,50 +1646,56 @@ void MainWindow::updateStateIndicators() {
 
     int patterns_aligned = 0;
     for (const auto& p : ds.patterns) patterns_aligned += p.res.aligned ? 1 : 0;
-    const bool aligned = !ds.align_shifts.empty() || patterns_aligned > 0;
-    const bool baked   = !ds.plot_file_backed;
+    const bool aligned = !ds.align_shifts.empty();
+    const bool baked = !ds.plot_file_backed;
+    const auto& header = ds.file->header();
+    const auto tile_count = ds.align_tile_size > 0
+        ? std::max<int64_t>(1, header.num_samples / ds.align_tile_size) : 1;
+    const int64_t aligned_count = static_cast<int64_t>(ds.align_shifts.size()) / tile_count;
+    const int64_t aligned_end = ds.align_first_trace + aligned_count;
 
     if (lbl_align_state_) {
-        QString pat_line;
-        if (!ds.patterns.empty())
-            pat_line = QString("Patterns: %1 (%2 aligned)").arg(ds.patterns.size()).arg(patterns_aligned);
-        if (ds.align_shifts.empty()) {
-            lbl_align_state_->setText(pat_line.isEmpty() ? QString("No alignment") : pat_line);
-        } else {
-            int32_t max_abs = 0;
-            size_t  discarded = 0;
-            for (int32_t v : ds.align_shifts) {
-                if (v == kAlignDiscardShift) { discarded++; continue; }
-                max_abs = std::max(max_abs, v < 0 ? -v : v);
-            }
-            const QLocale l;
-            QString txt;
-            if (ds.align_tile_size > 0) {
-                txt = QString("Tiled alignment · tile %1 samples").arg(l.toString(ds.align_tile_size));
-            } else {
-                txt = QString("%1 traces from #%2 · samples %3–%4")
-                          .arg(l.toString(static_cast<qlonglong>(ds.align_shifts.size())))
-                          .arg(ds.align_first_trace)
-                          .arg(l.toString(static_cast<qlonglong>(ds.align_first_sample)))
-                          .arg(l.toString(static_cast<qlonglong>(ds.align_first_sample + ds.align_n_samples)));
-            }
-            txt += QString("\nMax shift ±%1").arg(max_abs);
-            if (discarded) txt += QString(" · %1 discarded").arg(discarded);
-            if (!pat_line.isEmpty()) txt += "\n" + pat_line;
-            lbl_align_state_->setText(txt);
+        QString text = "Trace alignment off";
+        if (aligned) {
+            text = aligned_count == 1
+                ? QString("Trace alignment active · trace #%1").arg(ds.align_first_trace)
+                : QString("Trace alignment active · traces #%1–#%2")
+                    .arg(ds.align_first_trace).arg(aligned_end - 1);
+            if (ds.align_tile_size > 0)
+                text += QString("\n%1 tiles of %2 samples").arg(tile_count).arg(ds.align_tile_size);
         }
+        if (!ds.patterns.empty())
+            text += QString("\nPattern alignment · %1 of %2 regions").arg(patterns_aligned).arg(ds.patterns.size());
+        lbl_align_state_->setText(text);
     }
-    if (btn_align_discard_) btn_align_discard_->setEnabled(aligned);
-    if (lbl_view_state_)
-        lbl_view_state_->setText(baked ? "View: <b>Baked</b> — a frozen aligned copy, rebuilt "
-                                         "after pipeline edits"
-                                       : "View: Live (read from the file)");
+    if (btn_align_discard_) btn_align_discard_->setEnabled(aligned || !ds.patterns.empty());
+    const int shown = plotWidget()->traceCount();
+    if (lbl_view_state_) {
+        QString view = "Plot: Live";
+        if (baked) {
+            view = "Plot: Aligned preview";
+            if (ds.align_tile_size > 0) view += QString(" · tile %1").arg(ds.align_baked_tile);
+        } else if (aligned) {
+            int covered = 0;
+            if (ds.align_tile_size == 0) {
+                for (int i = 0; i < shown; ++i) {
+                    const int64_t index = static_cast<int64_t>(ds.plot_first_trace) + i - ds.align_first_trace;
+                    if (index >= 0 && index < aligned_count &&
+                        ds.align_shifts[static_cast<size_t>(index)] != kAlignDiscardShift)
+                        ++covered;
+                }
+            }
+            view += QString(" · alignment on %1 of %2 shown").arg(covered).arg(shown);
+        }
+        lbl_view_state_->setText(view);
+    }
     if (btn_go_live_) btn_go_live_->setVisible(baked);
     QStringList parts;
     const QLocale loc;
-    const int total = ds.file->header().num_traces;
-    const int shown = plotWidget()->traceCount();
-    if (shown == 1)
+    const int total = header.num_traces;
+    if (baked)
+        parts << QString("Previewing %1 of %2 traces").arg(loc.toString(shown)).arg(loc.toString(total));
+    else if (shown == 1)
         parts << QString("Showing trace %1 of %2").arg(loc.toString(ds.plot_first_trace))
                      .arg(loc.toString(total));
     else if (shown > 1)
@@ -2018,13 +1713,14 @@ void MainWindow::updateStateIndicators() {
         return QString("<span style='background:%2; color:%1; font-weight:600;'>"
                        "&nbsp;%3&nbsp;</span>").arg(fg.name(), bg.name(), text);
     };
-    parts << (aligned ? chip("Aligned", tk.success, tk.success_bg) : QString("Not aligned"));
-    if (baked) parts << chip("Baked", tk.warn, tk.warn_bg) + " (Back to Live View to undo)";
+    parts << (aligned ? chip("Trace alignment active", tk.success, tk.success_bg)
+                      : QString("Trace alignment off"));
+    if (patterns_aligned > 0) parts << QString("%1 aligned patterns").arg(patterns_aligned);
+    if (baked) parts << chip("Aligned preview", tk.warn, tk.warn_bg);
     if (lbl_state_) lbl_state_->setText(parts.join("  ·  "));
 
     QString title = ds.display_name;
-    if (baked)        title += " (baked)";
-    else if (aligned) title += " (aligned)";
+    if (baked) title += " (aligned preview)";
     setWindowTitle(title + " — TRS Viewer");
 }
 
@@ -2061,19 +1757,18 @@ void MainWindow::resetInteractionModeToPan() {
 // ---------------------------------------------------------------------------
 // Recent-directory helpers (persisted via QSettings)
 // ---------------------------------------------------------------------------
-QString MainWindow::recentDir(const QString& key) {
-    return QSettings("trs-viewer", "trs-viewer").value("recentDir/" + key).toString();
-}
+QString MainWindow::recentDir(const QString& key) { return ::recentDir(key); }
 
 void MainWindow::updateRecentDir(const QString& key, const QString& file_path) {
-    QSettings("trs-viewer", "trs-viewer")
-        .setValue("recentDir/" + key, QFileInfo(file_path).absolutePath());
+    ::updateRecentDir(key, file_path);
 }
 
 void MainWindow::onOpenFile() {
-    QStringList paths = QFileDialog::getOpenFileNames(
+    QStringList paths = movableOpenFileNames(
         this, "Open trace file(s)", recentDir("trs"),
-        "Trace files (*.trs *.trslist *.npy *.npz);;All files (*)");
+        QString("Trace files (%1);;All files (*)")
+            .arg((QStringList{"*.trs", "*.trslist", "*.npy", "*.npz"}
+                  + FileFormatRegistry::instance().openPatterns()).join(' ')));
     if (paths.isEmpty()) return;
     updateRecentDir("trs", paths.last());
     // Each becomes its own tab; loaded
@@ -2423,7 +2118,7 @@ void MainWindow::onApplyTraces() {
     // wipes the view, so capture it first and restore afterward (clamped to
     // whatever the reloaded traces actually span). A dataset with no prior
     // view (first load) falls back to a full reset instead.
-    // A baked "Apply to Main View" copy has its own sample axis (cropped or
+    // A baked "Use Alignment for This Dataset" copy has its own sample axis (cropped or
     // resampled); its view doesn't carry over to the file's traces.
     const bool    had_view    = plotWidget()->totalSamples() > 0 && activeDs().plot_file_backed;
     const int64_t saved_start = plotWidget()->viewStart();
@@ -2482,7 +2177,7 @@ void MainWindow::onApplyTraces() {
     // shift per displayed trace, and this loop's shift_idx math has no way
     // to know which tile to show. Rather than misindex into it (silently
     // wrong, though bounds-checked so not a crash), just leave the raw
-    // traces unshifted here — the baked "Apply to Main View" preview is the
+    // traces unshifted here — the baked "Use Alignment for This Dataset" preview is the
     // only place tiled alignment is shown visually; see the plan notes.
     {
         QSignalBlocker blocker(plotWidget());
@@ -2545,8 +2240,8 @@ void MainWindow::rebakeAlignedView() {
     int64_t read_lo = (ds.align_tile_size > 0) ? out_start : 0;
     int64_t read_hi = (ds.align_tile_size > 0) ? out_start + out_len : h.num_samples;
 
-    int64_t effective_len = out_len;
-    for (const auto& t : ds.pipeline) effective_len = t->transformedCount(effective_len);
+    // in-place pipeline: room for its largest stage, not only the last one
+    const int64_t buf_len = peakCountForRaw(ds.pipeline, out_len);
 
     // Preserve the current pan/zoom across the rebuild — clearTraces()
     // zeroes the view and the first addTrace() below would otherwise reset
@@ -2564,7 +2259,7 @@ void MainWindow::rebakeAlignedView() {
         showBusy("Applying the pipeline…", shown, NUM_COLORS);
 
         auto data = std::make_shared<std::vector<float>>(
-            static_cast<size_t>(std::max(out_len, effective_len)), 0.0f);
+            static_cast<size_t>(buf_len), 0.0f);
 
         int64_t raw_start = out_start + shift;
         int64_t raw_end   = raw_start + out_len;
@@ -2631,7 +2326,7 @@ void MainWindow::addTransformToPipeline(std::shared_ptr<ITransform> tx) {
 }
 
 void MainWindow::onAddTransform() {
-    addTransformToPipeline(createTransform(combo_transform_->currentIndex()));
+    addTransformToPipeline(createTransformById(combo_transform_->currentData().toString()));
 }
 
 void MainWindow::onRemoveTransform() {
@@ -2769,9 +2464,10 @@ void MainWindow::rebuildTransformList() {
     for (int i = 0; i < static_cast<int>(activeDs().pipeline.size()); i++) {
         const QString nm = QString::fromStdString(activeDs().pipeline[i]->name());
         list_transforms_->addItem(QString("%1. %2").arg(i + 1).arg(nm));
-        const int hi = stageHelpIndexForName(nm);
-        list_transforms_->item(i)->setToolTip(hi >= 0 ? stageHelpTooltip(hi) : nm);
+        const TransformInfo* help = TransformRegistry::instance().findForStage(nm);
+        list_transforms_->item(i)->setToolTip(help ? stageHelpTooltip(*help) : nm);
     }
+    emit pipelineListChanged();
     updateStateIndicators();
 }
 
@@ -3117,23 +2813,6 @@ static bool exportTracesToTrs(
     return true;
 }
 
-// Adds a small "Select All Traces" button after First trace/Count in `fl`,
-// wired to set sp_first to 0 and sp_count to n_total in one click — so
-// picking "every trace" doesn't mean typing the exact count by hand. Safe
-// to call even if sp_count's range doesn't go up to n_total (e.g. an
-// alignment-derived cap) — setValue() clamps.
-static void addSelectAllTracesButton(QFormLayout* fl, QSpinBox* sp_first,
-                                      QSpinBox* sp_count, int32_t n_total)
-{
-    auto* btn_all = new QPushButton("Select All Traces");
-    btn_all->setToolTip("First trace = 0, Count = every trace in the file.");
-    QObject::connect(btn_all, &QPushButton::clicked, sp_count,
-        [sp_first, sp_count, n_total]() {
-            sp_first->setValue(0);
-            sp_count->setValue(n_total);
-        });
-    fl->addRow(btn_all);
-}
 
 // Common valid range for a set of shifts: the output window every kept trace
 // can fill entirely with real samples, given each is read at its own offset.
@@ -3267,6 +2946,110 @@ static QCheckBox* addAlignmentGroup(QFormLayout* fl, bool has_alignment,
     return chk;
 }
 
+struct TraceExportOptions {
+    std::vector<std::shared_ptr<ITransform>> pipeline;
+    ResolvedAlignment alignment;
+    int32_t alignment_first = 0;
+    int32_t first = 0;
+    int32_t count = 0;
+    int32_t written = 0;
+    int64_t sample_first = 0;
+    int64_t sample_count = 0;
+    int64_t output_samples = 0;
+    int64_t read_end = 0;
+};
+
+static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
+    QFormLayout* form, const Dataset& ds, QSpinBox* first, QSpinBox* count, QPushButton* export_button)
+{
+    const auto& h = ds.file->header();
+    const int64_t samples = h.num_samples;
+    const int32_t traces = h.num_traces;
+    const int32_t tile_size = ds.align_tile_size;
+    const bool has_alignment = ds.align_n_samples > 0 && !ds.align_shifts.empty();
+    QSpinBox* tile = nullptr;
+    QCheckBox* crop = nullptr;
+    auto* align = addAlignmentGroup(form, has_alignment,
+        ds.align_first_trace, static_cast<int>(ds.align_shifts.size()), 0,
+        tile_size, samples, ds.align_baked_tile, first, count, &tile, &crop);
+    align->setText("Apply active trace alignment");
+    align->setToolTip("Apply the stored shifts to the exported samples. Traces without a usable shift are skipped.");
+    if (crop) crop->setChecked(ds.align_first_sample > 0 || ds.align_n_samples < samples);
+
+    auto output = std::make_shared<TraceExportOptions>();
+    output->pipeline = clonePipeline(ds.pipeline);
+    output->alignment_first = ds.align_first_trace;
+
+    auto* summary = new QLabel;
+    summary->setTextFormat(Qt::PlainText);
+    summary->setWordWrap(true);
+    form->addRow(summary);
+    const QString pipeline_text = exportPipelineText(output->pipeline);
+    const bool has_patterns = std::any_of(ds.patterns.begin(), ds.patterns.end(),
+        [](const Pattern& pattern) { return pattern.res.aligned; });
+    auto refresh = [=]() {
+        output->first = first->value();
+        output->count = std::min(count->value(), traces - output->first);
+        output->written = output->count;
+        output->sample_first = 0;
+        output->sample_count = samples;
+        output->read_end = 0;
+        QString alignment_text = "Alignment: Off";
+        QString error;
+
+        if (align->isChecked()) {
+            const auto& shifts = output->alignment.shifts;
+            const int64_t start = std::max<int64_t>(0, output->first - output->alignment_first);
+            const int64_t end = std::min<int64_t>(shifts.size(),
+                static_cast<int64_t>(output->first) + output->count - output->alignment_first);
+            output->written = 0;
+            for (int64_t i = start; i < end; ++i)
+                if (shifts[static_cast<size_t>(i)] != kAlignDiscardShift) ++output->written;
+
+            alignment_text = "Alignment: On · zero-pad edges";
+            if (tile) {
+                output->sample_first = output->alignment.first_sample;
+                output->sample_count = output->alignment.n_samples;
+                alignment_text += QString(" · tile %1").arg(tile->value());
+            }
+            if (output->written == 0) {
+                error = "No aligned traces in the selected range.";
+            } else if (crop && crop->isChecked()) {
+                alignment_text = "Alignment: On · crop to common range";
+                if (cropRangeForShifts(shifts, output->alignment_first, output->first, output->count,
+                                      samples, output->sample_first, output->sample_count, error))
+                    output->read_end = samples;
+            }
+        } else if (!has_alignment && has_patterns) {
+            alignment_text = "Alignment: Off · this export uses whole-trace or tiled shifts.";
+        } else if (!has_alignment) {
+            alignment_text = "Alignment: Off · no active trace alignment.";
+        }
+
+        output->output_samples = processedCountForRaw(output->pipeline, output->sample_count);
+        QString size_text = QString("%L1 traces × %L2 samples per trace")
+            .arg(output->written).arg(output->output_samples);
+        if (output->written < output->count)
+            size_text += QString(" · %L1 skipped").arg(output->count - output->written);
+        summary->setText(pipeline_text + "\n" + alignment_text + "\n" +
+                         (error.isEmpty() ? size_text : error));
+        export_button->setEnabled(error.isEmpty());
+    };
+    auto updateAlignment = [=, stored_shifts = ds.align_shifts]() {
+        output->alignment = align->isChecked()
+            ? sliceAlignmentTile(stored_shifts, tile_size, samples, tile ? tile->value() : 0, 0, samples)
+            : ResolvedAlignment{};
+        refresh();
+    };
+    QObject::connect(align, &QCheckBox::toggled, summary, updateAlignment);
+    if (tile) QObject::connect(tile, QOverload<int>::of(&QSpinBox::valueChanged), summary, updateAlignment);
+    if (crop) QObject::connect(crop, &QCheckBox::toggled, summary, refresh);
+    QObject::connect(first, QOverload<int>::of(&QSpinBox::valueChanged), summary, refresh);
+    QObject::connect(count, QOverload<int>::of(&QSpinBox::valueChanged), summary, refresh);
+    updateAlignment();
+    return output;
+}
+
 void MainWindow::onExportTrs() {
     if (!hasActiveDs() || activeDs().is_result) {
         QMessageBox::information(this, "Export TRS", "No file loaded.");
@@ -3292,19 +3075,10 @@ void MainWindow::onExportTrs() {
     fl->addRow("Count:",       sp_count);
     addSelectAllTracesButton(fl, sp_first, sp_count, n);
 
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const int  n_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    QSpinBox* sp_tile = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentGroup(fl, has_alignment,
-        activeDs().align_first_trace, static_cast<int>(activeDs().align_shifts.size()),
-        n_discarded, activeDs().align_tile_size, h.num_samples, activeDs().align_baked_tile,
-        sp_first, sp_count, &sp_tile, &chk_crop);
-
-    auto* bb = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Export");
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
     fl->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &range_dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &range_dlg, &QDialog::reject);
@@ -3312,52 +3086,23 @@ void MainWindow::onExportTrs() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(range_dlg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    int32_t first = static_cast<int32_t>(sp_first->value());
-    int32_t count = static_cast<int32_t>(sp_count->value());
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> shifts;
-    int64_t base_sample = 0, window_len = 0, read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-        shifts      = resolved.shifts;
-        base_sample = resolved.first_sample;
-        window_len  = resolved.n_samples;
-        if (chk_crop && chk_crop->isChecked()) {
-            QString crop_err;
-            if (!cropRangeForShifts(shifts, activeDs().align_first_trace, first, count,
-                                     h.num_samples, base_sample, window_len, crop_err)) {
-                QMessageBox::warning(this, "Export", crop_err);
-                return;
-            }
-            // Reads deliberately reach outside the (narrowed) output window —
-            // that extra data is exactly what fills the edges instead of zeros.
-            read_lo = 0;
-            read_hi = h.num_samples;
-        }
-    }
-
-    QString path = QFileDialog::getSaveFileName(
+    QString path = pickSaveFile(
         this, "Export processed TRS", recentDir("trs"), "TRS files (*.trs)");
     if (path.isEmpty()) return;
     updateRecentDir("trs", path);
 
     QProgressDialog progress("Exporting traces…", "Cancel",
-                             0, count, this);
+                             0, output->count, this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(500);
 
     QString err;
     int32_t n_written = 0;
-    // The file and pipeline as they are now: the progress dialog below runs the
-    // event loop, where the tab can be closed or its pipeline edited.
-    const std::shared_ptr<TrsFile> src = activeDs().file;
-    const auto src_pipeline = clonePipeline(activeDs().pipeline);
-    const int32_t src_shifts_first = activeDs().align_first_trace;
-    bool ok = exportTracesToTrs(path, src.get(), first, count,
-                                shifts, src_shifts_first,
-                                src_pipeline, &progress, err, &n_written,
-                                base_sample, window_len, read_lo, read_hi);
-    progress.setValue(count);
+    bool ok = exportTracesToTrs(path, run_file.get(), output->first, output->count,
+                                output->alignment.shifts, output->alignment_first, output->pipeline,
+                                &progress, err, &n_written, output->sample_first,
+                                output->sample_count, 0, output->read_end);
+    progress.setValue(output->count);
 
     if (!ok)
         QMessageBox::critical(this, "Export failed", err);
@@ -3378,7 +3123,7 @@ void MainWindow::onExportTrs() {
 // prefetched, so picking a small range out of a huge file never touches more
 // of it than the requested traces actually need.
 void MainWindow::onImportTraceSubset() {
-    QString src_path = QFileDialog::getOpenFileName(
+    QString src_path = movableOpenFileName(
         this, "Import Trace Subset — source TRS file",
         recentDir("trs"), "TRS files and trace lists (*.trs *.trslist);;All files (*)");
     if (src_path.isEmpty()) return;
@@ -3410,15 +3155,13 @@ void MainWindow::onImportTraceSubset() {
     fl->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &range_dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &range_dlg, &QDialog::reject);
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (range_dlg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
+    // The import owns its source (src): no open tab is involved.
+    if (execMovable(range_dlg) != QDialog::Accepted) return;
 
     int32_t first = static_cast<int32_t>(sp_first->value());
     int32_t count = static_cast<int32_t>(sp_count->value());
 
-    QString out_path = QFileDialog::getSaveFileName(
+    QString out_path = movableSaveFileName(
         this, "Import Trace Subset — save as", recentDir("trs"), "TRS files (*.trs)");
     if (out_path.isEmpty()) return;
     updateRecentDir("trs", out_path);
@@ -3576,29 +3319,6 @@ static bool parseNpyBytesFloat64(const std::vector<uint8_t>& bytes,
     return true;
 }
 
-static bool saveNpy(const QString& path, const float* data, int64_t n, QString& err) {
-    FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-    if (!fp) { err = "Cannot create: " + path; return false; }
-
-    const uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00};
-    std::fwrite(magic, 1, 8, fp);
-
-    std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                       std::to_string(static_cast<uint64_t>(n)) + ",), }";
-    // Pad header to multiple of 64 bytes total (10-byte prefix + header)
-    size_t content_len = dict.size() + 1;  // +1 for '\n'
-    size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-    dict.resize(header_len - 1, ' ');
-    dict += '\n';
-
-    uint16_t hl = static_cast<uint16_t>(header_len);
-    uint8_t hl_bytes[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-    std::fwrite(hl_bytes, 1, 2, fp);
-    std::fwrite(dict.c_str(), 1, dict.size(), fp);
-    std::fwrite(data, sizeof(float), static_cast<size_t>(n), fp);
-    std::fclose(fp);
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // 2-D NPY helpers (n_rows × n_cols float32 or uint8, C-order / row-major)
@@ -3656,7 +3376,7 @@ static bool readNpyScalar(const std::vector<uint8_t>& bytes, double& out) {
 // ---------------------------------------------------------------------------
 
 void MainWindow::onLoadNpyTTest() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = pickOpenFile(
         this, "Load t-test NPY/NPZ", recentDir("npy"),
         "NumPy files (*.npy *.npz);;All files (*)");
     if (path.isEmpty()) return;
@@ -3729,7 +3449,7 @@ void MainWindow::onLoadNpyTTest() {
 
     auto* btn_exp_npy = new QPushButton("Export .npy…");
     connect(btn_exp_npy, &QPushButton::clicked, dlg, [dlg, current_ptr]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export t-test as NumPy",
+        QString p = movableSaveFileName(dlg, "Export t-test as NumPy",
                                                  MainWindow::recentDir("npy"), "NumPy files (*.npy)");
         if (p.isEmpty()) return;
         MainWindow::updateRecentDir("npy", p);
@@ -4009,669 +3729,8 @@ void MainWindow::onLoadNpyTTest() {
     dlg->show();
 }
 
-// "Auto-clip [98.0] %" — a button plus the percentile it clips to, used by
-// both heatmap viewers (Load heatmap NPY and the cross-correlation result).
-// Clicking sets the colour range to [p-th percentile from the bottom, p-th
-// from the top] of the displayed values (see HeatmapWidget::computeClipRange),
-// so 98 discards the 2 % of outliers at each tail. The percentile used to be
-// fixed at 98; how much to clip depends on how heavy the matrix's tails are,
-// so it is a spinbox now.
-// ---------------------------------------------------------------------------
-// Heatmap window layout: a slim top bar, then the heatmap with a collapsible
-// settings panel to its right. Used by the cross-correlation, loaded-heatmap
-// and leakage-plane windows so their many display controls don't stack up
-// as rows above the matrix.
-// ---------------------------------------------------------------------------
-static QWidget* widgetRow(std::initializer_list<QWidget*> ws) {
-    auto* w = new QWidget;
-    auto* l = new QHBoxLayout(w);
-    l->setContentsMargins(0, 0, 0, 0);
-    l->setSpacing(6);
-    for (QWidget* x : ws) l->addWidget(x);
-    l->addStretch();
-    return w;
-}
-
-static QLabel* sectionCaption(const QString& text) {
-    auto* l = new QLabel(text);
-    QFont f = l->font();
-    f.setBold(true);
-    l->setFont(f);
-    l->setContentsMargins(0, 6, 0, 0);
-    return l;
-}
-
-static QWidget* panelSection(const QString& title, QWidget* content) {
-    auto* g = new QGroupBox(title);
-    auto* l = new QVBoxLayout(g);
-    l->addWidget(content);
-    return g;
-}
-
-// The colour controls every heatmap window has, as one form.
-static QWidget* makeHeatmapColourSection(QComboBox* scheme, QDoubleSpinBox* vmin,
-                                         QDoubleSpinBox* vmax, QWidget* autoclip,
-                                         QCheckBox* abs, QDoubleSpinBox* sigma,
-                                         QDoubleSpinBox* gamma, QCheckBox* thresh_chk,
-                                         QDoubleSpinBox* thresh)
-{
-    auto* w = new QWidget;
-    auto* f = new QFormLayout(w);
-    f->setContentsMargins(0, 0, 0, 0);
-    f->addRow("Scheme:", scheme);
-    f->addRow("Min:", vmin);
-    f->addRow("Max:", vmax);
-    f->addRow(autoclip);
-    f->addRow(abs);
-    f->addRow(sectionCaption("Filter"));
-    f->addRow("Gaussian σ:", sigma);
-    f->addRow("Power γ:", gamma);
-    f->addRow(thresh_chk);
-    f->addRow("Level:", thresh);
-    return w;
-}
-
-// A drop-down button whose entries click existing (hidden) buttons, so their
-// handlers stay exactly as they were.
-static QToolButton* makeMenuButton(const QString& text, QWidget* parent,
-                                   std::initializer_list<std::pair<QString, QPushButton*>> items)
-{
-    auto* tb = new QToolButton(parent);
-    tb->setText(text);
-    tb->setPopupMode(QToolButton::InstantPopup);
-    tb->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    auto* m = new QMenu(tb);
-    for (const auto& [label, target] : items) {
-        target->setParent(parent);
-        target->hide();
-        QObject::connect(m->addAction(label), &QAction::triggered, target, &QPushButton::click);
-    }
-    tb->setMenu(m);
-    return tb;
-}
-
-static void layoutHeatmapWindow(QDialog* dlg, HeatmapWidget* heatmap,
-                                const std::vector<QWidget*>& top_rows,
-                                QBoxLayout* toolbar_l,
-                                const std::vector<QWidget*>& sections)
-{
-    auto* panel = new QWidget;
-    auto* pl    = new QVBoxLayout(panel);
-    pl->setContentsMargins(2, 0, 4, 0);
-    pl->setSpacing(6);
-    for (QWidget* sct : sections) pl->addWidget(sct);
-    pl->addStretch();
-
-    auto* scroll = new QScrollArea;
-    scroll->setWidget(panel);
-    scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setMinimumWidth(280);
-
-    auto* split = new QSplitter(Qt::Horizontal);
-    split->addWidget(heatmap);
-    split->addWidget(scroll);
-    split->setStretchFactor(0, 1);
-    split->setStretchFactor(1, 0);
-    split->setCollapsible(0, false);
-    split->setSizes({900, 300});
-
-    auto* toggle = new QPushButton("Display");
-    toggle->setCheckable(true);
-    toggle->setToolTip("Show or hide the colour, region, navigation and annotation settings");
-    const bool shown = QSettings("trs-viewer", "trs-viewer").value("heatmap/panel", true).toBool();
-    toggle->setChecked(shown);
-    scroll->setVisible(shown);
-    QObject::connect(toggle, &QPushButton::toggled, scroll, [scroll](bool on) {
-        scroll->setVisible(on);
-        QSettings("trs-viewer", "trs-viewer").setValue("heatmap/panel", on);
-    });
-    toolbar_l->addWidget(toggle);
-
-    auto* vl = new QVBoxLayout(dlg);
-    vl->setContentsMargins(4, 4, 4, 4);
-    vl->setSpacing(4);
-    for (QWidget* r : top_rows) if (r) vl->addWidget(r);
-    vl->addWidget(split, 1);
-}
-
-static QWidget* makeAutoClipRow(HeatmapWidget* heatmap,
-                                QDoubleSpinBox* sp_vmin, QDoubleSpinBox* sp_vmax,
-                                QDoubleSpinBox** sp_pct_out = nullptr)
-{
-    auto* row = new QWidget;
-    auto* hl  = new QHBoxLayout(row);
-    hl->setContentsMargins(0, 0, 0, 0);
-    hl->setSpacing(2);
-    auto* btn = new QPushButton("Auto-clip");
-    auto* sp  = new QDoubleSpinBox;
-    sp->setRange(50.0, 99.9);
-    sp->setDecimals(1);
-    sp->setSingleStep(0.5);
-    sp->setValue(98.0);
-    sp->setSuffix(" %");
-    sp->setToolTip("Percentile to clip the colour range to, symmetrically: "
-                   "98 % keeps values between the 2nd and 98th percentile, "
-                   "so a few extreme cells can't wash out the rest.");
-    QObject::connect(btn, &QPushButton::clicked, heatmap, [=]() {
-        float cmin, cmax;
-        heatmap->computeClipRange(static_cast<float>(sp->value() / 100.0), cmin, cmax);
-        sp_vmin->setValue(static_cast<double>(cmin));
-        sp_vmax->setValue(static_cast<double>(cmax));
-        heatmap->setColorRange(cmin, cmax);
-    });
-    hl->addWidget(btn);
-    hl->addWidget(sp);
-    if (sp_pct_out) *sp_pct_out = sp;
-    return row;
-}
-
-// Third row of heatmap controls, shared by both heatmap viewers: render-time
-// Contrast/Brightness (see HeatmapWidget::setContrast) and a "Reset colours"
-// button that puts every display control back to how the viewer opened —
-// colour range, scheme, blur, abs, gamma, threshold and the two tone knobs.
-// Distinct from "Reset View", which only undoes pan/zoom. Must be called
-// after the dialog has applied its own defaults, since that is the state it
-// captures as "original". Every control here already pushes its value into
-// the heatmap from its own change handler, so resetting is just setting the
-// widgets; ordering matters only for abs, whose toggle snaps vmin, which is
-// why the range is restored last.
-static QWidget* makeHeatmapToneRow(HeatmapWidget* heatmap,
-                                   QComboBox* combo_scheme, QDoubleSpinBox* sp_sigma,
-                                   QCheckBox* chk_abs, QDoubleSpinBox* sp_gamma,
-                                   QCheckBox* chk_thresh, QDoubleSpinBox* sp_thresh,
-                                   QDoubleSpinBox* sp_vmin, QDoubleSpinBox* sp_vmax,
-                                   QDoubleSpinBox* sp_clip_pct)
-{
-    auto* row = new QWidget;
-    auto* hl  = new QFormLayout(row);
-    hl->setContentsMargins(0, 0, 0, 0);
-
-    auto* sp_contrast = new QDoubleSpinBox;
-    sp_contrast->setRange(0.1, 10.0); sp_contrast->setDecimals(2);
-    sp_contrast->setSingleStep(0.1);  sp_contrast->setValue(1.0);
-    sp_contrast->setToolTip("Stretches the colour mapping about its midpoint. "
-                            "1 = as is; >1 pushes values toward the ends of the "
-                            "scale, <1 flattens them toward the middle.");
-    QObject::connect(sp_contrast, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                     heatmap, [=](double v) { heatmap->setContrast(static_cast<float>(v)); });
-
-    auto* sp_bright = new QDoubleSpinBox;
-    // Range ±10, not ±1. The two controls are coupled: brightness shifts by a
-    // fraction of the *stretched* scale, so how far it is useful to push it
-    // depends on contrast. Together they map input t to
-    //     t' = (t - 0.5)·contrast + 0.5 + brightness
-    // and the visible slice of the data is the t for which t' lands in [0,1] —
-    // a window of width 1/contrast centred at 0.5 - brightness/contrast.
-    //
-    // At contrast 1 that window is the whole range and ±1 already pushes
-    // everything off the scale, which is why ±1 looked sufficient. At contrast
-    // 10 the window is a tenth of the range, and reaching the top decile needs
-    // brightness -4.5 — unreachable at the old limit, so the two controls
-    // could not be combined to isolate the strongest cells at all.
-    //
-    // Over-driving is harmless: interpColormap clamps t' to [0,1], so values
-    // past the useful bound (|brightness| > 0.5·contrast + 0.5) simply
-    // saturate the whole map rather than misbehaving.
-    sp_bright->setRange(-10.0, 10.0); sp_bright->setDecimals(2);
-    sp_bright->setSingleStep(0.05); sp_bright->setValue(0.0);
-    sp_bright->setToolTip(
-        "Shifts the colour mapping, in units of the full range.\n"
-        "0 = as is; +0.2 brightens everything by a fifth of the scale.\n\n"
-        "Works together with Contrast: the two select a window of width "
-        "1/contrast, centred at 0.5 − brightness/contrast. So to isolate just "
-        "the strongest cells, raise Contrast first and then push Brightness "
-        "negative — e.g. contrast 10 with brightness −4.5 shows only the top "
-        "10 % of the range.\n\n"
-        "Beyond roughly ±(0.5 × contrast + 0.5) the whole map saturates.");
-    QObject::connect(sp_bright, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                     heatmap, [=](double v) { heatmap->setBrightness(static_cast<float>(v)); });
-
-    const int    init_scheme = combo_scheme->currentIndex();
-    const bool   init_abs    = chk_abs->isChecked();
-    const double init_vmin   = sp_vmin->value();
-    const double init_vmax   = sp_vmax->value();
-
-    auto* btn_reset = new QPushButton("Reset colours");
-    btn_reset->setToolTip("Back to how this view opened: colour range, scheme, blur, "
-                          "abs, gamma, threshold, contrast and brightness. "
-                          "Pan/zoom are left alone — that's \"Reset View\".");
-
-    // Region boost: drag a rectangle (Shift+drag always works; the button
-    // makes plain drag select instead of pan) and, inside it only, cells are
-    // colour-mapped against the region's own value range (at the Auto-clip
-    // percentile) rather than the global one. The rest of the heatmap is
-    // untouched — that's the point: the neighbourhood's strongest
-    // correlations light up at full scale against a background that still
-    // reads normally, so they stand out in the full picture.
-    auto* btn_select = new QPushButton("Select region");
-    btn_select->setCheckable(true);
-    btn_select->setToolTip("Drag a rectangle on the heatmap; inside it, colours are re-scaled "
-                           "to that region's own values (at the Auto-clip percentile) so its "
-                           "strongest correlations stand out. The rest of the heatmap is left "
-                           "as is. Shift+drag does the same without switching modes.");
-    QObject::connect(btn_select, &QPushButton::toggled, heatmap, &HeatmapWidget::setSelectMode);
-
-    auto* sp_boost = new QDoubleSpinBox;
-    sp_boost->setRange(0.0, 100.0); sp_boost->setDecimals(0);
-    sp_boost->setSingleStep(10.0);  sp_boost->setValue(100.0);
-    sp_boost->setSuffix(" %");
-    sp_boost->setToolTip("How far cells inside the region move from the global colour scale "
-                         "to the region's own: 100 % = fully local, 0 % = off.");
-    QObject::connect(sp_boost, QOverload<double>::of(&QDoubleSpinBox::valueChanged), heatmap,
-                     [=](double v) { heatmap->setRegionBoost(static_cast<float>(v / 100.0)); });
-
-    // The region's local range uses the same percentile as Auto-clip, and
-    // follows it live.
-    heatmap->setSelectionPercentile(static_cast<float>(sp_clip_pct->value() / 100.0));
-    QObject::connect(sp_clip_pct, QOverload<double>::of(&QDoubleSpinBox::valueChanged), heatmap,
-                     [=](double v) { heatmap->setSelectionPercentile(static_cast<float>(v / 100.0)); });
-
-    auto* chk_dim = new QCheckBox("Dim outside");
-    chk_dim->setChecked(false);
-    chk_dim->setToolTip("Also darken everything outside the region. Off by default so the "
-                        "full heatmap keeps its normal appearance around the boosted region.");
-    QObject::connect(chk_dim, &QCheckBox::toggled, heatmap, &HeatmapWidget::setDimOutsideSelection);
-
-    auto* btn_clear = new QPushButton("Clear region");
-    QObject::connect(btn_clear, &QPushButton::clicked, heatmap, &HeatmapWidget::clearSelection);
-
-    QObject::connect(btn_reset, &QPushButton::clicked, heatmap, [=]() {
-        heatmap->clearSelection();
-        sp_boost->setValue(100.0);
-        chk_dim->setChecked(false);
-        combo_scheme->setCurrentIndex(init_scheme);
-        sp_sigma->setValue(0.0);
-        sp_gamma->setValue(1.0);
-        chk_thresh->setChecked(false);
-        sp_thresh->setValue(0.5);
-        sp_contrast->setValue(1.0);
-        sp_bright->setValue(0.0);
-        chk_abs->setChecked(init_abs);
-        sp_vmin->setValue(init_vmin);
-        sp_vmax->setValue(init_vmax);
-    });
-
-    hl->addRow("Contrast:", sp_contrast);
-    hl->addRow("Brightness:", sp_bright);
-    hl->addRow(btn_reset);
-    hl->addRow(sectionCaption("Region"));
-    hl->addRow(widgetRow({btn_select, btn_clear}));
-    hl->addRow("Boost:", sp_boost);
-    hl->addRow(chk_dim);
-    return row;
-}
-
-// Fourth row of heatmap controls, for matrices far too large to drive by
-// mouse (a 30k×30k correlation matrix on a ~1000 px view is ~900 cells per
-// pixel): how zoomed-out pixels are formed, jumping to a region by
-// coordinates, and finding the strongest cells automatically.
-// ---------------------------------------------------------------------------
-// Annotation row — persistent red boxes marking cells worth pointing at.
-//
-// Two ways in, because there are two reasons to want one: you have spotted a
-// peak yourself and want to mark it, or you want the strongest peaks found and
-// boxed for you. Both end up in the same list, both survive pan/zoom and every
-// colour change, and both are drawn into the exported PNG.
-// ---------------------------------------------------------------------------
-static QWidget* makeHeatmapAnnotateRow(HeatmapWidget* heatmap,
-                                        int32_t rows, int32_t cols, QWidget* dlg)
-{
-    auto* row = new QWidget;
-    auto* hl  = new QFormLayout(row);
-    hl->setContentsMargins(0, 0, 0, 0);
-
-    auto* btn_mode = new QPushButton("Annotate");
-    btn_mode->setCheckable(true);
-    btn_mode->setToolTip(
-        "Drag on the heatmap to draw a red box around a peak. The box is "
-        "labelled with the strongest value it covers.\n\n"
-        "Right-click a box to delete it. Boxes stick to their cells through "
-        "pan and zoom, and are included in the exported PNG.");
-    QObject::connect(btn_mode, &QPushButton::toggled, heatmap, [=](bool on) {
-        heatmap->setAnnotateMode(on);
-    });
-
-    auto* sp_top = new QSpinBox;
-    sp_top->setRange(1, 50);
-    sp_top->setValue(5);
-    sp_top->setToolTip("How many of the strongest peaks to box.");
-
-    auto* sp_pad = new QSpinBox;
-    sp_pad->setRange(0, 100000);
-    sp_pad->setValue(std::clamp(std::max(rows, cols) / 100, 1, 200));
-    sp_pad->setToolTip("Half-size of each box, in cells. A peak is a single cell; "
-                        "this is how much context to draw around it.");
-
-    auto* btn_peaks = new QPushButton("Box top peaks");
-    btn_peaks->setToolTip(
-        "Find the strongest cells — at most one per tile, so they spread across "
-        "the matrix rather than clustering on one blob — and box each of them. "
-        "On a square matrix the main diagonal is skipped, since a "
-        "self-correlation matrix is trivially 1.0 there.");
-    QObject::connect(btn_peaks, &QPushButton::clicked, heatmap, [=]() {
-        const int block = std::max(1, std::max(rows, cols) / 200);
-        const auto spots = heatmap->findHotspots(sp_top->value(), block);
-        if (spots.empty()) {
-            QMessageBox::information(dlg, "Annotate", "No cells to rank.");
-            return;
-        }
-        const int pad = sp_pad->value();
-        for (const auto& h : spots)
-            heatmap->addAnnotation(h.row - pad, h.col - pad, h.row + pad, h.col + pad,
-                                    QString::number(h.value, 'g', 3));
-    });
-
-    auto* btn_sel = new QPushButton("Box region");
-    btn_sel->setToolTip("Turn the current selection (shift-drag, or Mark && zoom) "
-                         "into a permanent box.");
-    QObject::connect(btn_sel, &QPushButton::clicked, heatmap, [=]() {
-        if (!heatmap->hasSelection()) {
-            QMessageBox::information(dlg, "Annotate",
-                "Nothing is selected. Shift-drag on the heatmap first, or use "
-                "\"Mark && zoom\" to select by coordinates.");
-            return;
-        }
-        // Read the selection back through the same signal the nav row uses;
-        // HeatmapWidget keeps it internally, so re-emit by re-selecting.
-        heatmap->annotateCurrentSelection();
-    });
-
-    auto* btn_clear = new QPushButton("Clear boxes");
-    QObject::connect(btn_clear, &QPushButton::clicked, heatmap, [=]() {
-        heatmap->clearAnnotations();
-    });
-
-    auto* lbl_count = new QLabel;
-    lbl_count->setStyleSheet(QString("color:%1;").arg(currentTheme().muted.name()));
-    auto refresh = [=]() {
-        const int n = static_cast<int>(heatmap->annotations().size());
-        lbl_count->setText(n == 0 ? QString("no boxes")
-                                  : QString("%1 box%2").arg(n).arg(n == 1 ? "" : "es"));
-    };
-    QObject::connect(heatmap, &HeatmapWidget::annotationsChanged, lbl_count, refresh);
-    refresh();
-
-    hl->addRow(btn_mode);
-    hl->addRow("Top peaks:", sp_top);
-    hl->addRow("± cells:", sp_pad);
-    hl->addRow(widgetRow({btn_peaks, btn_sel}));
-    hl->addRow(widgetRow({btn_clear, lbl_count}));
-    return row;
-}
-
-static QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
-                                  QWidget* dlg)
-{
-    auto* row = new QWidget;
-    auto* hl  = new QFormLayout(row);
-    hl->setContentsMargins(0, 0, 0, 0);
-
-    auto* cmb_ds = new QComboBox;
-    cmb_ds->addItem("Peak |v|");
-    cmb_ds->addItem("Mean");
-    cmb_ds->addItem("Nearest");
-    cmb_ds->setToolTip("What a pixel shows when it covers many cells (zoomed out).\n"
-                       "Peak |v|: the strongest cell of the block — small hotspots stay "
-                       "visible at any zoom.\nMean: the block average.\nNearest: one "
-                       "arbitrary cell (the old behaviour) — on a huge matrix most cells "
-                       "are never drawn, so a 300×300 hotspot in 30k×30k just disappears.");
-    QObject::connect(cmb_ds, QOverload<int>::of(&QComboBox::currentIndexChanged), heatmap, [=](int i) {
-        heatmap->setDownsample(i == 0 ? HeatmapWidget::Downsample::Peak
-                             : i == 1 ? HeatmapWidget::Downsample::Mean
-                                      : HeatmapWidget::Downsample::Nearest);
-    });
-
-    auto* sp_row  = new QSpinBox; sp_row->setRange(0, std::max(0, rows - 1));
-    auto* sp_col  = new QSpinBox; sp_col->setRange(0, std::max(0, cols - 1));
-    auto* sp_size = new QSpinBox; sp_size->setRange(1, std::max(rows, cols));
-    sp_size->setValue(std::clamp(300, 1, std::max(rows, cols)));
-    for (auto* sp : {sp_row, sp_col, sp_size}) sp->setToolTip(
-        "Centre and side length (cells) of a region to mark and zoom to — the way to "
-        "reach a specific spot when one screen pixel spans dozens of cells.");
-
-    auto* btn_goto = new QPushButton("Mark && zoom");
-    QObject::connect(btn_goto, &QPushButton::clicked, heatmap, [=]() {
-        const int h = sp_size->value() / 2;
-        heatmap->setSelection(sp_row->value() - h, sp_col->value() - h,
-                               sp_row->value() + (sp_size->value() - h) - 1,
-                               sp_col->value() + (sp_size->value() - h) - 1);
-        heatmap->zoomToSelection(0.1);
-    });
-    auto* btn_zoom_sel = new QPushButton("Zoom to region");
-    QObject::connect(btn_zoom_sel, &QPushButton::clicked, heatmap, [=]() { heatmap->zoomToSelection(0.1); });
-
-    // A region drawn by mouse fills the boxes in, so it can be re-centred or
-    // tweaked numerically afterwards.
-    QObject::connect(heatmap, &HeatmapWidget::regionSelected, heatmap, [=](int r0, int c0, int r1, int c1) {
-        sp_row->setValue((r0 + r1) / 2);
-        sp_col->setValue((c0 + c1) / 2);
-        sp_size->setValue(std::max(r1 - r0, c1 - c0) + 1);
-    });
-
-    // Hotspot finder: the strongest cells, one per tile, listed strongest
-    // first; picking one marks a region around it and zooms there.
-    auto* btn_find = new QPushButton("Find hotspots…");
-    btn_find->setToolTip("List the strongest |value| cells, at most one per tile so they "
-                         "spread across the matrix; on a square matrix the main diagonal "
-                         "is skipped. Pick one to mark a region around it and zoom in.");
-    QObject::connect(btn_find, &QPushButton::clicked, heatmap, [=]() {
-        const int block = std::max(1, std::max(rows, cols) / 200);   // <= ~40k tiles
-        const auto spots = heatmap->findHotspots(25, block);
-        if (spots.empty()) {
-            QMessageBox::information(dlg, "Hotspots", "No cells to rank.");
-            return;
-        }
-        auto* d = new QDialog(dlg);
-        d->setAttribute(Qt::WA_DeleteOnClose);
-        d->setWindowTitle(QString("Hotspots — top %1, one per %2×%2 tile").arg(spots.size()).arg(block));
-        auto* vl   = new QVBoxLayout(d);
-        auto* list = new QListWidget;
-        for (const auto& h : spots)
-            list->addItem(QString("(%1, %2)    %3").arg(h.row).arg(h.col).arg(h.value, 0, 'g', 4));
-        vl->addWidget(new QLabel("Pick one to mark a region around it and zoom there:"));
-        vl->addWidget(list, 1);
-        const int half = std::max(sp_size->value(), block) / 2;
-        QObject::connect(list, &QListWidget::currentRowChanged, heatmap, [=](int i) {
-            if (i < 0 || i >= static_cast<int>(spots.size())) return;
-            const auto& h = spots[static_cast<size_t>(i)];
-            heatmap->setSelection(h.row - half, h.col - half, h.row + half, h.col + half);
-            heatmap->zoomToSelection(0.1);
-        });
-        d->resize(360, 420);
-        d->show();
-    });
-
-    hl->addRow("Zoomed-out:", cmb_ds);
-    hl->addRow(btn_find);
-    hl->addRow(sectionCaption("Go to"));
-    hl->addRow("Row:", sp_row);
-    hl->addRow("Col:", sp_col);
-    hl->addRow("Size:", sp_size);
-    hl->addRow(widgetRow({btn_goto, btn_zoom_sel}));
-    return row;
-}
-
-// A matrix in the heatmap window (colour, tone, navigate, annotate panel,
-// PNG / .npy export). Used by Load heatmap NPY and the bivariate t-test.
-struct MatrixWindowOptions {
-    QString title;
-    std::function<QString(int row, int col, float v)> hover;
-    float threshold = 0.0f;   // > 0: preset the binary-threshold level (off until ticked)
-};
-
-static void showMatrixWindow(QWidget* parent, std::vector<float> data, int32_t rows, int32_t cols,
-                             const MatrixWindowOptions& opt)
-{
-    auto* dlg = new QDialog(parent);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(opt.title);
-    dlg->resize(820, 760);
-
-    auto* heatmap = new HeatmapWidget(dlg);
-    heatmap->setMatrix(data, rows, cols);
-
-    auto* lbl_hover = new QLabel("Hover over matrix to inspect values");
-    lbl_hover->setTextInteractionFlags(Qt::TextSelectableByMouse);
-
-    auto* lbl_vmin = new QLabel("Color min:");
-    auto* lbl_vmax = new QLabel("Color max:");
-    auto* sp_vmin  = new QDoubleSpinBox;
-    auto* sp_vmax  = new QDoubleSpinBox;
-    sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setSingleStep(0.1);
-    sp_vmax->setRange(-1e9, 1e9); sp_vmax->setDecimals(4); sp_vmax->setSingleStep(0.1);
-
-    {
-        float dmin = 1e38f, dmax = -1e38f;
-        for (float v : data) { dmin = std::min(dmin, v); dmax = std::max(dmax, v); }
-        float abs_max = std::max(std::abs(dmin), std::abs(dmax));
-        sp_vmin->setValue(static_cast<double>(-abs_max));
-        sp_vmax->setValue(static_cast<double>( abs_max));
-        heatmap->setColorRange(-abs_max, abs_max);
-    }
-
-    QObject::connect(sp_vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(v), static_cast<float>(sp_vmax->value()));
-    });
-    QObject::connect(sp_vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(sp_vmin->value()), static_cast<float>(v));
-    });
-
-    QObject::connect(heatmap, &HeatmapWidget::hoverInfo, dlg, [lbl_hover, hover = opt.hover](int s1, int s2, float val) {
-        lbl_hover->setText(hover(s1, s2, val));
-    });
-
-    // Processing controls
-    auto* lbl_scheme  = new QLabel("Color scheme:");
-    auto* combo_scheme = new QComboBox;
-    combo_scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma"});
-    QObject::connect(combo_scheme, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
-        heatmap->setColorScheme(static_cast<ColorScheme>(idx));
-    });
-
-    auto* lbl_sigma   = new QLabel("Gaussian σ:");
-    auto* sp_sigma    = new QDoubleSpinBox;
-    sp_sigma->setRange(0.0, 50.0); sp_sigma->setDecimals(1); sp_sigma->setSingleStep(0.5);
-    sp_sigma->setValue(0.0); sp_sigma->setSpecialValueText("off");
-    QObject::connect(sp_sigma, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setGaussianSigma(static_cast<float>(v));
-    });
-
-    auto* chk_abs    = new QCheckBox("Abs value");
-
-    // A magnitude map wants a sequential colormap, a signed one a diverging
-    // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
-    // picked something else.
-    QObject::connect(chk_abs, &QCheckBox::toggled, combo_scheme, [combo_scheme](bool on) {
-        if (on && combo_scheme->currentIndex() == 0)       combo_scheme->setCurrentIndex(3);
-        else if (!on && combo_scheme->currentIndex() == 3) combo_scheme->setCurrentIndex(0);
-    });
-    QObject::connect(chk_abs, &QCheckBox::toggled, [=](bool on) {
-        heatmap->setAbsValue(on);
-        // Abs collapses all values to [0, vmax] — snap vmin to 0 so the
-        // colour range is correct; restore symmetric range when unchecked.
-        if (on) {
-            sp_vmin->setValue(0.0);
-            heatmap->setColorRange(0.0f, static_cast<float>(sp_vmax->value()));
-        } else {
-            double vm = sp_vmax->value();
-            sp_vmin->setValue(-vm);
-            heatmap->setColorRange(static_cast<float>(-vm), static_cast<float>(vm));
-        }
-    });
-
-    auto* lbl_gamma  = new QLabel("Power γ:");
-    auto* sp_gamma   = new QDoubleSpinBox;
-    // min=1.0 so setSpecialValueText shows "off" at the off-state (gamma=1)
-    sp_gamma->setRange(1.0, 10.0); sp_gamma->setDecimals(2); sp_gamma->setSingleStep(0.1);
-    sp_gamma->setValue(1.0); sp_gamma->setSpecialValueText("off");
-    QObject::connect(sp_gamma, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setPowerGamma(static_cast<float>(v));
-    });
-
-    auto* chk_thresh  = new QCheckBox("Binary threshold |v|≥");
-    auto* sp_thresh   = new QDoubleSpinBox;
-    sp_thresh->setRange(0.0, 1e9); sp_thresh->setDecimals(4);
-    sp_thresh->setSingleStep(0.05); sp_thresh->setValue(opt.threshold > 0.0f ? opt.threshold : 0.5);
-    sp_thresh->setEnabled(false);
-    QObject::connect(chk_thresh, &QCheckBox::toggled, [=](bool on) {
-        sp_thresh->setEnabled(on);
-        heatmap->setBinaryThreshold(on, static_cast<float>(sp_thresh->value()));
-    });
-    QObject::connect(sp_thresh, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        if (chk_thresh->isChecked())
-            heatmap->setBinaryThreshold(true, static_cast<float>(v));
-    });
-
-    auto* btn_reset_view = new QPushButton("Reset View");
-    QObject::connect(btn_reset_view, &QPushButton::clicked, heatmap, &HeatmapWidget::resetView);
-
-    QDoubleSpinBox* sp_clip_pct = nullptr;
-    auto* btn_autoclip = makeAutoClipRow(heatmap, sp_vmin, sp_vmax, &sp_clip_pct);
-
-    // Keep a shared_ptr so the export lambda can safely capture the data
-    auto data_ptr = std::make_shared<std::vector<float>>(std::move(data));
-
-    auto* btn_exp_png = new QPushButton("Export PNG…");
-    QObject::connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export as PNG", MainWindow::recentDir("export"), "PNG images (*.png)");
-        if (p.isEmpty()) return;
-        MainWindow::updateRecentDir("export", p);
-        if (!heatmap->exportPng(p))
-            QMessageBox::critical(dlg, "Export failed", "Could not write:\n" + p);
-        else
-            QMessageBox::information(dlg, "Saved", "Saved: " + p);
-    });
-
-    auto* btn_exp_npy = new QPushButton("Export .npy…");
-    QObject::connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString p = QFileDialog::getSaveFileName(dlg, "Export as NumPy", MainWindow::recentDir("npy"), "NumPy files (*.npy)");
-        if (p.isEmpty()) return;
-        MainWindow::updateRecentDir("npy", p);
-        FILE* fp = std::fopen(p.toLocal8Bit().constData(), "wb");
-        if (!fp) { QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + p); return; }
-        const uint8_t magic[] = {0x93,'N','U','M','P','Y',0x01,0x00};
-        std::fwrite(magic, 1, 8, fp);
-        std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                           std::to_string(rows) + ", " + std::to_string(cols) + "), }";
-        size_t content_len = dict.size() + 1;
-        size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-        dict.resize(header_len - 1, ' '); dict += '\n';
-        uint16_t hl = static_cast<uint16_t>(header_len);
-        uint8_t hl_b[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-        std::fwrite(hl_b, 1, 2, fp);
-        std::fwrite(dict.c_str(), 1, dict.size(), fp);
-        std::fwrite(data_ptr->data(), sizeof(float),
-                    static_cast<size_t>(rows) * static_cast<size_t>(cols), fp);
-        std::fclose(fp);
-        QMessageBox::information(dlg, "Saved", "Saved: " + p);
-    });
-
-    auto* tone_row = makeHeatmapToneRow(heatmap, combo_scheme, sp_sigma, chk_abs, sp_gamma,
-                                        chk_thresh, sp_thresh, sp_vmin, sp_vmax, sp_clip_pct);
-
-    auto* bar   = new QWidget(dlg);
-    auto* bar_l = new QHBoxLayout(bar);
-    bar_l->setContentsMargins(4, 2, 4, 2);
-    bar_l->addWidget(lbl_hover, 1);
-    bar_l->addWidget(btn_reset_view);
-    bar_l->addWidget(makeMenuButton("Export", dlg, {{"PNG image…", btn_exp_png},
-                                                    {"Matrix as .npy…", btn_exp_npy}}));
-    delete lbl_vmin; delete lbl_vmax; delete lbl_scheme; delete lbl_sigma; delete lbl_gamma;
-
-    layoutHeatmapWindow(dlg, heatmap, {bar}, bar_l, {
-        panelSection("Colour", makeHeatmapColourSection(combo_scheme, sp_vmin, sp_vmax, btn_autoclip,
-                                                        chk_abs, sp_sigma, sp_gamma, chk_thresh, sp_thresh)),
-        panelSection("Tone", tone_row),
-        panelSection("Navigate", makeHeatmapNavRow(heatmap, rows, cols, dlg)),
-        panelSection("Annotate", makeHeatmapAnnotateRow(heatmap, rows, cols, dlg)),
-    });
-    dlg->show();
-}
-
 void MainWindow::onLoadNpyHeatmap() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = pickOpenFile(
         this, "Load heatmap NPY", recentDir("npy"), "NumPy files (*.npy);;All files (*)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
@@ -4707,7 +3766,7 @@ void MainWindow::onLoadNpyHeatmap() {
 // present) becomes the shared X axis instead of a curve of its own.
 // ---------------------------------------------------------------------------
 void MainWindow::onLoadSpectrumNpz() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = pickOpenFile(
         this, "Load Spectrum NPZ", recentDir("npy"), "NumPy archives (*.npz);;All files (*)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
@@ -4910,7 +3969,7 @@ void MainWindow::onLoadSpectrumNpz() {
 // Open NPY / NPZ file as a trace set (loads into the main viewer)
 // ---------------------------------------------------------------------------
 void MainWindow::onOpenNpyTraces() {
-    QString path = QFileDialog::getOpenFileName(
+    QString path = movableOpenFileName(
         this, "Open NPY/NPZ as traces",
         recentDir("npy"), "NumPy files (*.npy *.npz);;All files (*)");
     if (path.isEmpty()) return;
@@ -5031,7 +4090,7 @@ static bool exportTracesToNpy(
     std::vector<float> matrix(total);
     // buf must hold both the raw read (window_len) AND the post-pipeline output
     // (out_samples); expanding transforms like STFT can produce more samples than input.
-    std::vector<float> buf(static_cast<size_t>(std::max(window_len, out_samples)));
+    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window_len)));
 
     for (int32_t ki = 0; ki < n_out; ki++) {
         if (progress) {
@@ -5118,7 +4177,7 @@ static bool exportTracesToNpz(
     std::vector<float> traces(static_cast<size_t>(n_out) * static_cast<size_t>(out_samples));
     // buf must hold both the raw read (window_len) AND the post-pipeline output
     // (out_samples); expanding transforms like STFT can produce more samples than input.
-    std::vector<float> buf(static_cast<size_t>(std::max(window_len, out_samples)));
+    std::vector<float> buf(static_cast<size_t>(peakCountForRaw(pipeline, window_len)));
 
     for (int32_t ki = 0; ki < n_out; ki++) {
         if (progress) {
@@ -5182,18 +4241,10 @@ void MainWindow::onExportNpy() {
     fl->addRow("Count:",       sp_count);
     addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
 
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const int  n_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    QSpinBox* sp_tile = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentGroup(fl, has_alignment,
-        activeDs().align_first_trace, static_cast<int>(activeDs().align_shifts.size()),
-        n_discarded, activeDs().align_tile_size, h.num_samples, activeDs().align_baked_tile,
-        sp_first, sp_count, &sp_tile, &chk_crop);
-
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Export");
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
     fl->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
@@ -5201,57 +4252,104 @@ void MainWindow::onExportNpy() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    int32_t first = static_cast<int32_t>(sp_first->value());
-    int32_t count = static_cast<int32_t>(sp_count->value());
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> shifts;
-    int64_t base_sample = 0, window_len = 0, read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-        shifts      = resolved.shifts;
-        base_sample = resolved.first_sample;
-        window_len  = resolved.n_samples;
-        if (chk_crop && chk_crop->isChecked()) {
-            QString crop_err;
-            if (!cropRangeForShifts(shifts, activeDs().align_first_trace, first, count,
-                                     h.num_samples, base_sample, window_len, crop_err)) {
-                QMessageBox::warning(this, "Export", crop_err);
-                return;
-            }
-            // Reads deliberately reach outside the (narrowed) output window —
-            // that extra data is exactly what fills the edges instead of zeros.
-            read_lo = 0;
-            read_hi = h.num_samples;
-        }
-    }
-
-    QString path = QFileDialog::getSaveFileName(
+    QString path = pickSaveFile(
         this, "Export traces as NPY", recentDir("npy"), "NumPy files (*.npy)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
 
-    QProgressDialog prog("Exporting…", "Cancel", 0, count, this);
+    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
     prog.setWindowModality(Qt::WindowModal);
     prog.setMinimumDuration(400);
 
     QString err;
     int32_t n_written = 0;
-    // The file and pipeline as they are now: the progress dialog below runs the
-    // event loop, where the tab can be closed or its pipeline edited.
-    const std::shared_ptr<TrsFile> src = activeDs().file;
-    const auto src_pipeline = clonePipeline(activeDs().pipeline);
-    const int32_t src_shifts_first = activeDs().align_first_trace;
-    bool ok = exportTracesToNpy(path, src.get(), first, count,
-                                 shifts, src_shifts_first,
-                                 src_pipeline, this, &prog, err, &n_written,
-                                 base_sample, window_len, read_lo, read_hi);
+    bool ok = exportTracesToNpy(path, run_file.get(), output->first, output->count,
+                                output->alignment.shifts, output->alignment_first, output->pipeline,
+                                this, &prog, err, &n_written, output->sample_first,
+                                output->sample_count, 0, output->read_end);
     if (!ok) {
         if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
     } else {
-        int64_t out_samples = (window_len > 0) ? window_len : h.num_samples;
-        for (const auto& t : activeDs().pipeline) out_samples = t->transformedCount(out_samples);
         QMessageBox::information(this, "Exported",
-            QString("Saved %1 × %2 matrix to:\n%3").arg(n_written).arg(out_samples).arg(path));
+            QString("Saved %1 × %2 matrix to:\n%3").arg(n_written).arg(output->output_samples).arg(path));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export traces in a format a module registered (file_format.h): the same
+// range and processing choices as the exports above, written by the format.
+// ---------------------------------------------------------------------------
+void MainWindow::onExportFormat(const QString& format_id) {
+    const FileFormatInfo* fmt = FileFormatRegistry::instance().find(format_id);
+    if (!fmt || !fmt->create) return;
+    const QString title = QString("Export as %1").arg(fmt->name);
+    if (!hasActiveDs() || activeDs().is_result) {
+        QMessageBox::information(this, title, "No file loaded."); return;
+    }
+    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
+    const std::shared_ptr<TrsFile> run_file = activeDs().file;
+    const TrsHeader& h = run_file->header();
+
+    QDialog cfg(this);
+    cfg.setWindowTitle(title + " — configuration");
+    auto* fl     = new QFormLayout(&cfg);
+    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, h.num_traces-1)); sp_first->setValue(0);
+    auto* sp_count = new QSpinBox; sp_count->setRange(1, h.num_traces); sp_count->setValue(h.num_traces);
+    fl->addRow("First trace:", sp_first);
+    fl->addRow("Count:",       sp_count);
+    addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
+
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
+    fl->addRow(bb);
+    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
+    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
+
+    QStringList patterns;
+    for (const QString& e : fmt->extensions) patterns << "*." + e;
+    QString path = pickSaveFile(this, title, recentDir("export_" + fmt->id),
+                                QString("%1 (%2)").arg(fmt->name, patterns.join(' ')));
+    if (path.isEmpty()) return;
+    if (QFileInfo(path).suffix().isEmpty()) path += "." + fmt->extensions.front();
+    updateRecentDir("export_" + fmt->id, path);
+
+    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
+    prog.setWindowModality(Qt::WindowModal);
+    prog.setMinimumDuration(400);
+
+    TraceExportRange range;
+    range.first_trace        = output->first;
+    range.count              = output->count;
+    range.shifts             = output->alignment.shifts;
+    range.shifts_first_trace = output->alignment_first;
+    range.first_sample       = output->sample_first;
+    range.num_samples        = output->sample_count;
+    range.read_lo            = 0;
+    range.read_hi            = output->read_end;
+    QString err;
+    int32_t n_written = 0;
+    // Reaching the maximum resets a QProgressDialog, which clears a Cancel
+    // pressed during the last trace: keep it in a flag.
+    prog.setAutoReset(false);
+    bool cancelled = false;
+    const bool ok = exportTracesWith(*fmt, path, run_file.get(), range, output->pipeline,
+                                     [&prog, &cancelled](int32_t done, int32_t total) {
+                                         prog.setMaximum(total);
+                                         prog.setValue(done);
+                                         QApplication::processEvents();
+                                         cancelled |= prog.wasCanceled();
+                                         return !cancelled;
+                                     },
+                                     err, &n_written);
+    prog.close();
+    if (!ok) {
+        if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
+    } else {
+        QMessageBox::information(this, "Exported",
+            QString("Saved %1 traces of %2 samples to:\n%3").arg(n_written).arg(output->output_samples).arg(path));
     }
 }
 
@@ -5275,18 +4373,10 @@ void MainWindow::onExportNpz() {
     fl->addRow("Count:",       sp_count);
     addSelectAllTracesButton(fl, sp_first, sp_count, h.num_traces);
 
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const int  n_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    QSpinBox* sp_tile = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentGroup(fl, has_alignment,
-        activeDs().align_first_trace, static_cast<int>(activeDs().align_shifts.size()),
-        n_discarded, activeDs().align_tile_size, h.num_samples, activeDs().align_baked_tile,
-        sp_first, sp_count, &sp_tile, &chk_crop);
-
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Export");
+    auto* export_button = bb->button(QDialogButtonBox::Ok);
+    export_button->setText("Export");
+    const auto output = addTraceExportOptions(fl, activeDs(), sp_first, sp_count, export_button);
     if (h.data_length > 0)
         fl->addRow(new QLabel(QString("<i>Will also export data.npy (%1 bytes/trace)</i>")
                                   .arg(h.data_length)));
@@ -5297,4010 +4387,36 @@ void MainWindow::onExportNpz() {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    int32_t first = static_cast<int32_t>(sp_first->value());
-    int32_t count = static_cast<int32_t>(sp_count->value());
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> shifts;
-    int64_t base_sample = 0, window_len = 0, read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-        shifts      = resolved.shifts;
-        base_sample = resolved.first_sample;
-        window_len  = resolved.n_samples;
-        if (chk_crop && chk_crop->isChecked()) {
-            QString crop_err;
-            if (!cropRangeForShifts(shifts, activeDs().align_first_trace, first, count,
-                                     h.num_samples, base_sample, window_len, crop_err)) {
-                QMessageBox::warning(this, "Export", crop_err);
-                return;
-            }
-            // Reads deliberately reach outside the (narrowed) output window —
-            // that extra data is exactly what fills the edges instead of zeros.
-            read_lo = 0;
-            read_hi = h.num_samples;
-        }
-    }
+    const int64_t bytes = 2 * static_cast<int64_t>(output->written) * output->output_samples * sizeof(float);
+    if (!confirmMemory(this, bytes, "The export")) return;
 
-    {
-        // The traces, and their .npy bytes written into the archive.
-        int64_t eff = window_len > 0 ? window_len : h.num_samples;
-        for (const auto& t : activeDs().pipeline) eff = t->transformedCount(eff);
-        if (!confirmMemory(this, 2 * static_cast<int64_t>(count) * eff * 4, "The export"))
-            return;
-    }
-
-    QString path = QFileDialog::getSaveFileName(
+    QString path = pickSaveFile(
         this, "Export traces as NPZ", recentDir("npy"), "NumPy archives (*.npz)");
     if (path.isEmpty()) return;
     updateRecentDir("npy", path);
 
-    QProgressDialog prog("Exporting…", "Cancel", 0, count, this);
+    QProgressDialog prog("Exporting…", "Cancel", 0, output->count, this);
     prog.setWindowModality(Qt::WindowModal);
     prog.setMinimumDuration(400);
 
     QString err;
     int32_t n_written = 0;
-    // The file and pipeline as they are now: the progress dialog below runs the
-    // event loop, where the tab can be closed or its pipeline edited.
-    const std::shared_ptr<TrsFile> src = activeDs().file;
-    const auto src_pipeline = clonePipeline(activeDs().pipeline);
-    const int32_t src_shifts_first = activeDs().align_first_trace;
-    bool ok = exportTracesToNpz(path, src.get(), first, count,
-                                 shifts, src_shifts_first,
-                                 src_pipeline, &prog, err, &n_written,
-                                 base_sample, window_len, read_lo, read_hi);
+    bool ok = exportTracesToNpz(path, run_file.get(), output->first, output->count,
+                                output->alignment.shifts, output->alignment_first, output->pipeline,
+                                &prog, err, &n_written, output->sample_first,
+                                output->sample_count, 0, output->read_end);
     if (!ok) {
         if (err != "Export cancelled.") QMessageBox::critical(this, "Export failed", err);
     } else {
-        int64_t out_samples = (window_len > 0) ? window_len : h.num_samples;
-        for (const auto& t : activeDs().pipeline) out_samples = t->transformedCount(out_samples);
         QMessageBox::information(this, "Exported",
             QString("Saved %1 × %2 traces%3 to:\n%4")
-                .arg(n_written).arg(out_samples)
+                .arg(n_written).arg(output->output_samples)
                 .arg(h.data_length > 0 ? " + data" : "")
                 .arg(path));
     }
 }
 
 // ---------------------------------------------------------------------------
-// Parallelised Welch t-test accumulation + compute — shared by
-// showTTestDialog() and the Chain "Run T-test" step. shifts empty => no
-// alignment; shift == kAlignDiscardShift excludes that trace. Returns false
-// on failure: err == "Cancelled." for a user cancel or a declined memory
-// warning (not worth reporting as an error), otherwise a real failure
-// message from TTestAccumulator::compute().
-// ---------------------------------------------------------------------------
-// Asked here, before a run is submitted, because computeTTestCore() may then
-// be running on a worker thread with no way to put a question on screen.
-// See estimateTTestBytes() for what is counted.
-static bool confirmTTestMemory(QWidget* parent,
-                                const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                                int64_t raw_ns, int n_threads, int order = 1)
-{
-    int64_t effective = raw_ns;
-    for (const auto& t : pipeline) effective = t->transformedCount(effective);
-    const int64_t bytes = estimateTTestBytes(raw_ns, effective, order, n_threads);
-    return confirmMemory(parent, bytes,
-                         QString("The t-test (%1 samples per trace)")
-                             .arg(QLocale().toString(static_cast<qlonglong>(effective))));
-}
-
-// ---------------------------------------------------------------------------
-// Live t-test view — the result tab shown while a live t-test job runs.
-// Everything here lives on the GUI thread; snapshots arrive through the
-// latest-only mailbox (m / pending / posted) filled by the worker.
-// ---------------------------------------------------------------------------
-struct LiveTTestView {
-    QPointer<QWidget>      holder;    // the tab's extra toolbar; null once the tab is closed
-    QPointer<PlotWidget>   curve;     // t-curve: current snapshot + faded earlier ones
-    QPointer<PlotWidget>   history;   // max|t| vs traces processed
-    QPointer<QLabel>       status;
-    QPointer<QProgressBar> bar;
-    QPointer<QPushButton>  btn_pause, btn_stop, btn_cancel;
-    QPointer<QCheckBox>    chk_overlay;
-
-    std::shared_ptr<TTestLive> live;
-    int     job_id    = -1;
-    int32_t total     = 0;
-    float   threshold = 4.5f;
-    bool    finished  = false;
-
-    struct Curve { std::shared_ptr<std::vector<float>> t; int64_t done = 0; };
-    std::deque<Curve> earlier;   // oldest first, ≤ 3
-    Curve current;
-    std::shared_ptr<std::vector<float>> hist = std::make_shared<std::vector<float>>();
-    int64_t first_cross     = -1;
-    bool    curve_started   = false;
-    bool    history_started = false;
-    std::shared_ptr<const LiveTTestSnapshot> last;
-
-    std::mutex m;
-    std::shared_ptr<const LiveTTestSnapshot> pending;
-    bool posted = false;
-};
-
-static QString formatEta(double secs) {
-    if (!(secs >= 0.0) || secs > 359999.0) return "–";
-    const int s = static_cast<int>(secs + 0.5);
-    return s >= 3600 ? QString("%1:%2:%3").arg(s / 3600).arg((s / 60) % 60, 2, 10, QChar('0'))
-                                          .arg(s % 60, 2, 10, QChar('0'))
-                     : QString("%1:%2").arg(s / 60).arg(s % 60, 2, 10, QChar('0'));
-}
-
-static void finishLiveTTestView(LiveTTestView& v, bool ok, const QString& err) {
-    v.finished = true;
-    for (QPushButton* b : {v.btn_pause.data(), v.btn_stop.data(), v.btn_cancel.data()})
-        if (b) b->setEnabled(false);
-    if (!v.status) return;
-    const QLocale l;
-    QString head;
-    if (!ok)
-        head = (err == "Cancelled.") ? QString("<b>Cancelled</b> — nothing was kept.")
-                                     : QString("<b>Failed:</b> %1").arg(err.toHtmlEscaped());
-    else if (v.live && v.live->stopped_early)
-        head = QString("<b>Stopped early</b> after %1 of %2 traces — the full result tab "
-                       "covers those traces.")
-                   .arg(l.toString(static_cast<qlonglong>(v.live->processed)))
-                   .arg(l.toString(v.total));
-    else
-        head = QString("<b>Finished</b> — %1 traces. The full result opened in its own tab; "
-                       "this tab keeps the history.").arg(l.toString(v.total));
-    if (v.first_cross >= 0)
-        head += QString("<br>|t| first exceeded %1 at ~%2 traces (indicative).")
-                    .arg(v.threshold).arg(l.toString(static_cast<qlonglong>(v.first_cross)));
-    v.status->setText(head);
-    if (v.bar && ok && !(v.live && v.live->stopped_early)) v.bar->setValue(v.bar->maximum());
-}
-
-std::shared_ptr<LiveTTestView> MainWindow::createLiveTTestTab(const QString& title, int32_t total,
-                                                               bool abs_value,
-                                                               const std::shared_ptr<TTestLive>& live)
-{
-    auto v = std::make_shared<LiveTTestView>();
-    v->live      = live;
-    v->total     = total;
-    v->threshold = live->threshold;
-
-    const QString value_label = abs_value ? "|t|-value" : "t-value";
-    addResultTab(std::vector<float>{0.0f}, title, themeTraceColor(0), value_label);
-    PlotWidget* pw = plotWidget();
-    pw->setAxisLabels("Sample Index", value_label);
-    pw->setThresholds(true, v->threshold, -v->threshold);
-    if (abs_value) pw->setThresholdOneSided(true);
-    pw->setTitle("Waiting for the first snapshot…");
-    v->curve = pw;
-
-    auto* holder = new QWidget;
-    auto* vl     = new QVBoxLayout(holder);
-    vl->setContentsMargins(6, 4, 6, 2);
-    vl->setSpacing(4);
-
-    auto* row = new QWidget;
-    auto* rl  = new FlowLayout(row, 0, 8, 4);
-    auto* bar = new QProgressBar;
-    bar->setRange(0, std::max(1, total));
-    bar->setValue(0);
-    bar->setFixedWidth(200);
-    auto* btn_pause  = new QPushButton("Pause");
-    auto* btn_stop   = new QPushButton("Stop && Keep Result");
-    auto* btn_cancel = new QPushButton("Cancel");
-    btn_pause->setToolTip("Hold the run between batches; Resume continues where it left off.");
-    btn_stop->setToolTip("End now and open the full result for the traces processed so far.");
-    btn_cancel->setToolTip("Abort and discard the run.");
-    auto* chk_overlay = new QCheckBox("Show earlier snapshots");
-    chk_overlay->setChecked(true);
-    chk_overlay->setToolTip("Draw the previous three snapshots faded behind the current one, "
-                            "so you can see peaks grow as traces accumulate.");
-    rl->addWidget(bar);
-    rl->addWidget(btn_pause);
-    rl->addWidget(btn_stop);
-    rl->addWidget(btn_cancel);
-    rl->addWidget(chk_overlay);
-
-    auto* status = new QLabel("Starting…");
-    status->setTextFormat(Qt::RichText);
-    status->setWordWrap(true);
-
-    auto* hist = new PlotWidget(holder);
-    hist->setFixedHeight(180);
-    hist->setAxisLabels("Traces processed", "max |t|");
-    hist->setTitle("max |t| vs traces processed");
-    hist->setThresholds(true, v->threshold, -v->threshold);
-    hist->setThresholdOneSided(true);
-
-    auto* note = new QLabel(QString(
-        "Checking against %1 after every update raises the false-positive rate, so the first "
-        "crossing is only indicative. Judge the final result (Calc TH in the result tab).")
-        .arg(v->threshold));
-    note->setWordWrap(true);
-    {
-        QFont f = note->font();
-        f.setPointSizeF(f.pointSizeF() * 0.9);
-        note->setFont(f);
-    }
-
-    vl->addWidget(row);
-    vl->addWidget(status);
-    vl->addWidget(hist);
-    vl->addWidget(note);
-
-    v->holder = holder;  v->history = hist;  v->status = status;  v->bar = bar;
-    v->btn_pause = btn_pause;  v->btn_stop = btn_stop;  v->btn_cancel = btn_cancel;
-    v->chk_overlay = chk_overlay;
-
-    std::weak_ptr<LiveTTestView> wv = v;
-    connect(btn_pause, &QPushButton::clicked, holder, [wv]() {
-        auto v = wv.lock();
-        if (!v || !v->live) return;
-        const bool now_paused = !v->live->paused.load();
-        v->live->paused = now_paused;
-        v->btn_pause->setText(now_paused ? "Resume" : "Pause");
-        if (now_paused && v->status) v->status->setText("<b>Paused</b> — press Resume to continue.");
-    });
-    connect(btn_stop, &QPushButton::clicked, holder, [wv]() {
-        auto v = wv.lock();
-        if (!v || !v->live) return;
-        v->live->stop_keep = true;
-        v->live->paused    = false;
-        v->btn_stop->setEnabled(false);
-        v->btn_pause->setEnabled(false);
-        if (v->status) v->status->setText("Stopping after the current batch…");
-    });
-    connect(btn_cancel, &QPushButton::clicked, holder, [this, wv]() {
-        auto v = wv.lock();
-        if (!v) return;
-        if (v->live) v->live->paused = false;
-        if (v->job_id >= 0) jobs_->cancel(v->job_id);
-        v->btn_cancel->setEnabled(false);
-    });
-    connect(chk_overlay, &QCheckBox::toggled, holder, [this, wv]() {
-        auto v = wv.lock();
-        if (v && v->last) {
-            // Redraw the last snapshot without pushing it into the history again.
-            v->current = {};
-            applyLiveTTestSnapshot(*v, v->last);
-        }
-    });
-
-    activeDs().extra_toolbar = holder;
-    updateViewLayout();
-    return v;
-}
-
-void MainWindow::applyLiveTTestSnapshot(LiveTTestView& v,
-                                         const std::shared_ptr<const LiveTTestSnapshot>& snap) {
-    if (!v.holder) return;   // tab was closed; the job just runs to completion
-    const LiveTTestSnapshot& s = *snap;
-    const QLocale l;
-
-    if (v.bar) v.bar->setValue(static_cast<int>(std::min<int64_t>(s.done, v.total)));
-
-    // --- t-curve ---
-    if (!s.tstat.empty() && v.curve) {
-        // Share the snapshot's own curve instead of copying it (133 MB at a
-        // full 33M-sample trace). The aliasing pointer keeps the snapshot
-        // alive; the const_cast is safe because PlotWidget only ever reads
-        // in-memory trace data and nothing else holds the snapshot mutably.
-        std::shared_ptr<std::vector<float>> cur(
-            snap, const_cast<std::vector<float>*>(&snap->tstat));
-        // Overlays cost a full copy of the curve each; past a couple of
-        // million samples that is hundreds of MB for a cosmetic feature.
-        if (s.tstat.size() > 500'000 && v.chk_overlay && v.chk_overlay->isEnabled()) {
-            QSignalBlocker block(v.chk_overlay.data());   // don't re-enter via toggled()
-            v.chk_overlay->setChecked(false);
-            v.chk_overlay->setEnabled(false);
-            v.chk_overlay->setToolTip("Turned off for traces this long, to save memory.");
-            v.earlier.clear();
-        }
-        // The final snapshot can repeat the last periodic one's trace count;
-        // replace instead of pushing a duplicate into the overlays.
-        if (v.current.t && v.current.done != s.done
-            && v.chk_overlay && v.chk_overlay->isEnabled()) {
-            v.earlier.push_back(v.current);
-            while (v.earlier.size() > 3) v.earlier.pop_front();
-        }
-        v.current = {cur, s.done};
-
-        PlotWidget* pw = v.curve;
-        const PlotViewState vs = pw->captureViewState();
-        pw->clearTraces();
-        if (v.chk_overlay && v.chk_overlay->isChecked()) {
-            int k = 0;
-            for (const auto& e : v.earlier) {
-                const int alpha = 45 + 30 * k++;   // older = fainter
-                pw->addTrace(e.t, [&]{ QColor c = themeTraceColor(0); c.setAlpha(alpha); return c; }(),
-                             QString("after %1").arg(l.toString(static_cast<qlonglong>(e.done))));
-            }
-        }
-        pw->addTrace(cur, themeTraceColor(0),
-                     QString("after %1 traces").arg(l.toString(static_cast<qlonglong>(s.done))));
-        if (!v.curve_started) pw->resetView();
-        else                  pw->restoreViewState(vs);
-        pw->setTitle(QString("Welch t after %1 of %2 traces")
-                         .arg(l.toString(static_cast<qlonglong>(s.done))).arg(l.toString(v.total)));
-        v.curve_started = true;
-    }
-
-    // --- max|t| history: one value per trace processed (step-filled) ---
-    const float value = s.tstat.empty() ? 0.0f : s.max_abs;
-    if (s.done > static_cast<int64_t>(v.hist->size())) {
-        v.hist->resize(static_cast<size_t>(s.done), value);
-        if (PlotWidget* hp = v.history) {
-            if (!v.history_started) {
-                hp->addTrace(v.hist, themeTraceColor(3), "max |t|");
-                hp->resetView();
-                v.history_started = true;
-            } else {
-                // Keep following the growing range unless the user zoomed in.
-                const bool following = hp->viewStart() == 0;
-                hp->replaceMemTrace(0, v.hist);
-                if (following) hp->setViewRange(0, static_cast<int64_t>(v.hist->size()));
-            }
-        }
-    }
-    if (v.first_cross < 0 && !s.tstat.empty() && s.max_abs > v.threshold)
-        v.first_cross = s.done;
-
-    // --- status line ---
-    if (v.finished || !v.status) return;
-    QString st;
-    if (s.tstat.empty()) {
-        st = QString("Waiting for both groups to reach 2 traces (G0: %1, G1: %2)…")
-                 .arg(s.n0).arg(s.n1);
-    } else {
-        const double eta = s.traces_per_s > 0.0 ? (v.total - s.done) / s.traces_per_s : -1.0;
-        st = QString("<b>%1 / %2</b> traces · G0 %3 · G1 %4 · %5 traces/s · ETA %6"
-                     " · max |t| <b>%7</b> · %8 samples over %9")
-                 .arg(l.toString(static_cast<qlonglong>(s.done))).arg(l.toString(v.total))
-                 .arg(l.toString(static_cast<qlonglong>(s.n0)))
-                 .arg(l.toString(static_cast<qlonglong>(s.n1)))
-                 .arg(l.toString(s.traces_per_s, 'f', 0)).arg(formatEta(eta))
-                 .arg(s.max_abs, 0, 'f', 2)
-                 .arg(l.toString(static_cast<qlonglong>(s.n_exceed))).arg(v.threshold);
-        if (v.first_cross >= 0)
-            st += QString(" · first over %1 at ~%2 traces")
-                      .arg(v.threshold).arg(l.toString(static_cast<qlonglong>(v.first_cross)));
-    }
-    if (v.live && v.live->paused.load()) st = "<b>Paused</b> · " + st;
-    v.status->setText(st);
-}
-
-// Joins per-pattern t-test results side by side in one result tab, with
-// the pattern bands drawn on it (dialog and Chain share this).
-void MainWindow::showPatternTTestResult(const std::vector<Pattern>& pats,
-                                        const std::vector<std::shared_ptr<TTestAccumulator>>& accs,
-                                        std::vector<std::vector<float>> ts,
-                                        const std::vector<std::vector<float>>& t1s,
-                                        const std::vector<int64_t>& n0s,
-                                        const std::vector<int64_t>& n1s,
-                                        int32_t count, bool abs_value,
-                                        const QString& run_kind, bool show_first)
-{
-    std::vector<float>  joined, joined1;
-    std::vector<double> df_joined;
-    std::vector<PlotWidget::PatternBand> bands;
-    int64_t n0 = 0, n1 = 0;
-    for (size_t k = 0; k < pats.size(); k++) {
-        const int64_t off = static_cast<int64_t>(joined.size());
-        joined.insert(joined.end(), ts[k].begin(), ts[k].end());
-        if (k < t1s.size()) joined1.insert(joined1.end(), t1s[k].begin(), t1s[k].end());
-        std::vector<double> df;
-        accs[k]->computeWelchDf(df);
-        df_joined.insert(df_joined.end(), df.begin(), df.end());
-        bands.push_back({off, static_cast<int64_t>(joined.size()),
-                         QString::fromStdString(pats[k].def.name),
-                         themeTraceColor(static_cast<int>(k)), true});
-        n0 = std::max(n0, n0s[k]);
-        n1 = std::max(n1, n1s[k]);
-    }
-    const QString title = QString("%1 — %2 pattern%3 (G0:%4  G1:%5)%6")
-        .arg(run_kind).arg(pats.size()).arg(pats.size() == 1 ? "" : "s").arg(n0).arg(n1)
-        .arg(abs_value ? QString(" |t|") : QString());
-    buildTTestResultTab(accs.front(), std::move(joined), n0, n1, count,
-                        abs_value, &df_joined, bands, title);
-    PlotWidget* pw = plotWidget();
-    pw->setAxisLabels("Patterns (joined, raw samples)", abs_value ? "|t|-value" : "t-value");
-    if (show_first && joined1.size() == df_joined.size()) {
-        QColor c = currentTheme().muted;
-        c.setAlpha(150);
-        pw->addTrace(std::make_shared<std::vector<float>>(std::move(joined1)), c, "1st order");
-    }
-}
-
-// Bivariate t-test result: the A × B map of t-values in the heatmap window.
-// Hovering shows the raw sample positions of the pair.
-void MainWindow::showBivariateResult(const BivariateResult& r, const BivariateWindow& a,
-                                     const BivariateWindow& b,
-                                     const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                                     const QString& file_name, bool sanity)
-{
-    // Raw start of each processed sample, per window.
-    auto rawPositions = [&](const BivariateWindow& w, int32_t n) {
-        std::vector<int64_t> pos(static_cast<size_t>(n));
-        for (int32_t i = 0; i < n; i++)
-            pos[static_cast<size_t>(i)] = w.raw_start + rawStartForProcessedIndex(pipeline, i, w.raw_len);
-        return pos;
-    };
-    auto pos_a = std::make_shared<std::vector<int64_t>>(rawPositions(a, r.rows));
-    auto pos_b = std::make_shared<std::vector<int64_t>>(rawPositions(b, r.cols));
-    const QLocale loc;
-    auto at = [loc](const std::vector<int64_t>& p, int i) {
-        return (i >= 0 && i < static_cast<int>(p.size()))
-            ? loc.toString(static_cast<qlonglong>(p[static_cast<size_t>(i)])) : QString("?");
-    };
-
-    MatrixWindowOptions opt;
-    opt.title = QString("Bivariate t-test%1 — %2 × %3 — %4  (G0:%5  G1:%6)  max |t| %7 at %8 × %9, "
-                        "%10 over 4.5")
-        .arg(sanity ? QString(" · SANITY SPLIT") : QString())
-        .arg(a.name, b.name, file_name)
-        .arg(r.n0).arg(r.n1)
-        .arg(static_cast<double>(r.max_abs), 0, 'f', 2)
-        .arg(at(*pos_a, r.max_row), at(*pos_b, r.max_col))
-        .arg(r.n_exceed == 1 ? QString("1 pair")
-                             : QString("%1 pairs").arg(loc.toString(static_cast<qlonglong>(r.n_exceed))));
-    const QString na = a.name, nb = b.name;
-    opt.hover = [pos_a, pos_b, at, na, nb](int row, int col, float v) {
-        if (row < 0 || col < 0) return QString("Hover over the map: rows = %1, columns = %2").arg(na, nb);
-        return QString("%1 sample %2  ×  %3 sample %4    t = %5")
-            .arg(na, at(*pos_a, row), nb, at(*pos_b, col))
-            .arg(static_cast<double>(v), 0, 'f', 2);
-    };
-    opt.threshold = 4.5f;
-    showMatrixWindow(this, r.t, r.rows, r.cols, opt);
-}
-
-// Fixed-offset bivariate result: a t-test tab over the window with, per
-// sample, the t-value of its strongest offset; with several offsets also the
-// offset × sample map in the heatmap window (pooled to at most 4096 columns,
-// each keeping its strongest value).
-void MainWindow::showLagResult(const LagResult& r, const BivariateWindow& w,
-                               const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                               const std::shared_ptr<TrsFile>& file, const QString& file_name,
-                               int32_t trace_count, bool abs_value, bool sanity)
-{
-    const QLocale loc;
-    const int32_t best_lag = r.max_lag >= 0 ? r.lags[static_cast<size_t>(r.max_lag)] : 0;
-    const QString lag_list = r.lags.size() == 1
-        ? QString("Δ = %1").arg(r.lags.front())
-        : QString("Δ = %1…%2 (%3 offsets)").arg(r.lags.front()).arg(r.lags.back()).arg(r.lags.size());
-    const int64_t raw_max = w.raw_start + (r.max_t >= 0 ? rawStartForProcessedIndex(pipeline, r.max_t, w.raw_len) : 0);
-    const QString title = QString("Bivariate t-test%1 — %2, %3 — %4 traces (G0:%5  G1:%6)%7, "
-                                  "max |t| %8 at Δ %9")
-        .arg(sanity ? QString(" · SANITY SPLIT") : QString())
-        .arg(w.name, lag_list).arg(trace_count).arg(r.n0).arg(r.n1)
-        .arg(abs_value ? QString(" |t|") : QString())
-        .arg(static_cast<double>(r.max_abs), 0, 'f', 2).arg(best_lag);
-    std::vector<double> df;
-    r.best_acc->computeWelchDf(df);
-    buildTTestResultTab(r.best_acc, r.best, r.n0, r.n1, trace_count, abs_value, &df, {}, title);
-    plotWidget()->setAxisLabels(QString("Sample t of %1 (paired with t + Δ, strongest Δ per sample)").arg(w.name),
-                                abs_value ? "|t|-value" : "t-value");
-    if (keepsSamplePositions(pipeline))
-        plotWidget()->setAxisMeta(fileSampleInterval(file->header()), w.raw_start);
-    statusBar()->showMessage(QString("Bivariate t-test (%1): max |t| %2 at sample %3 with Δ %4, %5 over 4.5")
-        .arg(lag_list).arg(static_cast<double>(r.max_abs), 0, 'f', 2)
-        .arg(loc.toString(static_cast<qlonglong>(raw_max))).arg(best_lag)
-        .arg(loc.toString(static_cast<qlonglong>(r.n_exceed))), 15000);
-    if (r.lags.size() < 2) return;
-
-    // Offset × sample map, columns pooled by their strongest value.
-    const int32_t rows = static_cast<int32_t>(r.lags.size());
-    const int32_t pool = std::max<int32_t>(1, (r.len + 4095) / 4096);
-    const int32_t cols = (r.len + pool - 1) / pool;
-    std::vector<float> map(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
-    for (int32_t d = 0; d < rows; d++)
-        for (int32_t t = 0; t < r.len; t++) {
-            const float v = r.t[static_cast<size_t>(d) * static_cast<size_t>(r.len) + static_cast<size_t>(t)];
-            float& m = map[static_cast<size_t>(d) * static_cast<size_t>(cols) + static_cast<size_t>(t / pool)];
-            if (std::fabs(v) > std::fabs(m)) m = v;
-        }
-    auto pos = std::make_shared<std::vector<int64_t>>(static_cast<size_t>(r.len));
-    for (int32_t t = 0; t < r.len; t++)
-        (*pos)[static_cast<size_t>(t)] = w.raw_start + rawStartForProcessedIndex(pipeline, t, w.raw_len);
-    auto lags = std::make_shared<std::vector<int32_t>>(r.lags);
-    auto lag_max = std::make_shared<std::vector<float>>(r.lag_max_abs);
-    MatrixWindowOptions opt;
-    opt.title = QString("Bivariate t-test%1 — offset × sample — %2 — %3%4")
-        .arg(sanity ? QString(" · SANITY SPLIT") : QString())
-        .arg(w.name, file_name)
-        .arg(pool > 1 ? QString(" (columns: strongest of %1 samples)").arg(pool) : QString());
-    const int32_t len = r.len;
-    opt.hover = [pos, lags, lag_max, pool, len, loc](int row, int col, float v) {
-        if (row < 0 || col < 0 || row >= static_cast<int>(lags->size()))
-            return QString("Hover over the map: rows = offsets Δ, columns = samples t");
-        const int32_t t0 = col * pool, t1 = std::min(len, t0 + pool) - 1;
-        const QString at = t0 == t1
-            ? loc.toString(static_cast<qlonglong>((*pos)[static_cast<size_t>(t0)]))
-            : QString("%1–%2").arg(loc.toString(static_cast<qlonglong>((*pos)[static_cast<size_t>(t0)])),
-                                   loc.toString(static_cast<qlonglong>((*pos)[static_cast<size_t>(t1)])));
-        return QString("Δ = %1    sample %2    t = %3    (max |t| at this Δ: %4)")
-            .arg((*lags)[static_cast<size_t>(row)]).arg(at)
-            .arg(static_cast<double>(v), 0, 'f', 2)
-            .arg(static_cast<double>((*lag_max)[static_cast<size_t>(row)]), 0, 'f', 2);
-    };
-    opt.threshold = 4.5f;
-    showMatrixWindow(this, std::move(map), rows, cols, opt);
-}
-
-void MainWindow::onRunTTest() {
-    showTTestDialog(nullptr);
-}
-
-// ---------------------------------------------------------------------------
-// Average Trace — the per-sample mean (± σ) over a range of traces, all
-// together or per t-test group, read exactly as the t-test reads them
-// (alignment shifts, pipeline) by computeMeanTraces(). The result is an
-// ordinary result tab, so every plot tool, figure export and Tile Tabs work
-// on it.
-// ---------------------------------------------------------------------------
-void MainWindow::onRunAverage() {
-    if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
-        QMessageBox::information(this, "Average Trace", "No file loaded.");
-        return;
-    }
-    const TrsHeader& h = activeDs().file->header();
-    const int n_total = h.num_traces;
-
-    QDialog cfg(this);
-    cfg.setWindowTitle("Average Trace");
-    auto* fl = new QFormLayout(&cfg);
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1));
-    auto* sp_count   = new QSpinBox; sp_count->setRange(1, std::max(1, n_total)); sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0, h.num_samples - 1));
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, h.num_samples);
-    sp_s_count->setSpecialValueText("All");
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:", sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:", sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
-
-    // Alignment: the stored shifts (one tile's, when tiled), as in the t-test.
-    const bool has_alignment = activeDs().align_n_samples > 0;
-    const bool ds_tiled = has_alignment && activeDs().align_tile_size > 0;
-    const int32_t n_tiles = ds_tiled ? static_cast<int32_t>(h.num_samples / activeDs().align_tile_size) : 1;
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    chk_shifts->setEnabled(has_alignment);
-    chk_shifts->setToolTip(has_alignment ? QString("Average the traces as aligned, so a jittered "
-                                                   "feature stays sharp instead of smearing out.")
-                                         : QString("No alignment has been applied yet."));
-    fl->addRow(chk_shifts);
-    QSpinBox* sp_tile = nullptr;
-    if (ds_tiled) {
-        sp_tile = new QSpinBox;
-        sp_tile->setRange(0, std::max(0, n_tiles - 1));
-        sp_tile->setValue(std::clamp(activeDs().align_baked_tile, 0, std::max(0, n_tiles - 1)));
-        fl->addRow("Tile:", sp_tile);
-    }
-
-    DialogMemory mem("average");
-    auto* cmb_mode = mem.bind(new QComboBox, "mode");
-    cmb_mode->addItems({"All traces together", "Each t-test group separately"});
-    cmb_mode->setToolTip("Per group: the mean of group 0 and of group 1 (from the group data "
-                         "byte, as in the t-test), and optionally their difference.");
-    const bool have_ttest_param = h.param_map.count("ttest") > 0;
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    auto* picker = new GroupPicker(run_file);
-    if (have_ttest_param) picker->selectField("ttest");
-    else                  picker->remember(mem);
-    auto* chk_std  = mem.bind(new QCheckBox("Show ± 1 standard deviation"), "std");
-    chk_std->setChecked(true);
-    auto* chk_diff = mem.bind(new QCheckBox("Also the difference of the group means (G1 − G0)"), "diff");
-    chk_diff->setChecked(true);
-    chk_diff->setToolTip("In its own tab: where the groups' average power differs (a "
-                         "difference-of-means view; the t-test adds the noise to this).");
-    fl->addRow("Average:", cmb_mode);
-    fl->addRow("Group by:", picker);
-    fl->addRow(chk_std);
-    fl->addRow(chk_diff);
-    auto syncMode = [=]() {
-        const bool groups = cmb_mode->currentIndex() == 1;
-        picker->setEnabled(groups && h.data_length > 0);
-        chk_diff->setEnabled(groups);
-    };
-    if (h.data_length <= 0) {
-        cmb_mode->setCurrentIndex(0);
-        cmb_mode->setEnabled(false);
-        cmb_mode->setToolTip("This file has no per-trace data bytes, so no groups.");
-    }
-    connect(cmb_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, syncMode);
-
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Run Average");
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    mem.restore();
-    if (h.data_length <= 0) cmb_mode->setCurrentIndex(0);
-    syncMode();
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
-    mem.save();
-
-    const int32_t first = sp_first->value();
-    const int32_t count = std::min(sp_count->value(), n_total - first);
-    const int64_t s_first = sp_s_first->value();
-    const int64_t s_count = sp_s_count->value();
-    const bool groups  = cmb_mode->currentIndex() == 1 && h.data_length > 0;
-    const GroupBy group_by = groups ? picker->groupBy() : GroupBy();
-    const bool show_std  = chk_std->isChecked();
-    const bool show_diff = groups && chk_diff->isChecked();
-    const ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-    const bool use_shifts = chk_shifts->isChecked();
-    const std::vector<int32_t> shifts = use_shifts ? resolved.shifts : std::vector<int32_t>{};
-    const int32_t shifts_first = activeDs().align_first_trace;
-    const int64_t read_lo = ds_tiled && use_shifts ? resolved.first_sample : 0;
-    const int64_t read_hi = ds_tiled && use_shifts ? resolved.first_sample + resolved.n_samples : h.num_samples;
-
-    std::shared_ptr<TrsFile> job_file = activeDs().file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-    const QString fname = activeDs().display_name;
-    {
-        // Reading as the t-test does, the per-group sums, and the curves shown.
-        const int64_t raw_ns = s_count == 0 ? h.num_samples - s_first
-                                            : std::min<int64_t>(s_count, h.num_samples - s_first);
-        int64_t eff = raw_ns;
-        for (const auto& t : job_pipeline) eff = t->transformedCount(eff);
-        const int64_t per_group = eff * (2 * 8 + 6 * 4);
-        if (!confirmMemory(this, estimateTTestBytes(raw_ns, eff, 1, jobs_->plannedThreadBudget())
-                                     + (groups ? 2 : 1) * per_group,
-                           "The average"))
-            return;
-    }
-    struct AvgOut { MeanTraceResult r; QString warn, err; };
-    auto out = std::make_shared<AvgOut>();
-
-    jobs_->submit(QString("Average — %1 traces of %2").arg(count).arg(fname),
-        [=](JobContext& ctx) {
-            return computeMeanTraces(job_file.get(), job_pipeline, first, count, s_first, s_count,
-                                     group_by, shifts, shifts_first, read_lo, read_hi,
-                                     [&ctx](int64_t done, int64_t total) {
-                                         ctx.setProgress(done, total);
-                                         return !ctx.cancelled();
-                                     },
-                                     out->r, out->warn, out->err);
-        },
-        [=](bool ok) {
-            if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "Average failed", out->err);
-                return;
-            }
-            if (!out->warn.isEmpty()) QMessageBox::warning(this, "Average Trace", out->warn);
-            const MeanTraceResult& r = out->r;
-            const bool keep_x = keepsSamplePositions(job_pipeline);
-            auto finishTab = [&](const QString& y_label) {
-                PlotWidget* pw = plotWidget();
-                pw->setAxisLabels("Sample Index", y_label);
-                if (keep_x) pw->setAxisMeta(fileSampleInterval(job_file->header()), s_first);
-                pw->resetView();
-            };
-            // ± σ as faint curves around a mean.
-            auto addStd = [&](int g, const QColor& c) {
-                if (!show_std || r.n[g] < 2) return;
-                QColor faint = c;
-                faint.setAlpha(110);
-                auto hi = std::make_shared<std::vector<float>>(r.mean[g]);
-                auto lo = std::make_shared<std::vector<float>>(r.mean[g]);
-                for (size_t i = 0; i < hi->size(); i++) {
-                    (*hi)[i] += r.stddev[g][i];
-                    (*lo)[i] -= r.stddev[g][i];
-                }
-                const QString tag = groups ? QString("G%1 ").arg(g) : QString();
-                plotWidget()->addTrace(hi, faint, tag + "mean + σ");
-                plotWidget()->addTrace(lo, faint, tag + "mean − σ");
-            };
-            if (!groups) {
-                addResultTab(r.mean[0], QString("Average — %1 traces of %2").arg(r.n[0]).arg(fname),
-                             themeTraceColor(0), "Mean");
-                addStd(0, themeTraceColor(0));
-                finishTab("Mean");
-                return;
-            }
-            if (r.n[0] == 0 || r.n[1] == 0) {
-                QMessageBox::warning(this, "Average Trace",
-                    QString("Only one group present (G0: %1, G1: %2 traces); showing it alone.")
-                        .arg(r.n[0]).arg(r.n[1]));
-            }
-            const int g_first = r.n[0] > 0 ? 0 : 1;
-            addResultTab(r.mean[g_first],
-                         QString("Average per group — G0:%1  G1:%2 of %3").arg(r.n[0]).arg(r.n[1]).arg(fname),
-                         themeTraceColor(g_first), QString("Group %1 mean").arg(g_first));
-            if (g_first == 0 && r.n[1] > 0)
-                plotWidget()->addTrace(std::make_shared<std::vector<float>>(r.mean[1]),
-                                       themeTraceColor(1), "Group 1 mean");
-            addStd(0, themeTraceColor(0));
-            addStd(1, themeTraceColor(1));
-            finishTab("Mean");
-            if (show_diff && r.n[0] > 0 && r.n[1] > 0) {
-                std::vector<float> diff(r.mean[1].size());
-                for (size_t i = 0; i < diff.size(); i++) diff[i] = r.mean[1][i] - r.mean[0][i];
-                addResultTab(diff, QString("Difference of means (G1 − G0) — G0:%1  G1:%2 of %3")
-                                       .arg(r.n[0]).arg(r.n[1]).arg(fname),
-                             themeTraceColor(2), "G1 − G0");
-                plotWidget()->setTraceFilled(0, true);
-                finishTab("G1 − G0");
-            }
-        });
-}
-
-void MainWindow::showTTestDialog(std::function<void(const ChainStep&)> onAddToChain)
-{
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "T-test", "No file loaded.");
-        return;
-    }
-    // Held for the whole dialog: h stays valid even if the tab is closed
-    // while the range is being drawn (see the exec() loop below).
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    const TrsHeader& h = run_file->header();
-    if (h.data_length <= 0) {
-        QMessageBox::critical(this, "T-test",
-            noDataBytesText(*run_file) + "\nGroup assignment requires at least 1 data byte per trace.");
-        return;
-    }
-
-    // Check whether the file has a named "ttest" parameter in its parameter map
-    bool have_ttest_param = h.param_map.count("ttest") > 0;
-    int32_t auto_byte_idx = have_ttest_param
-        ? static_cast<int32_t>(h.param_map.at("ttest").offset)
-        : 0;
-
-    // --- Configuration dialog ---
-    int n_total = h.num_traces;
-    QDialog cfg(this);
-    cfg.setWindowTitle("Welch t-test — configuration");
-    auto* fl        = new QFormLayout(&cfg);
-    auto* sp_first  = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count  = new QSpinBox; sp_count->setRange(2, n_total); sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0, (int)h.num_samples - 1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples); sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:", sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
-
-    // "Draw on plot": drag the sample range on the main plot (raw samples,
-    // the same units as the spin boxes). The dialog is modal, so the button
-    // ends exec() with kDrawRange and the loop around exec() below does the
-    // drawing; pressed again while drawing, it cancels.
-    constexpr int kDrawRange = 2;
-    bool drawing = false;
-    auto* btn_draw = new QPushButton("Draw on plot →");
-    btn_draw->setToolTip("Drag the region to test on the main plot — releasing the mouse "
-                         "sets First sample and Count.");
-    fl->addRow(btn_draw);
-    connect(btn_draw, &QPushButton::clicked, &cfg, [&]() {
-        if (!drawing) cfg.done(kDrawRange);
-    });
-
-    // Alignment group
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const bool ds_tiled = has_alignment && (activeDs().align_tile_size > 0);
-    const int32_t n_tiles_now = ds_tiled
-        ? static_cast<int32_t>(h.num_samples / activeDs().align_tile_size) : 1;
-    const int32_t align_trace_count = ds_tiled
-        ? static_cast<int32_t>(activeDs().align_shifts.size()) / std::max(1, n_tiles_now)
-        : static_cast<int32_t>(activeDs().align_shifts.size());
-    const int  n_align_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    auto* grp_align  = new QGroupBox("Alignment");
-    auto* fl_align   = new QFormLayout(grp_align);
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    chk_shifts->setEnabled(has_alignment);
-    chk_shifts->setToolTip(has_alignment
-        ? QString("Use shifts from the last alignment run (%1 traces%2). "
-                   "First trace/Count/First sample/Sample count above still narrow the run to "
-                   "a subset if you want — traces outside the alignment's own range are simply "
-                   "excluded (counted as skipped) rather than run unshifted.%3")
-              .arg(align_trace_count)
-              .arg(ds_tiled
-                       ? QString(", %1 tiles of %2 samples each").arg(n_tiles_now).arg(activeDs().align_tile_size)
-                       : QString(", first_sample=%1, n_samples=%2")
-                             .arg(activeDs().align_first_sample).arg(activeDs().align_n_samples))
-              .arg(n_align_discarded > 0
-                       ? QString(" %1 of those are marked discarded and will be skipped.").arg(n_align_discarded)
-                       : QString())
-        : "No alignment has been applied to the main view yet.");
-    fl_align->addRow(chk_shifts);
-
-    // Tile selector — only when the stored alignment is tiled. Drives which
-    // tile's shifts+window applyAlignmentToSpinboxes()/the accept-time code
-    // below resolve via resolveAlignmentTile().
-    QSpinBox* sp_tile = nullptr;
-    if (ds_tiled) {
-        sp_tile = new QSpinBox;
-        sp_tile->setRange(0, std::max(0, n_tiles_now - 1));
-        sp_tile->setValue(std::clamp(activeDs().align_baked_tile, 0, std::max(0, n_tiles_now - 1)));
-        sp_tile->setToolTip(QString("Which of the %1 tiles to run — the alignment was computed "
-                                    "independently per (trace, tile).").arg(n_tiles_now));
-        fl_align->addRow("Tile:", sp_tile);
-    }
-
-    // Seeds First trace/Count/First sample/Sample count from the alignment's
-    // own range (tile-resolved, when tiled) when checked — a convenient
-    // starting point, not a lock: they stay editable so the shift can be
-    // applied to only a subset of the aligned traces/samples instead of
-    // forcing the full aligned range. computeTTest() looks up each trace's
-    // shift by its absolute index, so any subset works correctly regardless
-    // of where it starts.
-    // The dialog's own file, not activeDs(): while the range is drawn other
-    // tabs can be activated or this one closed.
-    auto applyAlignmentToSpinboxes = [&](bool on) {
-        if (!on) return;
-        const Dataset* ds = nullptr;
-        for (const Dataset& d : datasets_)
-            if (!d.is_result && d.file == run_file) ds = &d;
-        if (!ds) return;
-        sp_first->setValue(ds->align_first_trace);
-        sp_count->setValue(align_trace_count);
-        int32_t tile_idx = sp_tile ? sp_tile->value() : 0;
-        ResolvedAlignment resolved = resolveAlignmentTile(*ds, tile_idx);
-        sp_s_first->setValue(static_cast<int>(resolved.first_sample));
-        sp_s_count->setValue(static_cast<int>(resolved.n_samples));
-    };
-    connect(chk_shifts, &QCheckBox::toggled, &cfg, [&](bool on){ applyAlignmentToSpinboxes(on); });
-    if (sp_tile)
-        connect(sp_tile, QOverload<int>::of(&QSpinBox::valueChanged), &cfg, [&](int){
-            if (chk_shifts->isChecked()) applyAlignmentToSpinboxes(true);
-        });
-    if (has_alignment) applyAlignmentToSpinboxes(true);
-    fl->addRow(grp_align);
-
-    // Patterns (Process › Patterns): test each aligned pattern on the raw
-    // traces with its own shifts, results side by side.
-    std::vector<int> aligned_patterns;
-    for (size_t i = 0; i < activeDs().patterns.size(); i++)
-        if (activeDs().patterns[i].res.aligned) aligned_patterns.push_back(static_cast<int>(i));
-    QGroupBox*   grp_pat  = nullptr;
-    QListWidget* lst_pat  = nullptr;
-    if (!aligned_patterns.empty()) {
-        grp_pat = new QGroupBox("Use patterns");
-        grp_pat->setCheckable(true);
-        grp_pat->setChecked(true);
-        grp_pat->setToolTip("Test each pattern on the raw traces with its own shifts; the "
-                            "results are shown side by side in one tab.");
-        auto* pl = new QVBoxLayout(grp_pat);
-        lst_pat = new QListWidget;
-        lst_pat->setMaximumHeight(120);
-        for (int i : aligned_patterns) {
-            const auto& p = activeDs().patterns[static_cast<size_t>(i)];
-            auto* it = new QListWidgetItem(QString("%1   [%2 – %3)")
-                .arg(QString::fromStdString(p.def.name)).arg(p.def.raw_start).arg(p.def.raw_end));
-            it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
-            it->setCheckState(Qt::Checked);
-            it->setData(Qt::UserRole, i);
-            it->setForeground(themeTraceColor(i));
-            lst_pat->addItem(it);
-        }
-        pl->addWidget(lst_pat);
-        if (onAddToChain)
-            grp_pat->setToolTip("In a chain this uses every pattern aligned by an earlier "
-                                "Align Patterns step.");
-        fl->addRow(grp_pat);
-        auto syncPatternMode = [=](bool on) {
-            sp_s_first->setEnabled(!on);
-            sp_s_count->setEnabled(!on);
-            btn_draw->setEnabled(!on);
-            grp_align->setEnabled(!on);
-        };
-        connect(grp_pat, &QGroupBox::toggled, &cfg, syncPatternMode);
-        syncPatternMode(grp_pat->isChecked());
-    }
-
-    GroupPicker* picker = nullptr;
-    if (have_ttest_param) {
-        auto* lbl = new QLabel(
-            QString("Group assignment: <b>ttest</b> parameter (data byte offset %1)")
-                .arg(auto_byte_idx));
-        lbl->setTextFormat(Qt::RichText);
-        fl->addRow(lbl);
-    } else {
-        picker = new GroupPicker(run_file, true, /*with_scan=*/true);
-        fl->addRow("Group by:", picker);
-    }
-
-    DialogMemory mem("ttest");
-    if (picker) picker->remember(mem);   // none when the file carries a ttest param
-    auto* chk_abs = mem.bind(new QCheckBox("Absolute value |t|"), "abs");
-    chk_abs->setToolTip("Report |t| instead of the signed t-statistic — only magnitude "
-                        "matters against the significance threshold, so this makes peaks "
-                        "symmetric and comparable regardless of leakage direction.");
-    fl->addRow(chk_abs);
-
-    // Order / jitter window / sanity check (ttest_run.h: TTestOptions).
-    auto* grp_order = new QGroupBox("Test");
-    auto* fl_order  = new QFormLayout(grp_order);
-    auto* cmb_order = mem.bind(new QComboBox, "order");
-    cmb_order->addItems({"1st order — compare means",
-                         "2nd order, univariate — each sample with itself",
-                         "2nd order, bivariate — pairs of samples at different times (A × B)",
-                         "2nd order, bivariate — fixed offset Δ, for long or raw ranges (t × t+Δ)",
-                         "Any order, per sample — distance correlation (dcor)",
-                         "Any order, multivariate — distance correlation over windows"});
-    cmb_order->setToolTip("2nd order, univariate: tests y = (x − group mean)², for masking "
-                          "whose shares are handled at the same time (hardware).\n"
-                          "2nd order, bivariate: tests y = (x_a − mean)·(x_b − mean) for every "
-                          "pair of samples a in window A and b in window B, for shares handled "
-                          "at different times (software masking). The result is an A × B map.\n"
-                          "Fixed offset: the same, but only for pairs (t, t + Δ) over a few offsets Δ "
-                          "and every sample t — cheap enough for long raw ranges (Schneider & Moradi "
-                          "swept Δ over 1–31 clock cycles on raw traces).\n"
-                          "Distance correlation (Chowdhury & Oswald, TCHES 2026): sees any "
-                          "difference between the groups' distributions, not only in the mean — "
-                          "1st, 2nd or higher order in one test. Per sample: a curve like the "
-                          "t-test's. Over windows: one test per window or pattern, which also sees "
-                          "leakage spread over several samples (masked shares at different times), "
-                          "but not where in the window. Both report z, which behaves like |t| when "
-                          "nothing leaks.\n"
-                          "All need good alignment.");
-    auto* sp_win = mem.bind(new QSpinBox, "integrate");
-    sp_win->setRange(1, 100001);
-    sp_win->setSingleStep(2);
-    sp_win->setValue(1);
-    sp_win->setSpecialValueText("off");
-    sp_win->setToolTip("2nd order: add up the centred squares over this many samples, so "
-                       "leftover misalignment smaller than the window still counts. Use about "
-                       "2–4× the remaining jitter; 1 = off.");
-    auto* chk_first = mem.bind(new QCheckBox("Show the 1st-order curve alongside"), "show_first");
-    chk_first->setChecked(true);
-    chk_first->setToolTip("Drawn faded behind the 2nd-order result. For a masked design the "
-                          "1st order should be flat while the 2nd order shows the leak.");
-    auto* chk_sanity = mem.bind(new QCheckBox("Random-split sanity check"), "sanity");
-    chk_sanity->setToolTip("Use only group-0 traces, split into two random halves. Nothing "
-                           "should leak; if it does, the preprocessing or alignment created it.");
-    fl_order->addRow("Order:", cmb_order);
-    fl_order->addRow("Jitter window:", sp_win);
-    fl_order->addRow(chk_first);
-    fl_order->addRow(chk_sanity);
-    auto syncOrder = [=](int idx) {
-        sp_win->setEnabled(idx == 1);
-        chk_first->setEnabled(idx == 1);
-    };
-    connect(cmb_order, QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, syncOrder);
-    syncOrder(0);
-    fl->addRow(grp_order);
-
-    // Bivariate: the two windows whose sample pairs are tested. Each is an
-    // aligned pattern (tested with its own shifts) or a raw sample range
-    // (with the last alignment's shifts, if applied).
-    struct PairWindow { QComboBox* src; QSpinBox* start; QSpinBox* len; };
-    auto* grp_pairs = new QGroupBox("Sample pairs (A × B)");
-    auto* fl_pairs  = new QFormLayout(grp_pairs);
-    auto makePairWindow = [&](const QString& label) {
-        PairWindow w;
-        w.src   = new QComboBox;
-        w.start = new QSpinBox;
-        w.len   = new QSpinBox;
-        w.src->addItem("Sample range", -1);
-        for (int i : aligned_patterns)
-            w.src->addItem(QString("Pattern %1").arg(QString::fromStdString(
-                               activeDs().patterns[static_cast<size_t>(i)].def.name)), i);
-        w.start->setRange(0, static_cast<int>(std::min<int64_t>(h.num_samples - 1, INT_MAX)));
-        w.len->setRange(1, static_cast<int>(std::min<int64_t>(h.num_samples, INT_MAX)));
-        w.start->setToolTip("First raw sample of the window.");
-        w.len->setToolTip("Length in raw samples. The pipeline (e.g. a Window Resample) "
-                          "shortens it before the pairs are formed.");
-        auto* row = widgetRow({w.src, new QLabel("from"), w.start, new QLabel("length"), w.len});
-        fl_pairs->addRow(label, row);
-        auto sync = [w, this](int) {
-            const int pi = w.src->currentData().toInt();
-            w.start->setEnabled(pi < 0);
-            w.len->setEnabled(pi < 0);
-            if (pi >= 0 && hasActiveDs() && pi < static_cast<int>(activeDs().patterns.size())) {
-                const auto& d = activeDs().patterns[static_cast<size_t>(pi)].def;
-                w.start->setValue(static_cast<int>(d.raw_start));
-                w.len->setValue(static_cast<int>(d.raw_end - d.raw_start));
-            }
-        };
-        connect(w.src, QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, sync);
-        return w;
-    };
-    const PairWindow win_a = makePairWindow("Window A:");
-    const PairWindow win_b = makePairWindow("Window B:");
-    // Fixed offset: Δ from, to, step (processed samples).
-    auto* sp_lag_lo   = mem.bind(new QSpinBox, "lag_from");
-    auto* sp_lag_hi   = mem.bind(new QSpinBox, "lag_to");
-    auto* sp_lag_step = mem.bind(new QSpinBox, "lag_step");
-    sp_lag_lo->setRange(0, 10000000);
-    sp_lag_hi->setRange(0, 10000000);
-    sp_lag_step->setRange(1, 10000000);
-    sp_lag_lo->setValue(1);
-    sp_lag_hi->setValue(100);
-    sp_lag_step->setValue(1);
-    for (QSpinBox* sp : {sp_lag_lo, sp_lag_hi, sp_lag_step})
-        sp->setToolTip("Offset Δ between the two samples of a pair, in samples after the "
-                       "pipeline (raw samples without one). With a known clock, a step of one "
-                       "clock period in samples tests one offset per cycle.");
-    auto* row_lag = widgetRow({sp_lag_lo, new QLabel("to"), sp_lag_hi, new QLabel("step"), sp_lag_step});
-    fl_pairs->addRow("Offsets Δ:", row_lag);
-    auto* lbl_pairs = new QLabel;
-    lbl_pairs->setWordWrap(true);
-    fl_pairs->addRow(lbl_pairs);
-    {
-        // Defaults: the first two aligned patterns, else the visible range.
-        const PlotWidget* pw = activeDs().plot_widget;
-        const int64_t v0 = pw ? std::clamp<int64_t>(pw->viewStart(), 0, h.num_samples - 1) : 0;
-        const int64_t v1 = pw ? std::clamp<int64_t>(pw->viewEnd(), v0 + 1, h.num_samples) : h.num_samples;
-        for (const PairWindow& w : {win_a, win_b}) {
-            w.start->setValue(static_cast<int>(v0));
-            w.len->setValue(static_cast<int>(std::min<int64_t>(v1 - v0, INT_MAX)));
-        }
-        if (!aligned_patterns.empty()) win_a.src->setCurrentIndex(1);
-        if (aligned_patterns.size() >= 2) win_b.src->setCurrentIndex(2);
-        else if (!aligned_patterns.empty()) win_b.src->setCurrentIndex(1);
-    }
-    auto pairShape = [=, this](int64_t& rows, int64_t& cols) {
-        rows = processedLength(activeDs().pipeline, win_a.len->value());
-        cols = processedLength(activeDs().pipeline, win_b.len->value());
-    };
-    auto lagShape = [=, this](int64_t& len, std::vector<int32_t>& lags) {
-        len  = processedLength(activeDs().pipeline, win_a.len->value());
-        lags = bivariateLags(sp_lag_lo->value(), sp_lag_hi->value(), sp_lag_step->value());
-    };
-    auto updatePairs = [=, this]() {
-        const QLocale loc;
-        if (cmb_order->currentIndex() == 3) {
-            int64_t len = 0;
-            std::vector<int32_t> lags;
-            lagShape(len, lags);
-            const int64_t cells = len * static_cast<int64_t>(lags.size());
-            if (lags.empty()) {
-                lbl_pairs->setStyleSheet(themeErrorStyle());
-                lbl_pairs->setText("The offset range is empty.");
-            } else if (cells > kLagMaxCells) {
-                lbl_pairs->setStyleSheet(themeErrorStyle());
-                lbl_pairs->setText(QString("%1 samples × %2 offsets = %3 values after the pipeline — "
-                                           "too many (at most %4). Shorten the range or test fewer offsets.")
-                    .arg(loc.toString(static_cast<qlonglong>(len)), loc.toString(static_cast<qlonglong>(lags.size())),
-                         loc.toString(static_cast<qlonglong>(cells)),
-                         loc.toString(static_cast<qlonglong>(kLagMaxCells))));
-            } else {
-                lbl_pairs->setStyleSheet(QString());
-                lbl_pairs->setText(QString("%1 samples × %2 offsets = %3 pairs after the pipeline, ~%4 MB.")
-                    .arg(loc.toString(static_cast<qlonglong>(len)), loc.toString(static_cast<qlonglong>(lags.size())),
-                         loc.toString(static_cast<qlonglong>(cells)))
-                    .arg(estimateLagBytes(len, static_cast<int64_t>(lags.size()), lags.back(),
-                                          jobs_->plannedThreadBudget()) / (1024 * 1024)));
-            }
-            return;
-        }
-        int64_t rows = 0, cols = 0;
-        pairShape(rows, cols);
-        const int64_t pairs = rows * cols;
-        if (pairs > kBivariateMaxPairs) {
-            lbl_pairs->setStyleSheet(themeErrorStyle());
-            lbl_pairs->setText(QString("%1 × %2 = %3 pairs after the pipeline — too many "
-                                       "(at most %4). Shorten the windows or resample.")
-                .arg(loc.toString(static_cast<qlonglong>(rows)), loc.toString(static_cast<qlonglong>(cols)),
-                     loc.toString(static_cast<qlonglong>(pairs)),
-                     loc.toString(static_cast<qlonglong>(kBivariateMaxPairs))));
-        } else {
-            lbl_pairs->setStyleSheet(QString());
-            lbl_pairs->setText(QString("%1 × %2 = %3 pairs after the pipeline, ~%4 MB.")
-                .arg(loc.toString(static_cast<qlonglong>(rows)), loc.toString(static_cast<qlonglong>(cols)),
-                     loc.toString(static_cast<qlonglong>(pairs)))
-                .arg(estimateBivariateBytes(rows, cols, jobs_->plannedThreadBudget()) / (1024 * 1024)));
-        }
-    };
-    for (const PairWindow& w : {win_a, win_b}) {
-        connect(w.len, QOverload<int>::of(&QSpinBox::valueChanged), &cfg, updatePairs);
-        connect(w.src, QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, updatePairs);
-    }
-    for (QSpinBox* sp : {sp_lag_lo, sp_lag_hi, sp_lag_step})
-        connect(sp, QOverload<int>::of(&QSpinBox::valueChanged), &cfg, updatePairs);
-    updatePairs();
-    fl->addRow(grp_pairs);
-
-    // Multivariate distance correlation: one test per window — windows
-    // sliding over the sample range, or each selected pattern.
-    auto* grp_mv = new QGroupBox("Windows (multivariate)");
-    auto* fl_mv  = new QFormLayout(grp_mv);
-    auto* sp_mv_len  = mem.bind(new QSpinBox, "mv_len");
-    auto* sp_mv_step = mem.bind(new QSpinBox, "mv_step");
-    sp_mv_len->setRange(2, std::max(2, static_cast<int>(std::min<int64_t>(h.num_samples, INT_MAX))));
-    sp_mv_step->setRange(1, std::max(1, static_cast<int>(std::min<int64_t>(h.num_samples, INT_MAX))));
-    sp_mv_len->setValue(64);
-    sp_mv_step->setValue(64);
-    sp_mv_len->setToolTip("Raw samples per window. Keep windows short: leakage that only shows "
-                          "when samples are combined (masked shares) fades roughly as 1 / width "
-                          "here. Use a resampled pipeline (about one point per clock cycle) and "
-                          "windows of tens of points, or patterns around the operations.");
-    sp_mv_step->setToolTip("Raw samples from one window's start to the next (equal to the "
-                           "length: windows side by side).");
-    auto* chk_mv_unit = mem.bind(new QCheckBox("Scale each sample to unit variance"), "mv_unit");
-    chk_mv_unit->setChecked(true);
-    chk_mv_unit->setToolTip("Every sample counts equally in the distances between traces. "
-                            "Otherwise samples with a large spread (noise, big swings) drown out "
-                            "quiet ones that may carry the leak.");
-    auto* lbl_mv = new QLabel;
-    lbl_mv->setWordWrap(true);
-    fl_mv->addRow("Window:", widgetRow({sp_mv_len, new QLabel("step"), sp_mv_step}));
-    fl_mv->addRow(chk_mv_unit);
-    fl_mv->addRow(lbl_mv);
-    auto mvPatternMode = [=]() { return grp_pat && grp_pat->isEnabled() && grp_pat->isChecked(); };
-    auto updateMv = [=, this]() {
-        const bool pat = mvPatternMode();
-        sp_mv_len->setEnabled(!pat);
-        sp_mv_step->setEnabled(!pat);
-        const QLocale loc;
-        const int64_t n_traces = sp_count->value();
-        if (pat) {
-            lbl_mv->setStyleSheet(QString());
-            lbl_mv->setText("Each ticked pattern is one window, with its own shifts.");
-            return;
-        }
-        const int64_t start = sp_s_first->value();
-        const int64_t range = sp_s_count->value() == 0 ? h.num_samples - start
-                                                       : std::min<int64_t>(sp_s_count->value(), h.num_samples - start);
-        const int64_t len = sp_mv_len->value(), step = sp_mv_step->value();
-        const int64_t count = range >= len ? (range - len) / step + 1 : 0;
-        const int64_t plen = processedLength(activeDs().pipeline, len);
-        if (count == 0) {
-            lbl_mv->setStyleSheet(themeErrorStyle());
-            lbl_mv->setText("The sample range is shorter than one window.");
-        } else if (plen > maxDcorWindow(n_traces)) {
-            lbl_mv->setStyleSheet(themeErrorStyle());
-            lbl_mv->setText(QString("A window of %1 samples (after the pipeline) × %2 traces doesn't fit "
-                                    "in memory: at most %3 samples. Shorten it or resample.")
-                .arg(loc.toString(static_cast<qlonglong>(plen)), loc.toString(static_cast<qlonglong>(n_traces)),
-                     loc.toString(static_cast<qlonglong>(maxDcorWindow(n_traces)))));
-        } else {
-            lbl_mv->setStyleSheet(QString());
-            lbl_mv->setText(QString("%1 windows of %2 samples after the pipeline, ~%3 MB each.")
-                .arg(loc.toString(static_cast<qlonglong>(count)), loc.toString(static_cast<qlonglong>(plen)))
-                .arg(std::max<int64_t>(1, plen * n_traces * 4 / (1024 * 1024))));
-        }
-    };
-    for (QSpinBox* sp : {sp_mv_len, sp_mv_step, sp_s_first, sp_s_count, sp_count})
-        connect(sp, QOverload<int>::of(&QSpinBox::valueChanged), &cfg, updateMv);
-    fl->addRow(grp_mv);
-
-    // Live progress: intermediate t-curves while the job runs (ttest_run.h).
-    auto* grp_live = new QGroupBox("Live progress");
-    auto* fl_live  = new QFormLayout(grp_live);
-    auto* chk_live = mem.bind(new QCheckBox("Show intermediate results while it runs"), "live");
-    chk_live->setChecked(true);
-    chk_live->setToolTip("Opens the result tab immediately and redraws the t-curve as traces "
-                         "come in, with a max |t| vs traces-processed plot underneath. "
-                         "Pause, or stop early and keep the result so far.");
-    auto* sp_every = mem.bind(new QSpinBox, "live_every");
-    sp_every->setRange(50, 10000000);
-    sp_every->setSingleStep(500);
-    sp_every->setValue(std::clamp(n_total / 25, 100, 5000));
-    sp_every->setToolTip("Recompute the t-curve after this many traces. The display is "
-                         "also limited to a few updates per second.");
-    auto* chk_shuffle = mem.bind(new QCheckBox("Random trace order (recommended)"), "live_shuffle");
-    chk_shuffle->setChecked(true);
-    chk_shuffle->setToolTip("Process the traces in a fixed pseudo-random order. If the file "
-                            "stores one group first and then the other, file order would make "
-                            "early results lopsided or impossible to compute. The final result "
-                            "is the same either way.");
-    fl_live->addRow(chk_live);
-    fl_live->addRow("Update every (traces):", sp_every);
-    if (grp_pat) {
-        auto syncLive = [=](bool patterns_on) {
-            grp_live->setEnabled(!patterns_on);
-            grp_live->setToolTip(patterns_on ? "Live progress isn't available for pattern runs yet."
-                                             : QString());
-        };
-        connect(grp_pat, &QGroupBox::toggled, &cfg, syncLive);
-        syncLive(grp_pat->isChecked());
-    }
-    fl_live->addRow(chk_shuffle);
-    connect(chk_live, &QCheckBox::toggled, sp_every, &QWidget::setEnabled);
-    connect(chk_live, &QCheckBox::toggled, chk_shuffle, &QWidget::setEnabled);
-    fl->addRow(grp_live);
-
-    QCheckBox* chk_add_chain = nullptr;
-    if (onAddToChain) {
-        chk_add_chain = new QCheckBox("Add to Chain");
-        chk_add_chain->setChecked(true);
-        chk_add_chain->setToolTip("Also capture these exact parameters as a Run T-test step "
-                                  "in the chain being built.");
-        fl->addRow(chk_add_chain);
-    }
-
-    // Bivariate runs use the A × B windows instead of the sample range and
-    // patterns list, and have no live view or chain step (yet).
-    auto syncBivariate = [=, &cfg](int idx) {
-        const bool bi  = idx == 2 || idx == 3;
-        const bool lag = idx == 3;
-        const bool dc  = idx >= 4;          // distance correlation
-        grp_pairs->setVisible(bi);
-        grp_mv->setVisible(idx == 5);
-        grp_pairs->setTitle(lag ? "Sample pairs (t, t + Δ)" : "Sample pairs (A × B)");
-        grp_pairs->setToolTip(lag
-            ? "Every sample t of the window is paired with t + Δ for each offset Δ (read past "
-              "the end of the window where needed). Cost grows with length × offsets, so long "
-              "raw ranges work."
-            : "Every sample of A is paired with every sample of B, so keep the "
-              "windows short: a pattern on a resampled pipeline, or a few thousand "
-              "samples. A = B gives the symmetric map of all pairs inside one window.");
-        // A form row = its label + its field (QFormLayout::setRowVisible needs Qt 6.4).
-        auto showRow = [fl_pairs](QWidget* field, bool on) {
-            field->setVisible(on);
-            if (QWidget* l = fl_pairs->labelForField(field)) l->setVisible(on);
-        };
-        showRow(win_b.src->parentWidget(), !lag);
-        if (auto* l = qobject_cast<QLabel*>(fl_pairs->labelForField(win_a.src->parentWidget())))
-            l->setText(lag ? "Window:" : "Window A:");
-        showRow(row_lag, lag);
-        updatePairs();
-        if (grp_pat) grp_pat->setEnabled(!bi);
-        const bool pat_mode = grp_pat && grp_pat->isEnabled() && grp_pat->isChecked();
-        sp_s_first->setEnabled(!bi && !pat_mode);
-        sp_s_count->setEnabled(!bi && !pat_mode);
-        btn_draw->setEnabled(!bi && !pat_mode);
-        grp_align->setEnabled(!pat_mode);
-        grp_live->setEnabled(!bi && !dc && !pat_mode);
-        if (chk_add_chain) {
-            chk_add_chain->setEnabled(!bi && !dc);
-            chk_add_chain->setToolTip(bi || dc ? "This test can't be added to a chain yet." : QString());
-        }
-        updateMv();
-        cfg.adjustSize();
-    };
-    connect(cmb_order, QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, syncBivariate);
-    if (grp_pat)
-        connect(grp_pat, &QGroupBox::toggled, &cfg, [=]() { syncBivariate(cmb_order->currentIndex()); });
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run t-test");
-    fl->addRow(cfg_bb);
-    connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    mem.restore();
-    syncBivariate(cmb_order->currentIndex());
-    // Every bit: 1st order on the sample range, none of the other options.
-    if (picker) {
-        picker->clearScan();
-        auto syncScan = [=]() {
-            const bool scan = picker->scanAll();
-            if (scan) {
-                cmb_order->setCurrentIndex(0);
-                chk_sanity->setChecked(false);
-                if (grp_pat) grp_pat->setChecked(false);
-            }
-            syncBivariate(cmb_order->currentIndex());
-            cmb_order->setEnabled(!scan);
-            chk_sanity->setEnabled(!scan);
-            chk_abs->setEnabled(!scan);
-            if (grp_pat && scan) grp_pat->setEnabled(false);
-            if (scan) grp_live->setEnabled(false);
-            if (chk_add_chain && scan) {
-                chk_add_chain->setChecked(false);
-                chk_add_chain->setEnabled(false);
-            }
-        };
-        connect(picker->bitCombo(), QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, syncScan);
-        syncScan();
-    }
-    for (;;) {
-        // Shown non-modal, not exec(): GNOME attaches a modal dialog to its
-        // main window, so it can't be moved apart from it. Run goes back to
-        // the dialog's file below (returnToFile) if another tab took over.
-        const int res = execMovable(cfg);
-        if (res == QDialog::Accepted) break;
-        if (res != kDrawRange) return;
-        // Drawing: the main plot needs the mouse, so the dialog stays up
-        // non-modal until a range is dragged, the button is pressed again,
-        // or Run/Cancel is pressed, then goes back to being modal.
-        // The tab can be closed while drawing, taking its plot with it.
-        const QPointer<PlotWidget> pw = plotWidget();
-        drawing = true;
-        btn_draw->setText("Drawing… (drag on plot; click here to cancel)");
-        cfg.show();
-        pw->clearCropRanges();
-        pw->setCropAutoConfirm(true);
-        pw->setMode(InteractionMode::CropSelect);
-        QEventLoop loop;
-        int finished = -1;   // Run or Cancel pressed while drawing
-        connect(pw, &PlotWidget::cropRangesChanged, &loop, [&]() {
-            const auto& ranges = pw->cropRanges();
-            if (ranges.empty()) return;
-            const auto [a, b] = ranges.back();
-            sp_s_first->setValue(static_cast<int>(a));
-            sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
-            loop.quit();
-        });
-        connect(btn_draw, &QPushButton::clicked, &loop, &QEventLoop::quit);
-        connect(&cfg, &QDialog::finished, &loop, [&](int r) { finished = r; loop.quit(); });
-        connect(pw, &QObject::destroyed, &loop, &QEventLoop::quit);
-        loop.exec();
-        drawing = false;
-        btn_draw->setText("Draw on plot →");
-        if (pw) {
-            pw->setCropAutoConfirm(false);
-            if (pw->mode() == InteractionMode::CropSelect) pw->setMode(InteractionMode::Pan);
-        }
-        if (finished == QDialog::Accepted) break;
-        if (finished >= 0) return;
-    }
-    // The run reads the dialog's file through activeDs(): go back to it if a
-    // tab switch (or a job's result tab) took over meanwhile.
-    if (!returnToFile(run_file, this)) return;
-    mem.save();
-
-    int32_t first    = static_cast<int32_t>(sp_first->value());
-    int32_t count    = static_cast<int32_t>(sp_count->value());
-    const GroupBy group_by = have_ttest_param ? GroupBy(auto_byte_idx) : picker->groupBy();
-    const QString group_note = groupNote(h, group_by);
-
-    TTestOptions topt;
-    topt.order        = cmb_order->currentIndex() == 1 ? 2 : 1;
-    topt.integrate    = topt.order == 2 ? sp_win->value() : 1;
-    topt.sanity_split = chk_sanity->isChecked();
-    const bool show_first = topt.order == 2 && chk_first->isChecked();
-    // "Welch t-test", plus what kind of run it was.
-    const QString group_suffix = group_note.isEmpty() ? QString() : " · " + group_note;
-    const QString run_kind = QString("Welch t-test%1%2%3%4")
-        .arg(group_suffix)
-        .arg(topt.order == 2 ? QString(" 2nd order") : QString())
-        .arg(topt.order == 2 && topt.integrate > 1 ? QString(" (window %1)").arg(topt.integrate) : QString())
-        .arg(topt.sanity_split ? QString(" · SANITY SPLIT") : QString());
-    // After a result tab is built: the faded 1st-order curve, if wanted.
-    auto addFirstOrderOverlay = [this](const std::vector<float>& t1) {
-        if (t1.empty()) return;
-        QColor c = currentTheme().muted;
-        c.setAlpha(150);
-        plotWidget()->addTrace(std::make_shared<std::vector<float>>(t1), c, "1st order");
-    };
-
-    // ---- Every bit of a label: one pass over the traces, one window of results ----
-    if (picker && picker->scanAll()) {
-        const int32_t tile_idx = sp_tile ? sp_tile->value() : 0;
-        const std::vector<int32_t> all_shifts = chk_shifts->isChecked()
-            ? resolveAlignmentTile(activeDs(), tile_idx).shifts : std::vector<int32_t>{};
-        // Per trace of the run; traces the alignment doesn't cover are left out.
-        std::vector<int32_t> shifts;
-        if (!all_shifts.empty()) {
-            shifts.assign(static_cast<size_t>(count), kAlignDiscardShift);
-            const int64_t base = int64_t(first) - activeDs().align_first_trace;
-            for (int32_t i = 0; i < count; i++)
-                if (base + i >= 0 && base + i < static_cast<int64_t>(all_shifts.size()))
-                    shifts[static_cast<size_t>(i)] = all_shifts[static_cast<size_t>(base + i)];
-        }
-        const std::vector<int32_t> traces = cpaTraces(count, shifts);
-        const int64_t first_sample = sp_s_first->value();
-        const int64_t n_samples = sp_s_count->value();
-        const auto job_pipeline = clonePipeline(activeDs().pipeline);
-        const int64_t raw_ns = n_samples == 0 ? h.num_samples - first_sample
-                                              : std::min<int64_t>(n_samples, h.num_samples - first_sample);
-        const int32_t first_byte = picker->scanFirstByte(), n_bytes = picker->scanBytes();
-        const int64_t n_bits = int64_t(n_bytes) * 8;
-        const int64_t ns_out = processedLength(job_pipeline, raw_ns);
-        const int64_t base_bytes = estimateBitScanBytes(static_cast<int64_t>(traces.size()), n_bits, ns_out);
-        // The curves, the heatmap's copy of them and its display matrix.
-        const int64_t curve_bytes = 3 * n_bits * ns_out * 4;
-        const int64_t avail = memoryAvailableBytes();
-        const bool keep_curves = avail <= 0 || base_bytes + curve_bytes <= avail / 2;
-        if (!confirmMemory(this, base_bytes + (keep_curves ? curve_bytes : 0), "The t-test on every bit"))
-            return;
-        if (!keep_curves)
-            statusBar()->showMessage(QString("Every bit: the %1 curves would need %2, so only the table is kept.")
-                                         .arg(n_bits).arg(gigabytes(curve_bytes)), 15000);
-
-        const QString label = picker->scanLabel();
-        const QString fname = activeDs().display_name;
-        struct ScanOut { std::shared_ptr<BitScanResult> r = std::make_shared<BitScanResult>(); std::string err; };
-        auto out = std::make_shared<ScanOut>();
-        const std::shared_ptr<TrsFile> job_file = run_file;
-        jobs_->submit(QString("T-test on every bit of %1 — %2").arg(label.isEmpty() ? QString("byte %1").arg(first_byte) : label, fname),
-            [=](JobContext& ctx) {
-                return computeBitScan(job_file.get(), first, traces, first_sample, n_samples, shifts, job_pipeline,
-                                      first_byte, n_bytes, keep_curves, *out->r,
-                                      [&ctx](int64_t done, int64_t total) {
-                                          ctx.setProgress(done, total);
-                                          return !ctx.cancelled();
-                                      }, out->err);
-            },
-            [=](bool ok) {
-                if (!ok) {
-                    if (!out->err.empty() && out->err != "Cancelled.")
-                        QMessageBox::critical(this, "T-test failed", QString::fromStdString(out->err));
-                    return;
-                }
-                showBitScanResult(out->r, label, first_sample, fname);
-            });
-        return;
-    }
-
-    // ---- Distance correlation: any order, per sample (4) or per window (5) ----
-    if (cmb_order->currentIndex() >= 4) {
-        const bool per_window = cmb_order->currentIndex() == 5;
-        const int32_t tile_idx = sp_tile ? sp_tile->value() : 0;
-        const ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), tile_idx);
-        const bool use_shifts = chk_shifts->isChecked();
-        const bool pat_mode = mvPatternMode();
-        // Patterns read the whole trace with their own shifts; the sample
-        // range uses the last alignment's (one tile's bounds, when tiled).
-        const int64_t read_lo = !pat_mode && ds_tiled && use_shifts ? resolved.first_sample : 0;
-        const int64_t read_hi = !pat_mode && ds_tiled && use_shifts
-            ? resolved.first_sample + resolved.n_samples : h.num_samples;
-        std::vector<BivariateWindow> ranges;   // per sample: what to test; per window: the windows
-        if (pat_mode) {
-            for (int r = 0; r < lst_pat->count(); r++) {
-                if (lst_pat->item(r)->checkState() != Qt::Checked) continue;
-                const Pattern& p = activeDs().patterns[static_cast<size_t>(lst_pat->item(r)->data(Qt::UserRole).toInt())];
-                BivariateWindow w;
-                w.name      = QString::fromStdString(p.def.name);
-                w.raw_start = p.def.raw_start;
-                w.raw_len   = p.def.raw_end - p.def.raw_start;
-                w.shifts    = p.res.shifts;
-                w.shifts_first_trace = p.res.first_trace;
-                ranges.push_back(w);
-            }
-            if (ranges.empty()) {
-                QMessageBox::information(this, "T-test", "Tick at least one pattern.");
-                return;
-            }
-        } else {
-            BivariateWindow range;
-            range.name      = "range";
-            range.raw_start = sp_s_first->value();
-            range.raw_len   = sp_s_count->value() == 0
-                ? h.num_samples - range.raw_start
-                : std::min<int64_t>(sp_s_count->value(), h.num_samples - range.raw_start);
-            if (use_shifts) {
-                range.shifts = resolved.shifts;
-                range.shifts_first_trace = activeDs().align_first_trace;
-            }
-            if (!per_window) {
-                ranges.push_back(range);
-            } else {
-                const int64_t len = sp_mv_len->value(), step = sp_mv_step->value();
-                for (int64_t a = range.raw_start; a + len <= range.raw_start + range.raw_len; a += step) {
-                    BivariateWindow w = range;
-                    w.name      = QString::number(a);
-                    w.raw_start = a;
-                    w.raw_len   = len;
-                    ranges.push_back(w);
-                }
-                if (ranges.empty()) {
-                    QMessageBox::warning(this, "T-test", lbl_mv->text());
-                    return;
-                }
-            }
-        }
-        const int64_t step = sp_mv_step->value();
-        const bool standardize = chk_mv_unit->isChecked();
-        const bool sanity = chk_sanity->isChecked();
-        std::shared_ptr<TrsFile> job_file = activeDs().file;
-        std::vector<std::shared_ptr<ITransform>> job_pipeline;
-        for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-        const QString fname = activeDs().display_name + group_suffix;
-        struct DcOut {
-            std::vector<DcorCurveResult> curves;   // per sample: one per range
-            DcorWindowResult windows;              // per window
-            QString warn, err;
-        };
-        auto out = std::make_shared<DcOut>();
-
-        jobs_->submit(QString("Distance correlation%1 — %2").arg(per_window ? " (windows)" : "").arg(fname),
-            [=](JobContext& ctx) {
-                if (per_window)
-                    return computeWindowDcor(job_file.get(), job_pipeline, first, count, ranges, group_by,
-                                             read_lo, read_hi, sanity, standardize,
-                                             [&ctx](int64_t done, int64_t total) {
-                                                 ctx.setProgress(done, total);
-                                                 return !ctx.cancelled();
-                                             },
-                                             out->windows, out->warn, out->err);
-                out->curves.resize(ranges.size());
-                for (size_t k = 0; k < ranges.size(); k++) {
-                    QString warn;
-                    auto prog = [&](int64_t done, int64_t total) {
-                        ctx.setProgress(static_cast<int64_t>(k) * total + done,
-                                        static_cast<int64_t>(ranges.size()) * total);
-                        return !ctx.cancelled();
-                    };
-                    if (!computeDcorCurve(job_file.get(), job_pipeline, first, count, ranges[k], group_by,
-                                          read_lo, read_hi, sanity, prog, out->curves[k], warn, out->err)) {
-                        if (out->err != "Cancelled." && pat_mode)
-                            out->err = QString("Pattern \"%1\": %2").arg(ranges[k].name, out->err);
-                        return false;
-                    }
-                    if (!warn.isEmpty())
-                        out->warn += (out->warn.isEmpty() ? "" : "\n")
-                                   + (pat_mode ? ranges[k].name + ": " : QString()) + warn;
-                }
-                return true;
-            },
-            [=](bool ok) {
-                if (!ok) {
-                    if (!out->err.isEmpty() && out->err != "Cancelled.")
-                        QMessageBox::critical(this, "T-test failed", out->err);
-                    return;
-                }
-                if (!out->warn.isEmpty()) QMessageBox::warning(this, "T-test", out->warn);
-                const QString tag = sanity ? QString(" · SANITY SPLIT") : QString();
-                const QString z_label = "dcor z (≈ |t|)";
-                if (!per_window) {
-                    // One curve per range, side by side for patterns.
-                    std::vector<float> joined;
-                    std::vector<PlotWidget::PatternBand> bands;
-                    int64_t n0 = 0, n1 = 0;
-                    for (size_t k = 0; k < out->curves.size(); k++) {
-                        const auto& c = out->curves[k];
-                        const int64_t off = static_cast<int64_t>(joined.size());
-                        joined.insert(joined.end(), c.z.begin(), c.z.end());
-                        if (pat_mode)
-                            bands.push_back({off, static_cast<int64_t>(joined.size()), ranges[k].name,
-                                             themeTraceColor(static_cast<int>(k)), true});
-                        n0 = std::max(n0, c.n0);
-                        n1 = std::max(n1, c.n1);
-                    }
-                    const std::vector<double> df(joined.size(), 1e9);   // z is normal: no df
-                    buildTTestResultTab(nullptr, std::move(joined), n0, n1, count, true, &df, bands,
-                        QString("Distance correlation, any order%1 — %2%3 traces (G0:%4  G1:%5)")
-                            .arg(tag).arg(pat_mode ? QString("%1 patterns, ").arg(ranges.size()) : QString())
-                            .arg(count).arg(n0).arg(n1), z_label);
-                    plotWidget()->setAxisLabels(pat_mode ? "Patterns (joined, raw samples)" : "Sample Index", z_label);
-                    if (!pat_mode && keepsSamplePositions(job_pipeline))
-                        plotWidget()->setAxisMeta(fileSampleInterval(job_file->header()), ranges.front().raw_start);
-                    return;
-                }
-                // One value per window.
-                const DcorWindowResult& r = out->windows;
-                std::vector<PlotWidget::PatternBand> bands;
-                if (pat_mode)
-                    for (size_t k = 0; k < ranges.size(); k++)
-                        bands.push_back({static_cast<int64_t>(k), static_cast<int64_t>(k) + 1, ranges[k].name,
-                                         themeTraceColor(static_cast<int>(k)), true});
-                int64_t n0 = 0, n1 = 0;
-                for (size_t k = 0; k < r.z.size(); k++) { n0 = std::max(n0, r.n0[k]); n1 = std::max(n1, r.n1[k]); }
-                const std::vector<double> df(r.z.size(), 1e9);
-                buildTTestResultTab(nullptr, r.z, n0, n1, count, true, &df, bands,
-                    QString("Multivariate distance correlation%1 — %2 (G0:%3  G1:%4)")
-                        .arg(tag)
-                        .arg(pat_mode ? QString("%1 patterns").arg(ranges.size())
-                                      : QString("%1 windows of %2").arg(ranges.size()).arg(ranges.front().raw_len))
-                        .arg(n0).arg(n1), z_label);
-                PlotWidget* pw = plotWidget();
-                if (pat_mode) {
-                    pw->setAxisLabels("Pattern", z_label);
-                } else {
-                    pw->setXScale(static_cast<double>(step), static_cast<double>(ranges.front().raw_start));
-                    pw->setAxisLabels("Window start (raw sample)", z_label);
-                }
-                pw->resetView();
-                const auto best = std::max_element(r.z.begin(), r.z.end());
-                const size_t bi = static_cast<size_t>(best - r.z.begin());
-                statusBar()->showMessage(QString("Strongest window: %1 (z = %2, p ≈ %3, R*² = %4)")
-                    .arg(pat_mode ? ranges[bi].name : QString("samples %1–%2").arg(ranges[bi].raw_start)
-                                                          .arg(ranges[bi].raw_start + ranges[bi].raw_len - 1))
-                    .arg(static_cast<double>(*best), 0, 'f', 2)
-                    .arg(dcorPValue(*best), 0, 'g', 2)
-                    .arg(r.r2[bi], 0, 'g', 3), 20000);
-            });
-        return;
-    }
-
-    // ---- Bivariate run: every pair (a in A, b in B), or (t, t + Δ) ----
-    if (cmb_order->currentIndex() == 2 || cmb_order->currentIndex() == 3) {
-        const bool lag_mode = cmb_order->currentIndex() == 3;
-        int64_t bytes = 0;
-        std::vector<int32_t> lags;
-        if (lag_mode) {
-            int64_t len = 0;
-            lagShape(len, lags);
-            if (lags.empty() || len * static_cast<int64_t>(lags.size()) > kLagMaxCells) {
-                QMessageBox::warning(this, "T-test", lbl_pairs->text());
-                return;
-            }
-            bytes = estimateLagBytes(len, static_cast<int64_t>(lags.size()), lags.back(),
-                                     jobs_->plannedThreadBudget());
-        } else {
-            int64_t rows = 0, cols = 0;
-            pairShape(rows, cols);
-            if (rows * cols > kBivariateMaxPairs) {
-                QMessageBox::warning(this, "T-test", lbl_pairs->text());
-                return;
-            }
-            bytes = estimateBivariateBytes(rows, cols, jobs_->plannedThreadBudget());
-        }
-        if (!confirmMemory(this, bytes, "The bivariate t-test",
-                           "Shorter windows, fewer offsets or a Window Resample step in "
-                           "the pipeline need less."))
-            return;
-
-        const int32_t tile_idx = sp_tile ? sp_tile->value() : 0;
-        const ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), tile_idx);
-        auto makeWindow = [&](const PairWindow& w, const QString& tag) {
-            BivariateWindow bw;
-            const int pi = w.src->currentData().toInt();
-            if (pi >= 0) {
-                const Pattern& p = activeDs().patterns[static_cast<size_t>(pi)];
-                bw.name      = QString::fromStdString(p.def.name);
-                bw.raw_start = p.def.raw_start;
-                bw.raw_len   = p.def.raw_end - p.def.raw_start;
-                bw.shifts    = p.res.shifts;
-                bw.shifts_first_trace = p.res.first_trace;
-            } else {
-                bw.name      = tag;
-                bw.raw_start = w.start->value();
-                bw.raw_len   = std::min<int64_t>(w.len->value(), h.num_samples - bw.raw_start);
-                if (chk_shifts->isChecked()) {
-                    bw.shifts = resolved.shifts;
-                    bw.shifts_first_trace = activeDs().align_first_trace;
-                }
-            }
-            return bw;
-        };
-        const BivariateWindow wa = makeWindow(win_a, lag_mode ? "range" : "A");
-        const BivariateWindow wb = makeWindow(win_b, "B");
-        const int64_t read_lo = ds_tiled && chk_shifts->isChecked() ? resolved.first_sample : 0;
-        const int64_t read_hi = ds_tiled && chk_shifts->isChecked()
-            ? resolved.first_sample + resolved.n_samples : h.num_samples;
-
-        std::shared_ptr<TrsFile> job_file = activeDs().file;
-        std::vector<std::shared_ptr<ITransform>> job_pipeline;
-        for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-        const bool abs_value = chk_abs->isChecked();
-        const bool sanity    = chk_sanity->isChecked();
-        struct BiOut { BivariateResult r; QString warn, err; };
-        auto out = std::make_shared<BiOut>();
-        const QString fname = activeDs().display_name + group_suffix;
-
-        if (lag_mode) {
-            struct LagOut { LagResult r; QString warn, err; };
-            auto lout = std::make_shared<LagOut>();
-            jobs_->submit(QString("Bivariate t-test — %1, %2 offsets of %3").arg(wa.name).arg(lags.size()).arg(fname),
-                [=](JobContext& ctx) {
-                    auto prog = [&](int64_t done, int64_t total) {
-                        ctx.setProgress(done, total);
-                        return !ctx.cancelled();
-                    };
-                    return computeLagTTest(job_file.get(), job_pipeline, first, count, group_by,
-                                           wa, lags, read_lo, read_hi, sanity, abs_value, prog,
-                                           lout->r, lout->warn, lout->err);
-                },
-                [=](bool ok) {
-                    if (!ok) {
-                        if (!lout->err.isEmpty() && lout->err != "Cancelled.")
-                            QMessageBox::critical(this, "T-test failed", lout->err);
-                        return;
-                    }
-                    if (!lout->warn.isEmpty()) QMessageBox::warning(this, "T-test", lout->warn);
-                    showLagResult(lout->r, wa, job_pipeline, job_file, fname, count, abs_value, sanity);
-                });
-            return;
-        }
-
-        jobs_->submit(QString("Bivariate t-test — %1 × %2 of %3").arg(wa.name, wb.name, fname),
-            [=](JobContext& ctx) {
-                auto prog = [&](int64_t done, int64_t total) {
-                    ctx.setProgress(done, total);
-                    return !ctx.cancelled();
-                };
-                return computeBivariateTTest(job_file.get(), job_pipeline, first, count, group_by,
-                                             wa, wb, read_lo, read_hi, sanity, abs_value, prog,
-                                             out->r, out->warn, out->err);
-            },
-            [=](bool ok) {
-                if (!ok) {
-                    if (!out->err.isEmpty() && out->err != "Cancelled.")
-                        QMessageBox::critical(this, "T-test failed", out->err);
-                    return;
-                }
-                if (!out->warn.isEmpty()) QMessageBox::warning(this, "T-test", out->warn);
-                showBivariateResult(out->r, wa, wb, job_pipeline, fname, sanity);
-            });
-        return;
-    }
-
-    // ---- Pattern run: each selected pattern on the raw traces, own shifts ----
-    if (grp_pat && grp_pat->isChecked()) {
-        if (onAddToChain && chk_add_chain && chk_add_chain->isChecked()) {
-            ChainStep st;
-            st.kind               = ChainStep::Kind::RunTTest;
-            st.first_trace        = first;
-            st.trace_count        = count;
-            st.ttest_byte_idx     = group_by.byte;
-            st.ttest_bit_mask     = group_by.mask;
-            st.ttest_abs          = chk_abs->isChecked();
-            st.ttest_use_patterns = true;
-            st.ttest_order        = topt.order;
-            st.ttest_integrate    = topt.integrate;
-            st.ttest_sanity       = topt.sanity_split;
-            st.ttest_show_first   = chk_first->isChecked();
-            onAddToChain(st);
-        }
-        std::vector<Pattern> pats;
-        for (int r = 0; r < lst_pat->count(); r++)
-            if (lst_pat->item(r)->checkState() == Qt::Checked)
-                pats.push_back(activeDs().patterns[static_cast<size_t>(
-                    lst_pat->item(r)->data(Qt::UserRole).toInt())]);
-        if (pats.empty()) {
-            QMessageBox::information(this, "T-test", "Tick at least one pattern.");
-            return;
-        }
-        std::shared_ptr<TrsFile> job_file = activeDs().file;
-        std::vector<std::shared_ptr<ITransform>> job_pipeline;
-        for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-        int64_t longest = 0;
-        for (const auto& p : pats) longest = std::max(longest, p.def.raw_end - p.def.raw_start);
-        if (!confirmTTestMemory(this, job_pipeline, longest, jobs_->plannedThreadBudget(), topt.order))
-            return;
-        const bool abs_value = chk_abs->isChecked();
-
-        struct PatOut {
-            std::vector<std::shared_ptr<TTestAccumulator>> acc;
-            std::vector<std::vector<float>> t, t1;
-            std::vector<int64_t> n0, n1;
-            QStringList warn;
-            QString err;
-        };
-        auto out = std::make_shared<PatOut>();
-        out->acc.resize(pats.size()); out->t.resize(pats.size()); out->t1.resize(pats.size());
-        out->n0.resize(pats.size()); out->n1.resize(pats.size());
-        const int64_t ns = h.num_samples;
-        const QString fname = activeDs().display_name + group_suffix;
-
-        jobs_->submit(QString("T-test — %1 patterns of %2").arg(pats.size()).arg(fname),
-            [=](JobContext& ctx) {
-                for (size_t k = 0; k < pats.size(); k++) {
-                    const auto& p = pats[k];
-                    QString warn, err;
-                    auto prog = [&](int64_t done, int64_t total) {
-                        ctx.setProgress(static_cast<int64_t>(k) * total + done,
-                                        static_cast<int64_t>(pats.size()) * total);
-                        return !ctx.cancelled();
-                    };
-                    if (!computeTTest(job_file.get(), job_pipeline, first, count,
-                                      p.def.raw_start, p.def.raw_end - p.def.raw_start,
-                                      group_by, p.res.shifts, p.res.first_trace,
-                                      0, ns, abs_value, topt, prog,
-                                      out->acc[k], out->t[k], out->n0[k], out->n1[k],
-                                      warn, err, nullptr, show_first ? &out->t1[k] : nullptr)) {
-                        out->err = err == "Cancelled." ? err
-                                 : QString("Pattern \"%1\": %2").arg(QString::fromStdString(p.def.name), err);
-                        return false;
-                    }
-                    if (!warn.isEmpty())
-                        out->warn << QString("%1: %2").arg(QString::fromStdString(p.def.name), warn);
-                }
-                return true;
-            },
-            [=](bool ok) {
-                if (!ok) {
-                    if (!out->err.isEmpty() && out->err != "Cancelled.")
-                        QMessageBox::critical(this, "T-test failed", out->err);
-                    return;
-                }
-                if (!out->warn.isEmpty()) QMessageBox::warning(this, "T-test", out->warn.join('\n'));
-                showPatternTTestResult(pats, out->acc, std::move(out->t), out->t1, out->n0, out->n1,
-                                       count, abs_value, run_kind, show_first);
-            });
-        return;
-    }
-
-    // Trace/sample range are always whatever's in the spinboxes now — Apply
-    // last alignment shifts only controls whether shifts get looked up and
-    // applied, not the range itself, so it can be applied to a subset of the
-    // aligned traces instead of forcing the full aligned range.
-    const bool use_alignment = chk_shifts->isChecked();
-    const int32_t eff_first  = first;
-    const int32_t eff_count  = count;
-    const int64_t eff_first_sample = static_cast<int64_t>(sp_s_first->value());
-    const int64_t eff_n_samples    = static_cast<int64_t>(sp_s_count->value()); // 0 = all
-    const int32_t tile_idx = sp_tile ? sp_tile->value() : 0;
-    ResolvedAlignment resolved_tt = resolveAlignmentTile(activeDs(), tile_idx);
-    const std::vector<int32_t> use_shifts = use_alignment ? resolved_tt.shifts : std::vector<int32_t>{};
-    const int32_t shifts_first_trace = activeDs().align_first_trace;
-    // Valid raw-sample bounds for the shift-adjusted read — one tile's own
-    // bounds when tiled, the whole file otherwise (see computeTTest()).
-    const int64_t read_lo = ds_tiled ? resolved_tt.first_sample : 0;
-    const int64_t read_hi = ds_tiled ? resolved_tt.first_sample + resolved_tt.n_samples : h.num_samples;
-
-    const bool abs_value = chk_abs->isChecked();
-
-    if (onAddToChain && chk_add_chain->isChecked()) {
-        ChainStep s;
-        s.kind                = ChainStep::Kind::RunTTest;
-        s.first_trace          = first;
-        s.trace_count           = count;
-        s.use_last_alignment      = use_alignment;
-        s.ttest_first_sample        = eff_first_sample;
-        s.ttest_n_samples             = eff_n_samples;
-        s.ttest_byte_idx                = group_by.byte;
-        s.ttest_bit_mask                = group_by.mask;
-        s.ttest_abs                       = abs_value;
-        s.ttest_order                     = topt.order;
-        s.ttest_integrate                 = topt.integrate;
-        s.ttest_sanity                    = topt.sanity_split;
-        s.ttest_show_first                = chk_first->isChecked();
-        s.tile_idx                        = ds_tiled ? tile_idx : -1;
-        onAddToChain(s);
-    }
-
-    // Everything the run needs is captured now, on the GUI thread: the file
-    // by shared_ptr (so closing this tab mid-run can't unmap it) and the
-    // pipeline as clones (so editing it afterwards doesn't change what this
-    // run sees). Nothing inside the job may touch activeDs() — by the time
-    // it finishes the user may well be on a different tab.
-    std::shared_ptr<TrsFile> job_file = activeDs().file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-
-    const int64_t prompt_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
-    const bool want_live = chk_live->isChecked();
-    // Live snapshots are computed straight from the run's accumulator, so a
-    // live run needs no extra memory.
-    if (!confirmTTestMemory(this, job_pipeline, prompt_ns, jobs_->plannedThreadBudget(), topt.order))
-        return;
-
-    struct TTestOut {
-        std::shared_ptr<TTestAccumulator> acc;
-        std::vector<float> tstat, tstat1;   // tstat1: 1st-order curve of a 2nd-order run
-        int64_t n0 = 0, n1 = 0;
-        QString warn, err;
-    };
-    auto out = std::make_shared<TTestOut>();
-    const QString job_title = QString("T-test — %1 (%2 traces)")
-                                  .arg(activeDs().display_name).arg(eff_count);
-
-    std::shared_ptr<TTestLive>     live;
-    std::shared_ptr<LiveTTestView> view;
-    if (want_live) {
-        live = std::make_shared<TTestLive>();
-        live->snapshot_every = sp_every->value();
-        if (chk_shuffle->isChecked())
-            live->order = makeInterleavedOrder(eff_count, 0x7e57'5eedULL);
-        view = createLiveTTestTab(QString("Live %1 — %2").arg(run_kind, activeDs().display_name),
-                                  eff_count, abs_value, live);
-        // Worker thread → GUI: keep only the newest snapshot and post at
-        // most one redraw at a time, so a slow repaint drops intermediate
-        // snapshots instead of queueing them up.
-        std::weak_ptr<LiveTTestView> wv = view;
-        live->on_snapshot = [this, wv](std::shared_ptr<const LiveTTestSnapshot> snap) {
-            auto v = wv.lock();
-            if (!v) return;
-            {
-                std::lock_guard<std::mutex> lk(v->m);
-                v->pending = std::move(snap);
-                if (v->posted) return;
-                v->posted = true;
-            }
-            QMetaObject::invokeMethod(this, [this, wv]() {
-                auto v = wv.lock();
-                if (!v) return;
-                std::shared_ptr<const LiveTTestSnapshot> s;
-                {
-                    std::lock_guard<std::mutex> lk(v->m);
-                    s = std::move(v->pending);
-                    v->posted = false;
-                }
-                if (s) { v->last = s; applyLiveTTestSnapshot(*v, s); }
-            }, Qt::QueuedConnection);
-        };
-    }
-
-    const int job_id = jobs_->submit(job_title,
-        [=](JobContext& ctx) {
-            return computeTTest(job_file.get(), job_pipeline,
-                                eff_first, eff_count, eff_first_sample, eff_n_samples,
-                                group_by, use_shifts, shifts_first_trace,
-                                read_lo, read_hi, abs_value, topt,
-                                [&ctx](int64_t done, int64_t total) {
-                                    ctx.setProgress(done, total);
-                                    return !ctx.cancelled();
-                                },
-                                out->acc, out->tstat, out->n0, out->n1,
-                                out->warn, out->err, live.get(),
-                                show_first ? &out->tstat1 : nullptr);
-        },
-        [=](bool ok) {
-            if (view) finishLiveTTestView(*view, ok, ok ? QString() : out->err);
-            if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "T-test failed", out->err);
-                return;
-            }
-            // Stopping early is the user's own choice and already shown in
-            // the live tab — only pop up for the other warnings.
-            QStringList warn = out->warn.split('\n', Qt::SkipEmptyParts);
-            warn.erase(std::remove_if(warn.begin(), warn.end(),
-                [](const QString& l) { return l.startsWith("Stopped early"); }), warn.end());
-            if (!warn.isEmpty()) QMessageBox::warning(this, "T-test", warn.join('\n'));
-            const int32_t n_used = live ? static_cast<int32_t>(live->processed) : eff_count;
-            const QString title = (topt.order == 1 && !topt.sanity_split && group_note.isEmpty()) ? QString()
-                : QString("%1 — %2 traces (G0:%3  G1:%4)%5").arg(run_kind).arg(n_used)
-                      .arg(out->n0).arg(out->n1).arg(abs_value ? QString(" |t|") : QString());
-            buildTTestResultTab(out->acc, std::move(out->tstat), out->n0, out->n1,
-                                 n_used, abs_value, nullptr, {}, title);
-            if (show_first) addFirstOrderOverlay(out->tstat1);
-            if (keepsSamplePositions(job_pipeline))
-                plotWidget()->setAxisMeta(fileSampleInterval(job_file->header()), eff_first_sample);
-        });
-    if (view) view->job_id = job_id;
-}
-
-// ---------------------------------------------------------------------------
-// The full interactive t-test result view (threshold line, Calc TH, Style,
-// Export PDF/PNG/NPY/TRS, trim controls) built from an already-computed
-// result — the second half of showTTestDialog(), split out so the Chain
-// "Run T-test" step gets the exact same rich result tab as the menu action.
-// ---------------------------------------------------------------------------
-void MainWindow::buildTTestResultTab(const std::shared_ptr<TTestAccumulator>& acc_ptr,
-                                      std::vector<float> tstat, int64_t n0, int64_t n1,
-                                      int32_t eff_count, bool abs_value,
-                                      const std::vector<double>* df_override,
-                                      const std::vector<PlotWidget::PatternBand>& bands,
-                                      const QString& title_override,
-                                      const QString& value_label_override)
-{
-    auto tstat_ptr  = std::make_shared<std::vector<float>>(std::move(tstat));
-    auto current_ptr = std::make_shared<std::vector<float>>(*tstat_ptr);
-    auto df_orig    = std::make_shared<std::vector<double>>();
-    if (df_override) *df_orig = *df_override;
-    else             acc_ptr->computeWelchDf(*df_orig);
-    auto current_df = std::make_shared<std::vector<double>>(*df_orig);
-
-    const QString value_label = !value_label_override.isEmpty() ? value_label_override
-                              : abs_value ? "|t|-value" : "t-value";
-    QString tab_title = !title_override.isEmpty() ? title_override
-                      : QString("Welch t-test — %1 traces (G0:%2  G1:%3)%4")
-                            .arg(eff_count).arg(n0).arg(n1)
-                            .arg(abs_value ? QString(" |t|") : QString());
-    addResultTab(*current_ptr, tab_title, themeTraceColor(0), value_label);
-    PlotWidget* pw = plotWidget();
-    if (!bands.empty()) pw->setPatternBands(bands);
-    pw->setTraceFilled(0, true);
-    pw->setAxisLabels("Sample Index", value_label);
-    pw->setThresholds(true, 4.5, -4.5);
-    pw->resetView();
-
-    // Controls row
-    auto* lbl_groups = new QLabel(
-        QString("G0 <b>%1</b> · G1 <b>%2</b> traces")
-            .arg(QLocale().toString(static_cast<qlonglong>(n0)))
-            .arg(QLocale().toString(static_cast<qlonglong>(n1))));
-    lbl_groups->setTextFormat(Qt::RichText);
-
-    auto* lbl_thr  = new QLabel("Threshold ±:");
-    auto* spin_thr = new QDoubleSpinBox;
-    spin_thr->setRange(0.1, 1000.0);
-    spin_thr->setValue(4.5);
-    spin_thr->setDecimals(2);
-    spin_thr->setSingleStep(0.5);
-
-    auto* chk_onesided = new QCheckBox("One-sided (+)");
-    chk_onesided->setToolTip("Show only the positive threshold (use when signal is preprocessed with abs())");
-    connect(chk_onesided, &QCheckBox::toggled, pw, [pw, lbl_thr](bool on) {
-        pw->setThresholdOneSided(on);
-        lbl_thr->setText(on ? "Threshold +:" : "Threshold ±:");
-    });
-    // |t| is never negative, so the lower threshold half is meaningless —
-    // default to one-sided display when the result was rectified.
-    if (abs_value) chk_onesided->setChecked(true);
-
-    auto* btn_exp_trs = new QPushButton("Export TRS…");
-    auto* btn_exp_npy = new QPushButton("Export .npz…");
-
-    connect(spin_thr, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-            [pw](double v) { pw->setThresholds(true, v, -v); });
-
-    connect(btn_exp_trs, &QPushButton::clicked, pw, [this, current_ptr]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export t-test as TRS",
-                                                    MainWindow::recentDir("trs"), "TRS files (*.trs)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("trs", path);
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) { QMessageBox::critical(this, "Export failed", "Cannot create file."); return; }
-        int32_t ns = static_cast<int32_t>(current_ptr->size());
-        auto wle32 = [&](int32_t v) {
-            uint8_t b[4] = {uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};
-            std::fwrite(b, 1, 4, fp);
-        };
-        auto wtlv = [&](uint8_t tag, uint8_t len) { std::fputc(tag,fp); std::fputc(len,fp); };
-        wtlv(0x41, 4); wle32(1);
-        wtlv(0x42, 4); wle32(ns);
-        wtlv(0x43, 1); std::fputc(0x14, fp);
-        std::fputc(0x5F, fp); std::fputc(0x00, fp);
-        std::fwrite(current_ptr->data(), sizeof(float), static_cast<size_t>(ns), fp);
-        std::fclose(fp);
-        QMessageBox::information(this, "Export complete", "Saved: " + path);
-    });
-
-    connect(btn_exp_npy, &QPushButton::clicked, pw, [this, current_ptr, current_df]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export t-test as NumPy",
-                                                    MainWindow::recentDir("npy"), "NumPy archive (*.npz)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("npy", path);
-        std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
-        entries.push_back({"tstat.npy", buildNpy1DBytes("<f4", current_ptr->data(),
-                                                         static_cast<int64_t>(current_ptr->size()),
-                                                         sizeof(float))});
-        entries.push_back({"df.npy", buildNpy1DBytes("<f8", current_df->data(),
-                                                      static_cast<int64_t>(current_df->size()),
-                                                      sizeof(double))});
-        QString err;
-        if (!saveNpz(path, entries, err))
-            QMessageBox::critical(this, "Export failed", err);
-        else
-            QMessageBox::information(this, "Export complete", "Saved: " + path);
-    });
-
-    auto* btn_calc_th = new QPushButton("Calc TH…");
-    connect(btn_calc_th, &QPushButton::clicked, pw, [=]() {
-        auto* cd = new QDialog(pw);
-        cd->setAttribute(Qt::WA_DeleteOnClose);   // a new one per click
-        cd->setWindowTitle("Threshold Calculator");
-        cd->setWindowModality(Qt::WindowModal);
-        auto* fl = new QFormLayout(cd);
-
-        auto* sp_alpha = new QDoubleSpinBox;
-        sp_alpha->setRange(1e-6, 0.5); sp_alpha->setDecimals(6);
-        sp_alpha->setValue(0.001);      sp_alpha->setSingleStep(0.01);
-
-        int64_t n_L = static_cast<int64_t>(tstat_ptr->size());
-        auto* lbl_nL  = new QLabel(QString::number(n_L));
-        auto* lbl_nA  = new QLabel(QString::number(n0));
-        auto* lbl_nB  = new QLabel(QString::number(n1));
-
-        auto* lbl_ath = new QLabel;
-        auto* lbl_nu  = new QLabel;
-        auto* lbl_th  = new QLabel;
-        lbl_th->setTextFormat(Qt::RichText);
-
-        // Compute median Welch df from the accumulator (data-driven); a
-        // result without one (distance correlation) brings its own df.
-        std::vector<double> df_vec;
-        if (acc_ptr) acc_ptr->computeWelchDf(df_vec);
-        else         df_vec = *df_orig;
-        std::vector<double> df_sorted = df_vec;
-        std::sort(df_sorted.begin(), df_sorted.end());
-        double median_nu = df_sorted.empty()
-            ? static_cast<double>(n0 + n1 - 2)
-            : df_sorted[df_sorted.size() / 2];
-
-        auto recalc = [=]() {
-            double a    = sp_alpha->value();
-            double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-            double th   = invTCdf(1.0 - a_th / 2.0, median_nu);
-            lbl_ath->setText(QString::number(a_th, 'g', 4));
-            lbl_nu ->setText(QString::number(median_nu, 'f', 1));
-            lbl_th ->setText(QString("<b>%1</b>").arg(th, 0, 'f', 4));
-        };
-        connect(sp_alpha, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                cd, [=](double) { recalc(); });
-        recalc();
-
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close);
-        connect(bb->button(QDialogButtonBox::Apply), &QPushButton::clicked, cd, [=]() {
-            double a    = sp_alpha->value();
-            double a_th = 1.0 - std::pow(1.0 - a, 1.0 / static_cast<double>(n_L));
-            spin_thr->setValue(invTCdf(1.0 - a_th / 2.0, median_nu));
-        });
-        connect(bb, &QDialogButtonBox::rejected, cd, &QDialog::close);
-
-        fl->addRow("Significance level α:", sp_alpha);
-        fl->addRow("Trace length n_L:",      lbl_nL);
-        fl->addRow("Group A  n_A:",           lbl_nA);
-        fl->addRow("Group B  n_B:",           lbl_nB);
-        fl->addRow(new QLabel);
-        fl->addRow("Šidák α_TH:",              lbl_ath);
-        fl->addRow("Median Welch ν̂:",         lbl_nu);
-        fl->addRow("Threshold TH:",           lbl_th);
-        fl->addRow(bb);
-        cd->show();
-    });
-
-    // Style dialog button
-    auto* btn_style = new QPushButton("Style…");
-    connect(btn_style, &QPushButton::clicked, pw, [=]() {
-        auto* sd = new QDialog(pw);
-        sd->setAttribute(Qt::WA_DeleteOnClose);   // a new one per click
-        sd->setWindowTitle("Plot Style");
-        sd->setWindowModality(Qt::NonModal);
-        auto* fl2 = new QFormLayout(sd);
-
-        auto* le_title = new QLineEdit(pw->windowTitle());
-        le_title->setPlaceholderText("e.g. Welch t-test — AES-128 key byte 0");
-        connect(le_title, &QLineEdit::textChanged, sd, [pw](const QString& t) { pw->setTitle(t); });
-
-        auto* sp_width = new QDoubleSpinBox;
-        sp_width->setRange(0.5, 6.0); sp_width->setValue(1.5); sp_width->setSingleStep(0.5);
-        connect(sp_width, QOverload<double>::of(&QDoubleSpinBox::valueChanged), sd,
-                [pw](double v) { pw->setTraceWidth(static_cast<float>(v)); });
-
-        auto* btn_color = new QPushButton("Pick color…");
-        btn_color->setStyleSheet(QString("background:%1").arg(themeTraceColor(0).name()));
-        connect(btn_color, &QPushButton::clicked, sd, [=]() {
-            QColor c = QColorDialog::getColor(pw->palette().color(QPalette::Window), sd);
-            if (!c.isValid()) return;
-            pw->setTraceColor(0, c);
-            btn_color->setStyleSheet(QString("background:%1").arg(c.name()));
-        });
-
-        auto* btn_dark  = new QPushButton("Dark theme");
-        auto* btn_light = new QPushButton("Light theme");
-        connect(btn_dark,  &QPushButton::clicked, sd, [pw]() { pw->setTheme(PlotTheme::dark()); });
-        connect(btn_light, &QPushButton::clicked, sd, [pw]() { pw->setTheme(PlotTheme::light()); });
-
-        auto* bb2 = new QDialogButtonBox(QDialogButtonBox::Close);
-        connect(bb2, &QDialogButtonBox::rejected, sd, &QDialog::close);
-
-        fl2->addRow("Title:",      le_title);
-        fl2->addRow("Line width:", sp_width);
-        fl2->addRow("Trace color:", btn_color);
-        auto* theme_row = new QWidget; auto* trl = new QHBoxLayout(theme_row);
-        trl->setContentsMargins(0,0,0,0); trl->addWidget(btn_dark); trl->addWidget(btn_light);
-        fl2->addRow("Theme:", theme_row);
-        fl2->addRow(bb2);
-        sd->show();
-    });
-
-    // PDF / PNG export buttons
-    auto* btn_exp_pdf = new QPushButton("Export Figure…");
-    connect(btn_exp_pdf, &QPushButton::clicked, pw, [this, pw]() { showFigureExportDialog(pw, this); });
-    auto* btn_exp_png = new QPushButton("Copy Figure");
-    connect(btn_exp_png, &QPushButton::clicked, pw, [pw]() { copyFigureToClipboard(pw); });
-
-    auto* ctrl = new QWidget;
-    // Wraps onto extra rows instead of forcing the window wider than the
-    // screen once there are this many controls — see inc/flow_layout.h.
-    auto* ctrl_l = new FlowLayout(ctrl, /*margin=*/0, /*h_spacing=*/6, /*v_spacing=*/4);
-    ctrl_l->setContentsMargins(4, 2, 4, 2);
-
-    // One row: the analysis controls on the left, Style/Export on the right.
-    // Pan/Measure/Zoom/Reset/Amp come from the main toolbar (they act on
-    // the active tab), so only Cut — a mode the main toolbar lacks — lives
-    // here.
-    auto* btn_cut = new QPushButton("Cut");
-    btn_cut->setCheckable(true);
-    btn_cut->setToolTip("Drag across the plot to cut a region out of the exported result");
-    connect(btn_cut, &QPushButton::toggled, pw, [this, pw](bool on) {
-        if (on) {
-            // Clear the main toolbar's exclusive mode buttons while cutting.
-            mode_group_->setExclusive(false);
-            for (QAbstractButton* b : mode_group_->buttons()) b->setChecked(false);
-            mode_group_->setExclusive(true);
-            pw->setMode(InteractionMode::CropSelect);
-        } else if (pw->mode() == InteractionMode::CropSelect) {
-            resetInteractionModeToPan();
-        }
-    });
-    connect(mode_group_, &QButtonGroup::idClicked, btn_cut, [btn_cut]() {
-        QSignalBlocker block(btn_cut);
-        btn_cut->setChecked(false);
-    });
-
-    ctrl_l->addWidget(lbl_groups);
-    ctrl_l->addItem(new QSpacerItem(10, 1, QSizePolicy::Fixed, QSizePolicy::Minimum));
-    ctrl_l->addWidget(lbl_thr);
-    ctrl_l->addWidget(spin_thr);
-    ctrl_l->addWidget(chk_onesided);
-    ctrl_l->addWidget(btn_calc_th);
-    ctrl_l->addItem(new QSpacerItem(10, 1, QSizePolicy::Fixed, QSizePolicy::Minimum));
-    ctrl_l->addWidget(btn_cut);
-
-    // Trim: exclude samples at either end of the exported result. Lives in
-    // a small popup instead of its own toolbar row.
-    int64_t n_full_tt = static_cast<int64_t>(tstat_ptr->size());
-    auto* trim_row = new QWidget;
-    auto* trim_l   = new QFormLayout(trim_row);
-    trim_l->setContentsMargins(8, 6, 8, 6);
-    auto* sp_excl_start = new QSpinBox; sp_excl_start->setRange(0, static_cast<int>(n_full_tt / 2));
-    auto* sp_excl_end   = new QSpinBox; sp_excl_end->setRange(0, static_cast<int>(n_full_tt / 2));
-    sp_excl_start->setToolTip("Samples to exclude from the start");
-    sp_excl_end->setToolTip("Samples to exclude from the end");
-    auto* lbl_vis_tt = new QLabel; lbl_vis_tt->setTextFormat(Qt::RichText);
-
-    auto* lbl_vis_tt_short = new QLabel;
-    lbl_vis_tt_short->setTextFormat(Qt::RichText);
-    auto upd_lbl_tt = [=]() {
-        lbl_vis_tt->setText(QString("Exporting <b>%1</b> / %2 samples")
-            .arg(current_ptr->size()).arg(n_full_tt));
-        const bool trimmed = static_cast<int64_t>(current_ptr->size()) != n_full_tt;
-        lbl_vis_tt_short->setVisible(trimmed);
-        lbl_vis_tt_short->setText(QString("<b>%1</b> / %2 samples")
-            .arg(current_ptr->size()).arg(n_full_tt));
-    };
-    auto skip_tt = std::make_shared<bool>(false);
-    auto do_trim_tt = [=]() {
-        int ts = sp_excl_start->value(), te = sp_excl_end->value();
-        int64_t s = ts, e = std::max<int64_t>(ts + 1, n_full_tt - te);
-        *current_ptr = std::vector<float>(tstat_ptr->begin() + s, tstat_ptr->begin() + e);
-        auto ds = std::min(s, (int64_t)df_orig->size());
-        auto de = std::min(e, (int64_t)df_orig->size());
-        *current_df = std::vector<double>(df_orig->begin() + ds, df_orig->begin() + de);
-        *skip_tt = true; pw->clearCropRanges(); *skip_tt = false;
-        pw->replaceMemTrace(0, current_ptr);
-        pw->setPatternBands({});   // positions moved; pattern labels no longer line up
-        upd_lbl_tt();
-    };
-    connect(pw, &PlotWidget::cropRangesChanged, pw, [=]() {
-        if (*skip_tt) return;
-        const auto& cr = pw->cropRanges();
-        if (cr.empty()) return;
-        std::vector<std::pair<int64_t,int64_t>> cuts(cr.begin(), cr.end());
-        std::sort(cuts.begin(), cuts.end(),
-                  [](const auto& a, const auto& b){ return a.first > b.first; });
-        for (const auto& r : cuts) {
-            auto s = std::max<int64_t>(0, r.first);
-            auto e = std::min<int64_t>((int64_t)current_ptr->size(), r.second);
-            if (s < e) {
-                current_ptr->erase(current_ptr->begin() + s, current_ptr->begin() + e);
-                auto ds = std::min(s,  (int64_t)current_df->size());
-                auto de = std::min(e,  (int64_t)current_df->size());
-                if (ds < de) current_df->erase(current_df->begin() + ds, current_df->begin() + de);
-            }
-        }
-        *skip_tt = true; pw->clearCropRanges(); *skip_tt = false;
-        pw->replaceMemTrace(0, current_ptr);
-        pw->setPatternBands({});   // positions moved; pattern labels no longer line up
-        upd_lbl_tt();
-    });
-    connect(sp_excl_start, QOverload<int>::of(&QSpinBox::valueChanged), pw, [=](int){ do_trim_tt(); });
-    connect(sp_excl_end,   QOverload<int>::of(&QSpinBox::valueChanged), pw, [=](int){ do_trim_tt(); });
-    upd_lbl_tt();
-
-    trim_l->addRow("Exclude at start:", sp_excl_start);
-    trim_l->addRow("Exclude at end:",   sp_excl_end);
-    trim_l->addRow(lbl_vis_tt);
-
-    auto* btn_trim = new QToolButton;
-    btn_trim->setText("Trim");
-    btn_trim->setToolTip("Exclude samples at the start or end of the exported result");
-    btn_trim->setPopupMode(QToolButton::InstantPopup);
-    auto* trim_menu = new QMenu(btn_trim);
-    auto* trim_act  = new QWidgetAction(trim_menu);
-    trim_act->setDefaultWidget(trim_row);
-    trim_menu->addAction(trim_act);
-    btn_trim->setMenu(trim_menu);
-    ctrl_l->addWidget(btn_trim);
-    ctrl_l->addWidget(lbl_vis_tt_short);
-
-    // Right-hand side: one Style button and one Export menu.
-    ctrl_l->addWidget(btn_style);
-    ctrl_l->addWidget(makeMenuButton("Export", ctrl, {
-        {"Figure (PDF, SVG, PNG)…", btn_exp_pdf},
-        {"Copy figure",        btn_exp_png},
-        {"Curve as .npz…",     btn_exp_npy},
-        {"Curve as TRS…",      btn_exp_trs}}));
-
-    activeDs().extra_toolbar = ctrl;
-    updateViewLayout();
-}
-
-// ---------------------------------------------------------------------------
-// Crop & Merge
-// ---------------------------------------------------------------------------
-
-void MainWindow::onCropEdit() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Crop & Merge", "No file loaded.");
-        return;
-    }
-    // A non-modal dialog: by the time a button here is pressed another tab
-    // may be active. Its actions go back to this file first (returnToFile).
-    const std::shared_ptr<TrsFile> dlg_file = activeDs().file;
-
-    // Restore Pan mode when dialog is closed
-    InteractionMode prev_mode = plotWidget()->mode();
-
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle("Crop & Merge — Range Editor");
-    dlg->resize(500, 380);
-
-    // ---- widgets ----
-    auto* lbl_hint = new QLabel(
-        "Drag on the plot (in drag-select mode) or click "
-        "<b>Add current view</b> to add sample ranges.\n"
-        "Ranges are concatenated per trace on export, unless "
-        "<b>Export ranges separately</b> is checked below.");
-    lbl_hint->setTextFormat(Qt::RichText);
-    lbl_hint->setWordWrap(true);
-
-    auto* btn_drag = new QPushButton("Enable drag-select on plot");
-    btn_drag->setCheckable(true);
-    btn_drag->setToolTip("When enabled, drag on the plot to add ranges");
-
-    auto* list = new QListWidget;
-    list->setSelectionMode(QAbstractItemView::SingleSelection);
-
-    auto* lbl_total = new QLabel("Total: 0 samples across 0 ranges");
-
-    auto* btn_add_view = new QPushButton("Add current view");
-    auto* btn_remove   = new QPushButton("Remove selected");
-    auto* btn_clear    = new QPushButton("Clear all");
-    auto* btn_export   = new QPushButton("Export TRS…");
-    auto* btn_close    = new QPushButton("Close");
-
-    // Repeat generator: takes the selected list row (or the last range if
-    // none selected) as the base window and stamps out N-1 more same-width
-    // copies of it, `period` samples apart — for marking every occurrence of
-    // a repeating operation (e.g. AES rounds) once you've hand-picked one.
-    auto* grp_repeat  = new QGroupBox("Repeat selected range");
-    auto* fl_repeat   = new QFormLayout(grp_repeat);
-    auto* sp_rep_count  = new QSpinBox;
-    sp_rep_count->setRange(1, 100000);
-    sp_rep_count->setValue(1);
-    sp_rep_count->setToolTip("Total number of copies, including the base range.");
-    auto* sp_rep_period = new QSpinBox;
-    sp_rep_period->setRange(1, 2000000000);
-    sp_rep_period->setValue(1);
-    sp_rep_period->setToolTip("Samples between the start of each successive copy.");
-    auto* btn_apply_repeat = new QPushButton("Add repeats");
-    fl_repeat->addRow("Count:",           sp_rep_count);
-    fl_repeat->addRow("Period (samples):", sp_rep_period);
-    fl_repeat->addRow(btn_apply_repeat);
-
-    auto* chk_separate = new QCheckBox("Export ranges separately (one output trace per range, not merged)");
-    chk_separate->setToolTip(
-        "Off: each source trace's ranges are concatenated into one output trace (old behavior).\n"
-        "On: every range becomes its own output trace, so N traces × K ranges → N×K output traces.\n"
-        "Requires all ranges to be the same length.");
-
-    // ---- layout ----
-    auto* vl = new QVBoxLayout(dlg);
-    vl->addWidget(lbl_hint);
-    vl->addWidget(btn_drag);
-    vl->addWidget(list, 1);
-    vl->addWidget(lbl_total);
-    vl->addWidget(grp_repeat);
-    vl->addWidget(chk_separate);
-
-    auto* btns_l = new QHBoxLayout;
-    btns_l->addWidget(btn_add_view);
-    btns_l->addWidget(btn_remove);
-    btns_l->addWidget(btn_clear);
-    btns_l->addStretch();
-    btns_l->addWidget(btn_export);
-    btns_l->addWidget(btn_close);
-    vl->addLayout(btns_l);
-
-    // ---- helpers ----
-    auto rebuildList = [=]() {
-        list->clear();
-        const auto& ranges = plotWidget()->cropRanges();
-        int64_t total = 0;
-        for (int i = 0; i < static_cast<int>(ranges.size()); i++) {
-            int64_t len = ranges[i].second - ranges[i].first;
-            total += len;
-            list->addItem(
-                QString("#%1   %2 – %3   (%4 samples)")
-                    .arg(i + 1)
-                    .arg(ranges[i].first)
-                    .arg(ranges[i].second)
-                    .arg(len));
-        }
-        lbl_total->setText(
-            QString("Total: <b>%1</b> samples across <b>%2</b> range(s)")
-                .arg(total).arg(ranges.size()));
-        btn_export->setEnabled(!ranges.empty());
-    };
-    rebuildList();
-
-    // ---- connections ----
-    connect(plotWidget(), &PlotWidget::cropRangesChanged, dlg, rebuildList);
-
-    connect(btn_drag, &QPushButton::toggled, dlg, [this](bool on) {
-        plotWidget()->setMode(on ? InteractionMode::CropSelect : InteractionMode::Pan);
-    });
-
-    connect(btn_add_view, &QPushButton::clicked, dlg, [this]() {
-        plotWidget()->addCropRange(plotWidget()->viewStart(), plotWidget()->viewEnd());
-    });
-
-    connect(btn_remove, &QPushButton::clicked, dlg, [=]() {
-        int row = list->currentRow();
-        if (row >= 0) plotWidget()->removeCropRangeAt(row);
-    });
-
-    connect(btn_apply_repeat, &QPushButton::clicked, dlg, [this, dlg, list, sp_rep_count, sp_rep_period]() {
-        const auto& ranges = plotWidget()->cropRanges();
-        if (ranges.empty()) {
-            QMessageBox::information(dlg, "Repeat range", "Add a base range first (drag on the plot or click \"Add current view\").");
-            return;
-        }
-        // Base window: the selected row, or the last range if none is selected.
-        int base_idx = list->currentRow();
-        if (base_idx < 0) base_idx = static_cast<int>(ranges.size()) - 1;
-        auto [base_start, base_end] = ranges[base_idx];
-        int64_t width  = base_end - base_start;
-        if (width <= 0) return;
-        int64_t period = sp_rep_period->value();
-        int     count  = sp_rep_count->value();
-        int64_t total  = plotWidget()->totalSamples();
-        int     added = 0;
-        for (int i = 1; i < count; i++) {
-            int64_t s = base_start + static_cast<int64_t>(i) * period;
-            int64_t e = s + width;
-            if (e > total) break; // stop once a copy would run past the end of the trace
-            plotWidget()->addCropRange(s, e, /*is_repeat=*/true);
-            added++;
-        }
-        if (added < count - 1) {
-            QMessageBox::information(dlg, "Repeat range",
-                QString("Added %1 of %2 requested repeats; the rest would run past the end of the trace.")
-                    .arg(added).arg(count - 1));
-        }
-    });
-
-    connect(btn_clear, &QPushButton::clicked, dlg, [this]() {
-        plotWidget()->clearCropRanges();
-    });
-
-    connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
-
-    connect(dlg, &QDialog::finished, this, [this, prev_mode]() {
-        // Restore previous interaction mode and clear any pending rubber-band
-        plotWidget()->setMode(prev_mode);
-    });
-
-    // ---- export ----
-    connect(btn_export, &QPushButton::clicked, dlg, [this, dlg, chk_separate, dlg_file]() {
-        if (!returnToFile(dlg_file, dlg)) return;
-        const auto& ranges = plotWidget()->cropRanges();
-        if (ranges.empty()) return;
-
-        bool separate = chk_separate->isChecked();
-
-        // Separate mode needs one fixed sample count for every output trace,
-        // so every range must be the same width (TRS files have a single
-        // global NUMBER_SAMPLES for all traces).
-        int64_t range_width = ranges[0].second - ranges[0].first;
-        if (separate) {
-            for (const auto& r : ranges) {
-                if (r.second - r.first != range_width) {
-                    QMessageBox::warning(dlg, "Export failed",
-                        "\"Export ranges separately\" requires every range to be the same "
-                        "length. Use the repeat generator, or fix up ranges so their widths match.");
-                    return;
-                }
-            }
-        }
-
-        // Compute total samples per output trace
-        int64_t total_samples = 0;
-        for (const auto& r : ranges) total_samples += r.second - r.first;
-        if (total_samples <= 0) return;
-
-        // The file itself, held: the progress loop below runs the event loop,
-        // where the tab can be closed.
-        const std::shared_ptr<TrsFile> src = activeDs().file;
-        const TrsHeader& h = src->header();
-
-        QString path = QFileDialog::getSaveFileName(
-            dlg, "Export cropped TRS", MainWindow::recentDir("trs"), "TRS files (*.trs)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("trs", path);
-
-        int     n_src_traces = h.num_traces;
-        int64_t out_samples  = separate ? range_width : total_samples;
-        int     n_out_traces = separate
-            ? static_cast<int>(static_cast<int64_t>(n_src_traces) * static_cast<int64_t>(ranges.size()))
-            : n_src_traces;
-
-        QProgressDialog prog("Exporting traces…", "Cancel", 0, n_src_traces, dlg);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(400);
-
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) {
-            QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + path);
-            return;
-        }
-
-        // Header helpers
-        auto fputle16 = [&](int16_t v) {
-            uint8_t b[2] = { uint8_t(v & 0xFF), uint8_t((v >> 8) & 0xFF) };
-            std::fwrite(b, 1, 2, fp);
-        };
-        auto fputle32 = [&](int32_t v) {
-            uint8_t b[4] = {uint8_t(v),uint8_t(v>>8),uint8_t(v>>16),uint8_t(v>>24)};
-            std::fwrite(b, 1, 4, fp);
-        };
-        auto tlv = [&](uint8_t tag, uint8_t len) {
-            std::fputc(tag, fp); std::fputc(len, fp);
-        };
-
-        // Write TRS header
-        tlv(0x41, 4); fputle32(n_out_traces);                    // NUMBER_TRACES
-        tlv(0x42, 4); fputle32(static_cast<int32_t>(out_samples)); // NUMBER_SAMPLES
-        tlv(0x43, 1); std::fputc(0x14, fp);                     // float32
-        if (h.data_length > 0) {
-            tlv(0x44, 2); fputle16(h.data_length);              // DATA_LENGTH
-        }
-        std::fputc(0x5F, fp); std::fputc(0x00, fp);             // TRACE_BLOCK
-
-        constexpr int64_t CHUNK = 256 * 1024;
-        std::vector<float> buf(CHUNK);
-        bool cancelled = false;
-
-        // Writes samples [s, end) of source trace ti, zero-filling on a short read.
-        auto writeSampleRange = [&](int ti, int64_t s, int64_t end) {
-            while (s < end) {
-                int64_t chunk = std::min(CHUNK, end - s);
-                int64_t read  = src->readSamples(ti, s, chunk, buf.data());
-                if (read <= 0) {
-                    int64_t remain = end - s;
-                    std::fill(buf.begin(), buf.begin() + remain, 0.0f);
-                    std::fwrite(buf.data(), sizeof(float),
-                                static_cast<size_t>(remain), fp);
-                    break;
-                }
-                std::fwrite(buf.data(), sizeof(float),
-                            static_cast<size_t>(read), fp);
-                s += read;
-            }
-        };
-
-        for (int ti = 0; ti < n_src_traces && !cancelled; ti++) {
-            if (prog.wasCanceled()) { cancelled = true; break; }
-            prog.setLabelText(QString("Exporting trace %1 / %2…").arg(ti + 1).arg(n_src_traces));
-            prog.setValue(ti);
-            QApplication::processEvents();
-
-            std::vector<uint8_t> data;
-            if (h.data_length > 0) data = src->readData(ti);
-
-            if (separate) {
-                // One output trace per range: aux data (if any) is repeated
-                // for each range copy, since every output trace needs its own.
-                for (const auto& r : ranges) {
-                    if (h.data_length > 0) std::fwrite(data.data(), 1, data.size(), fp);
-                    writeSampleRange(ti, r.first, r.second);
-                }
-            } else {
-                // Concatenate each range into one output trace.
-                if (h.data_length > 0) std::fwrite(data.data(), 1, data.size(), fp);
-                for (const auto& r : ranges) writeSampleRange(ti, r.first, r.second);
-            }
-        }
-
-        prog.setValue(n_src_traces);
-        std::fclose(fp);
-
-        if (cancelled) {
-            QFile::remove(path);
-            QMessageBox::information(dlg, "Cancelled", "Export was cancelled.");
-        } else if (separate) {
-            QMessageBox::information(dlg, "Export complete",
-                QString("Saved %1 trace(s) (%2 source × %3 ranges), %4 samples each, to:\n%5")
-                    .arg(n_out_traces).arg(n_src_traces).arg(ranges.size()).arg(out_samples).arg(path));
-        } else {
-            QMessageBox::information(dlg, "Export complete",
-                QString("Saved %1 trace(s) with %2 samples each to:\n%3")
-                    .arg(n_out_traces).arg(out_samples).arg(path));
-        }
-    });
-
-    dlg->show();
-}
-
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Cross-Correlation SCA
-// ---------------------------------------------------------------------------
-
-void MainWindow::onRunXCorr() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Cross-Correlation", "No file loaded.");
-        return;
-    }
-    // A non-modal dialog: by the time a button here is pressed another tab
-    // may be active. Its actions go back to this file first (returnToFile).
-    const std::shared_ptr<TrsFile> dlg_file = activeDs().file;
-    const TrsHeader& h = activeDs().file->header();
-    int n_total   = h.num_traces;
-    int n_samples = h.num_samples;
-
-    // Reference/template window pickers below are pipeline-processed sample
-    // units, same rationale and conversion helpers as onAlignTraces() — see
-    // the comment there. Only the small "match this pattern" windows
-    // (Two-Window's reference, Template Match's template) get this
-    // treatment; the general "Samples" range shared by every method (matrix
-    // size, search region) stays raw since it isn't a search/template window.
-    const int64_t proc_total_xcorr = processedCountForRaw(activeDs().pipeline, h.num_samples);
-
-    struct TemplateSpec { int32_t trace; int64_t first; int64_t len; };
-    // Heap-allocated (like draw_target below): cfg is non-modal, so onRunXCorr()
-    // returns immediately and every lambda below must keep this alive by holding
-    // a copy of the shared_ptr rather than a reference to a local that's gone.
-    auto template_list = std::make_shared<QVector<TemplateSpec>>();
-
-    // ---- Config dialog ----
-    // Non-modal (show(), not exec()): QDialog::setVisible(false) tears down an
-    // exec() event loop as soon as it's hidden, which made the old hide()-while-
-    // drawing trick close this dialog outright instead of just stepping aside.
-    // Non-modal avoids that entirely — the main plot is always interactive.
-    // Deleted by hand, not WA_DeleteOnClose: an accepted run is queued and needs it.
-    auto* cfg = new QDialog(this);
-    cfg->setWindowTitle("Cross-Correlation — configuration");
-    auto* vl_cfg = new QVBoxLayout(cfg);
-
-    // Trace range
-    auto* grp_traces = new QGroupBox("Traces");
-    auto* fl_traces  = new QFormLayout(grp_traces);
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(1, n_total); sp_count->setValue(n_total);
-    fl_traces->addRow("First trace:", sp_first);
-    fl_traces->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl_traces, sp_first, sp_count, n_total);
-
-    // Sample range
-    auto* grp_samples = new QGroupBox("Samples");
-    auto* fl_samples  = new QFormLayout(grp_samples);
-    auto* sp_s_first  = new QSpinBox; sp_s_first->setRange(0, std::max(0, n_samples - 1)); sp_s_first->setValue(0);
-    auto* sp_s_count  = new QSpinBox; sp_s_count->setRange(0, n_samples); sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-    fl_samples->addRow("First sample:", sp_s_first);
-    fl_samples->addRow("Count (0=all):", sp_s_count);
-
-    // Stride / downsampling
-    auto* grp_ds   = new QGroupBox("Downsampling");
-    auto* fl_ds    = new QFormLayout(grp_ds);
-    auto* sp_stride = new QSpinBox; sp_stride->setRange(1, 10000); sp_stride->setValue(1);
-    sp_stride->setToolTip("Take every Nth sample; M = ceil(num_samples / stride).\n"
-                          "Increase to reduce memory and computation time.");
-    auto* lbl_M    = new QLabel;
-    auto* lbl_mem  = new QLabel;
-    fl_ds->addRow("Stride:", sp_stride);
-    fl_ds->addRow("Output M (samples):", lbl_M);
-    fl_ds->addRow("Matrix memory:", lbl_mem);
-
-    // Method
-    auto* grp_method  = new QGroupBox("Method");
-    auto* vl_method   = new QVBoxLayout(grp_method);
-    auto* rb_baseline = new QRadioButton("Baseline  (direct M×M outer products)");
-    auto* rb_dual     = new QRadioButton("Dual Matrix  (via n×n Gram eigendecomposition)");
-    auto* rb_mp       = new QRadioButton("MP-Cleaned  (Marchenko-Pastur denoising)");
-    rb_baseline->setChecked(true);
-    auto* lbl_dual_warn = new QLabel(
-        "<small><i>Dual / MP methods use Eigen SelfAdjointEigenSolver + OpenMP.\n"
-        "Memory limit: ~4 GB. Practical limit: n ≤ 5000 for reasonable speed.</i></small>");
-    lbl_dual_warn->setTextFormat(Qt::RichText);
-    lbl_dual_warn->setWordWrap(true);
-    lbl_dual_warn->setEnabled(false);
-    auto* rb_twowin   = new QRadioButton("Two-Window Template Match  (search × ref rectangular C)");
-    auto* rb_template = new QRadioButton("Template Match  (fixed template, sliding NCC per trace)");
-    // MP threshold scale (only shown for MP-Cleaned)
-    auto* mp_scale_row   = new QWidget;
-    auto* mp_scale_hl    = new QHBoxLayout(mp_scale_row);
-    mp_scale_hl->setContentsMargins(20, 0, 0, 0);
-    auto* mp_scale_lbl   = new QLabel("Threshold scale (×λ+):");
-    auto* sp_mp_scale    = new QDoubleSpinBox;
-    sp_mp_scale->setRange(1.0, 10.0);
-    sp_mp_scale->setSingleStep(0.1);
-    sp_mp_scale->setDecimals(2);
-    sp_mp_scale->setValue(1.0);
-    sp_mp_scale->setToolTip("Multiply λ+ by this factor before thresholding.\n"
-                            "1.0 = standard MP cutoff.\n"
-                            ">1.0 = keep only stronger signal components (more denoising).");
-    mp_scale_hl->addWidget(mp_scale_lbl);
-    mp_scale_hl->addWidget(sp_mp_scale);
-    mp_scale_row->setVisible(false);
-
-    vl_method->addWidget(rb_baseline);
-    vl_method->addWidget(rb_dual);
-    vl_method->addWidget(rb_mp);
-    vl_method->addWidget(mp_scale_row);
-    vl_method->addWidget(rb_twowin);
-    vl_method->addWidget(rb_template);
-    vl_method->addWidget(lbl_dual_warn);
-
-    connect(rb_mp,   &QRadioButton::toggled, mp_scale_row, &QWidget::setVisible);
-    connect(rb_dual, &QRadioButton::toggled, lbl_dual_warn, &QLabel::setEnabled);
-    connect(rb_mp,   &QRadioButton::toggled, [lbl_dual_warn, rb_dual, rb_mp]() {
-        lbl_dual_warn->setEnabled(rb_dual->isChecked() || rb_mp->isChecked());
-    });
-
-    // Alignment group. Tiled alignment isn't supported here yet
-    // (align_shifts.size() would be num_traces*n_tiles, fed straight into
-    // the compute loop below as a trace count) — treated the same as "no
-    // alignment" so the checkbox stays off and disabled, with its own
-    // explanatory tooltip.
-    const bool has_alignment_xcorr   = (activeDs().align_n_samples > 0) && (activeDs().align_tile_size <= 0);
-    const bool tiled_alignment_xcorr = (activeDs().align_n_samples > 0) && (activeDs().align_tile_size > 0);
-    const int  n_align_discarded_xcorr = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    auto* grp_align_xcorr  = new QGroupBox("Alignment");
-    auto* fl_align_xcorr   = new QFormLayout(grp_align_xcorr);
-    auto* chk_shifts_xcorr = new QCheckBox("Apply last alignment shifts");
-    chk_shifts_xcorr->setChecked(has_alignment_xcorr);
-    chk_shifts_xcorr->setEnabled(has_alignment_xcorr);
-    chk_shifts_xcorr->setToolTip(tiled_alignment_xcorr
-        ? "The last alignment run used tiling — Cross-Correlation doesn't support tiled alignment yet."
-        : has_alignment_xcorr
-              ? QString("Use shifts from the last alignment run (%1 traces, first_sample=%2, n_samples=%3)."
-                         "%4")
-                    .arg(activeDs().align_shifts.size()).arg(activeDs().align_first_sample).arg(activeDs().align_n_samples)
-                    .arg(n_align_discarded_xcorr > 0
-                             ? QString(" %1 of those are marked discarded and will be skipped.").arg(n_align_discarded_xcorr)
-                             : QString())
-              : "No alignment has been applied to the main view yet.");
-    fl_align_xcorr->addRow(chk_shifts_xcorr);
-    // NOTE: [=] (not [&]) throughout this dialog — cfg is non-modal, so
-    // onRunXCorr() returns as soon as cfg->show() runs, and these lambdas keep
-    // firing long after that. Capturing locals by reference would dangle.
-    auto applyAlignmentToSpinboxesXCorr = [=](bool on) {
-        if (on) {
-            sp_first->setValue(activeDs().align_first_trace);
-            sp_count->setValue(static_cast<int>(activeDs().align_shifts.size()));
-            sp_s_first->setValue(static_cast<int>(activeDs().align_first_sample));
-            sp_s_count->setValue(static_cast<int>(activeDs().align_n_samples));
-        }
-        sp_first->setEnabled(!on);
-        sp_count->setEnabled(!on);
-        sp_s_first->setEnabled(!on);
-        sp_s_count->setEnabled(!on);
-    };
-    connect(chk_shifts_xcorr, &QCheckBox::toggled, cfg, [=](bool on){ applyAlignmentToSpinboxesXCorr(on); });
-    if (has_alignment_xcorr) applyAlignmentToSpinboxesXCorr(true);
-
-    // Reference window (Two-Window mode only)
-    auto* grp_ref   = new QGroupBox("Reference Window (Two-Window mode)");
-    auto* fl_ref    = new QFormLayout(grp_ref);
-    auto* sp_r_first = new QSpinBox;
-    sp_r_first->setRange(0, static_cast<int>(std::max<int64_t>(0, proc_total_xcorr - 1)));
-    sp_r_first->setValue(0);
-    sp_r_first->setToolTip("Pipeline-processed sample index.");
-    auto* sp_r_count = new QSpinBox;
-    sp_r_count->setRange(1, static_cast<int>(std::max<int64_t>(1, proc_total_xcorr)));
-    sp_r_count->setValue(static_cast<int>(std::min<int64_t>(512, proc_total_xcorr)));
-    sp_r_count->setToolTip("Length in pipeline-processed samples.");
-    fl_ref->addRow("Ref first sample (pipeline samples):", sp_r_first);
-    fl_ref->addRow("Ref count (pipeline samples):",        sp_r_count);
-    grp_ref->setVisible(false);
-    connect(rb_twowin, &QRadioButton::toggled, grp_ref, &QWidget::setVisible);
-
-    // Template region(s) (Template Match mode only): step 1 — pick one or more templates.
-    // Each entry queued in the list below is matched independently; a separate
-    // result window opens for every template once the run completes.
-    auto* grp_tmpl   = new QGroupBox("1 · Templates  (Template Match mode)");
-    auto* vl_tmpl    = new QVBoxLayout(grp_tmpl);
-    auto* fl_tmpl    = new QFormLayout;
-    vl_tmpl->addLayout(fl_tmpl);
-    auto* sp_tmpl_trace = new QSpinBox;
-    sp_tmpl_trace->setRange(0, std::max(0, n_total - 1));
-    sp_tmpl_trace->setValue(spin_first_->value());
-    sp_tmpl_trace->setToolTip("Absolute trace index the template pattern is extracted from.");
-    auto* sp_tmpl_first = new QSpinBox;
-    sp_tmpl_first->setRange(0, static_cast<int>(std::max<int64_t>(0, proc_total_xcorr - 1)));
-    sp_tmpl_first->setValue(0);
-    sp_tmpl_first->setToolTip("Pipeline-processed sample index.");
-    auto* sp_tmpl_len   = new QSpinBox;
-    sp_tmpl_len->setRange(2, static_cast<int>(std::max<int64_t>(2, proc_total_xcorr)));
-    sp_tmpl_len->setValue(static_cast<int>(std::min<int64_t>(512, proc_total_xcorr)));
-    sp_tmpl_len->setToolTip("Length in pipeline-processed samples.");
-
-    // Seed from first crop range if one exists (crop ranges are always raw —
-    // the plot's own coordinate system — so convert to processed here).
-    if (!plotWidget()->cropRanges().empty()) {
-        auto [cs, ce] = plotWidget()->cropRanges()[0];
-        int64_t pcs = processedCountForRaw(activeDs().pipeline, cs);
-        int64_t pce = processedCountForRaw(activeDs().pipeline, ce);
-        sp_tmpl_first->setValue(static_cast<int>(pcs));
-        sp_tmpl_len->setValue(static_cast<int>(std::max<int64_t>(2, pce - pcs)));
-    }
-
-    auto* btn_draw_tmpl = new QPushButton("Draw on plot →");
-    btn_draw_tmpl->setToolTip("Switch the main plot to crop-select mode.\n"
-                              "Drag to mark the template region, press Enter to confirm\n"
-                              "(Escape cancels), then this dialog comes back.");
-
-    auto* tmpl_region_row = new QWidget;
-    auto* tmpl_region_hl  = new QHBoxLayout(tmpl_region_row);
-    tmpl_region_hl->setContentsMargins(0, 0, 0, 0);
-    tmpl_region_hl->addWidget(new QLabel("First:"));
-    tmpl_region_hl->addWidget(sp_tmpl_first);
-    tmpl_region_hl->addWidget(new QLabel("Length:"));
-    tmpl_region_hl->addWidget(sp_tmpl_len);
-    tmpl_region_hl->addWidget(btn_draw_tmpl);
-    tmpl_region_hl->addStretch();
-
-    fl_tmpl->addRow("Template trace:",  sp_tmpl_trace);
-    fl_tmpl->addRow("Template region (pipeline samples):", tmpl_region_row);
-
-    // Queued templates — each drawn region is appended here automatically;
-    // "Add to list" lets you queue the current spin-box values without drawing.
-    auto* lw_templates = new QListWidget;
-    lw_templates->setToolTip("Each entry here is matched independently against the search\n"
-                             "region — one result window opens per template.\n"
-                             "Empty list = run once, using the values above.");
-    auto* hl_tmpl_btns    = new QHBoxLayout;
-    auto* btn_tmpl_add    = new QPushButton("Add to list");
-    auto* btn_tmpl_remove = new QPushButton("Remove");
-    btn_tmpl_remove->setEnabled(false);
-    hl_tmpl_btns->addWidget(btn_tmpl_add);
-    hl_tmpl_btns->addWidget(btn_tmpl_remove);
-    hl_tmpl_btns->addStretch();
-    vl_tmpl->addWidget(lw_templates);
-    vl_tmpl->addLayout(hl_tmpl_btns);
-
-    auto tmplSummary = [](const TemplateSpec& s) {
-        return QString("Trace %1   [%2, %3)   len %4")
-            .arg(s.trace).arg(s.first).arg(s.first + s.len).arg(s.len);
-    };
-    auto addTemplateToList = [=](const TemplateSpec& spec) {
-        template_list->push_back(spec);
-        new QListWidgetItem(tmplSummary(spec), lw_templates);
-    };
-
-    connect(lw_templates, &QListWidget::currentRowChanged, cfg, [=](int row) {
-        btn_tmpl_remove->setEnabled(row >= 0);
-    });
-    connect(btn_tmpl_add, &QPushButton::clicked, cfg, [=]() {
-        // sp_tmpl_first/sp_tmpl_len are pipeline-processed; TemplateSpec (and
-        // everything that consumes it) expects raw sample positions/counts.
-        const auto& pl = activeDs().pipeline;
-        int64_t proc_first = static_cast<int64_t>(sp_tmpl_first->value());
-        int64_t proc_end    = proc_first + static_cast<int64_t>(sp_tmpl_len->value());
-        int64_t raw_first  = rawStartForProcessedIndex(pl, proc_first, h.num_samples);
-        int64_t raw_end     = rawCountForProcessedCount(pl, proc_end,   h.num_samples);
-        addTemplateToList({ static_cast<int32_t>(sp_tmpl_trace->value()),
-                            raw_first, std::max<int64_t>(1, raw_end - raw_first) });
-    });
-    connect(btn_tmpl_remove, &QPushButton::clicked, cfg, [=]() {
-        int row = lw_templates->currentRow();
-        if (row < 0) return;
-        template_list->remove(row);
-        delete lw_templates->takeItem(row);
-    });
-
-    grp_tmpl->setVisible(false);
-    connect(rb_template, &QRadioButton::toggled, grp_tmpl, &QWidget::setVisible);
-
-    // Search region draw button, appended next to the existing "Samples" group
-    // (used as the search window in Template Match mode).
-    auto* btn_draw_search = new QPushButton("Draw on plot →");
-    btn_draw_search->setToolTip("Switch the main plot to crop-select mode.\n"
-                                "Drag to mark the search region, press Enter to confirm\n"
-                                "(Escape cancels), then this dialog comes back.");
-    btn_draw_search->setVisible(false);
-    fl_samples->addRow("", btn_draw_search);
-    connect(rb_template, &QRadioButton::toggled, btn_draw_search, &QWidget::setVisible);
-    connect(rb_template, &QRadioButton::toggled, cfg, [=](bool on) {
-        grp_samples->setTitle(on ? "2 · Search Region" : "Samples");
-    });
-
-    // ── Interactive drag-select wiring, shared between the two drawable
-    //    regions (template / search) — only one can be "active" at a time.
-    enum class DrawTarget { None, Template, Search };
-    auto draw_target = std::make_shared<DrawTarget>(DrawTarget::None);
-
-    // cfg is non-modal (show(), not exec()), so the main plot stays interactive
-    // the whole time — no need to hide/show this dialog to "step out of the way".
-    auto startDraw = [=](DrawTarget target) {
-        *draw_target = target;
-        plotWidget()->clearCropRanges();
-        plotWidget()->setMode(InteractionMode::CropSelect);
-        btn_draw_tmpl->setText("Drag, then Enter…");
-        btn_draw_search->setText("Drag, then Enter…");
-        btn_draw_tmpl->setEnabled(false);
-        btn_draw_search->setEnabled(false);
-    };
-    connect(btn_draw_tmpl,   &QPushButton::clicked, cfg, [=]() { startDraw(DrawTarget::Template); });
-    connect(btn_draw_search, &QPushButton::clicked, cfg, [=]() { startDraw(DrawTarget::Search); });
-
-    auto* crop_guard = new QObject(cfg);
-    connect(plotWidget(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = plotWidget()->cropRanges();
-        if (ranges.empty() || *draw_target == DrawTarget::None) return;
-        auto [s, e] = ranges.back();
-        if (*draw_target == DrawTarget::Template) {
-            sp_tmpl_first->setValue(static_cast<int>(s));
-            sp_tmpl_len->setValue(static_cast<int>(std::max<int64_t>(2, e - s)));
-            // Each confirmed drag queues its own template — draw again for another.
-            addTemplateToList({ static_cast<int32_t>(sp_tmpl_trace->value()),
-                                s, std::max<int64_t>(2, e - s) });
-        } else {
-            sp_s_first->setValue(static_cast<int>(s));
-            sp_s_count->setValue(static_cast<int>(std::max<int64_t>(2, e - s)));
-        }
-        *draw_target = DrawTarget::None;
-        plotWidget()->setMode(InteractionMode::Pan);
-        btn_draw_tmpl->setText("Draw on plot →");
-        btn_draw_search->setText("Draw on plot →");
-        btn_draw_tmpl->setEnabled(true);
-        btn_draw_search->setEnabled(true);
-        cfg->raise();
-        cfg->activateWindow();
-    });
-
-    // Restore Pan mode (and bring the dialog back) if it's closed/hidden mid-draw
-    connect(cfg, &QDialog::finished, cfg, [=](int) {
-        if (plotWidget()->mode() == InteractionMode::CropSelect)
-            plotWidget()->setMode(InteractionMode::Pan);
-    });
-    // QDialog::accept()/reject() call done(), which hide()s rather than close()s
-    // the dialog — WA_DeleteOnClose alone would never fire, so clean up
-    // explicitly: here when cancelled, after the run when accepted.
-    connect(cfg, &QDialog::rejected, cfg, &QObject::deleteLater);
-
-    // Update output-size / memory estimate labels (accounts for pipeline decimation).
-    // Branches on Template Match (n_traces × n_lags) vs. matrix methods (M × M).
-    auto updateEstimate = [=]() {
-        int64_t ns = sp_s_count->value() == 0 ? n_samples : sp_s_count->value();
-        for (const auto& t : activeDs().pipeline) ns = t->transformedCount(ns);
-        int st = sp_stride->value();
-        double mem_mb;
-        if (rb_template->isChecked()) {
-            // sp_tmpl_len is already pipeline-processed — unlike ns above,
-            // it must NOT be run through transformedCount() again.
-            int64_t tmpl_ns = static_cast<int64_t>(sp_tmpl_len->value());
-            int64_t n_lags = std::max<int64_t>(1, (ns - tmpl_ns) / std::max(1, st) + 1);
-            lbl_M->setText(QString("%1 lags").arg(n_lags));
-            mem_mb = static_cast<double>(sp_count->value()) * static_cast<double>(n_lags) * 4.0
-                   / (1024.0 * 1024.0);
-        } else {
-            int64_t M = (ns + st - 1) / st;
-            lbl_M->setText(QString::number(M));
-            mem_mb = static_cast<double>(M) * M * 4.0 / (1024.0 * 1024.0);
-        }
-        if (mem_mb >= 1024.0)
-            lbl_mem->setText(QString("%1 GB").arg(mem_mb / 1024.0, 0, 'f', 2));
-        else
-            lbl_mem->setText(QString("%1 MB").arg(mem_mb, 0, 'f', 1));
-    };
-    connect(sp_stride,    QOverload<int>::of(&QSpinBox::valueChanged), cfg, [=](int) { updateEstimate(); });
-    connect(sp_s_count,   QOverload<int>::of(&QSpinBox::valueChanged), cfg, [=](int) { updateEstimate(); });
-    connect(sp_count,     QOverload<int>::of(&QSpinBox::valueChanged), cfg, [=](int) { updateEstimate(); });
-    connect(sp_tmpl_len,  QOverload<int>::of(&QSpinBox::valueChanged), cfg, [=](int) { updateEstimate(); });
-    connect(rb_template,  &QRadioButton::toggled, cfg, [=](bool) { updateEstimate(); });
-    updateEstimate();
-
-    // Method only — stride is left out on purpose: it sets the output matrix
-    // size, which depends on this file's sample count.
-    auto mem = std::make_shared<DialogMemory>("xcorr");
-    mem->bind(rb_baseline, "method_baseline");
-    mem->bind(rb_dual, "method_dual");
-    mem->bind(rb_mp, "method_mp");
-    mem->bind(rb_twowin, "method_twowin");
-    mem->bind(rb_template, "method_template");
-    mem->bind(sp_mp_scale, "mp_scale");
-    mem->restore();
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run cross-correlation");
-    connect(cfg_bb, &QDialogButtonBox::accepted, cfg, &QDialog::accept);
-    connect(cfg_bb, &QDialogButtonBox::rejected, cfg, &QDialog::reject);
-
-    vl_cfg->addWidget(grp_traces);
-    vl_cfg->addWidget(grp_samples);
-    vl_cfg->addWidget(grp_align_xcorr);
-    vl_cfg->addWidget(grp_ref);
-    vl_cfg->addWidget(grp_ds);
-    vl_cfg->addWidget(grp_method);
-    vl_cfg->addWidget(grp_tmpl);
-    vl_cfg->addWidget(cfg_bb);
-
-    // Everything below used to run synchronously after `cfg.exec()` returned
-    // Accepted. Now that cfg is non-modal, it runs instead when the user clicks
-    // OK, via QDialog::accepted(), queued: the run (progress loops, result
-    // windows) must not happen inside done(), which still emits finished()
-    // afterwards — on Qt 6.4 building the result window there left finished()
-    // reading freed memory. The dialog goes once the run is over.
-    connect(cfg, &QDialog::accepted, cfg, [=]() {
-    struct DeleteAfterRun { QDialog* d; ~DeleteAfterRun() { d->deleteLater(); } } delete_after{cfg};
-    if (!returnToFile(dlg_file, cfg)) return;
-    mem->save();
-    // Copies: the progress loops below run the event loop, where the tab can
-    // be closed or its pipeline edited.
-    const auto xc_pipeline = clonePipeline(activeDs().pipeline);
-
-    int32_t first_trace  = static_cast<int32_t>(sp_first->value());
-    int32_t num_traces   = static_cast<int32_t>(sp_count->value());
-    int64_t first_sample = static_cast<int64_t>(sp_s_first->value());
-    int64_t num_samples_req = static_cast<int64_t>(sp_s_count->value()); // 0 = all
-    int32_t stride       = static_cast<int32_t>(sp_stride->value());
-    bool    is_twowin    = rb_twowin->isChecked();
-    bool    is_template  = rb_template->isChecked();
-    double  mp_scale     = sp_mp_scale->value();
-    XCorrMethod method   = rb_mp->isChecked()     ? XCorrMethod::MPCleaned
-                         : rb_dual->isChecked()    ? XCorrMethod::DualMatrix
-                         : is_twowin               ? XCorrMethod::TwoWindow
-                         : is_template             ? XCorrMethod::TemplateMatch
-                                                   : XCorrMethod::Baseline;
-
-    const bool use_alignment_xcorr = chk_shifts_xcorr->isChecked();
-    if (use_alignment_xcorr) {
-        first_trace      = activeDs().align_first_trace;
-        num_traces       = static_cast<int32_t>(activeDs().align_shifts.size());
-        first_sample     = activeDs().align_first_sample;
-        num_samples_req  = activeDs().align_n_samples;
-    }
-    std::vector<int32_t> use_shifts = use_alignment_xcorr ? activeDs().align_shifts : std::vector<int32_t>{};
-
-    // Template Match: the queued list, or (if empty) the currently staged
-    // trace/first/length spin-box values as a single implicit template.
-    std::vector<TemplateSpec> template_specs;
-    if (is_template) {
-        for (const auto& s : *template_list) template_specs.push_back(s);
-        if (template_specs.empty()) {
-            // sp_tmpl_first/sp_tmpl_len are pipeline-processed; convert to
-            // raw, same as the "Add to list" button does.
-            const auto& pl = xc_pipeline;
-            int64_t proc_first = static_cast<int64_t>(sp_tmpl_first->value());
-            int64_t proc_end    = proc_first + static_cast<int64_t>(sp_tmpl_len->value());
-            int64_t raw_first  = rawStartForProcessedIndex(pl, proc_first, h.num_samples);
-            int64_t raw_end     = rawCountForProcessedCount(pl, proc_end,   h.num_samples);
-            template_specs.push_back({ static_cast<int32_t>(sp_tmpl_trace->value()),
-                                       raw_first, std::max<int64_t>(1, raw_end - raw_first) });
-        }
-    }
-
-    // Memory warning for large matrices (effective M accounts for pipeline).
-    // For Template Match this is the worst case across all queued templates —
-    // each is computed (and shown) one at a time, so memory isn't cumulative.
-    {
-        int64_t ns = num_samples_req == 0 ? (n_samples - first_sample) : num_samples_req;
-        for (const auto& t : xc_pipeline) ns = t->transformedCount(ns);
-        double mem_mb = 0.0;
-        if (is_template) {
-            for (const auto& spec : template_specs) {
-                int64_t tmpl_ns = spec.len;
-                for (const auto& t : xc_pipeline) tmpl_ns = t->transformedCount(tmpl_ns);
-                int64_t n_lags = std::max<int64_t>(1, (ns - tmpl_ns) / std::max(1, stride) + 1);
-                double mb = static_cast<double>(num_traces) * static_cast<double>(n_lags) * 4.0
-                          / (1024.0 * 1024.0);
-                mem_mb = std::max(mem_mb, mb);
-            }
-        } else {
-            int64_t M = (ns + stride - 1) / stride;
-            mem_mb = static_cast<double>(M) * M * 4.0 / (1024.0 * 1024.0);
-        }
-        if (!confirmMemory(this, static_cast<int64_t>(mem_mb * 1024.0 * 1024.0), "The cross-correlation"))
-            return;
-    }
-
-    // ---- Progress dialog ----
-    QProgressDialog prog("Initialising…", "Cancel", 0, 100, this);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(0);
-    prog.setValue(0);
-    QApplication::processEvents();
-
-    // ---- Result window (called once per template for Template Match,
-    //      once overall for the matrix methods) ----
-    auto showResultWindow = [=](XCorrResult result_in, const QString& extra_title) {
-    auto result_ptr = std::make_shared<XCorrResult>(std::move(result_in));
-
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-
-    QString method_str = result_ptr->method == XCorrMethod::MPCleaned      ? "MP-Cleaned"
-                       : result_ptr->method == XCorrMethod::DualMatrix      ? "Dual Matrix"
-                       : result_ptr->method == XCorrMethod::TwoWindow       ? "Two-Window"
-                       : result_ptr->method == XCorrMethod::TemplateMatch   ? "Template Match"
-                                                                             : "Baseline";
-    QString title = (result_ptr->method == XCorrMethod::TemplateMatch)
-        ? QString("Template Match  template_len=%1  traces=%2  lags=%3  lag_stride=%4")
-              .arg(result_ptr->tm_template_len).arg(result_ptr->rows).arg(result_ptr->cols)
-              .arg(result_ptr->tm_lag_stride)
-        : (result_ptr->method == XCorrMethod::TwoWindow)
-        ? QString("Two-Window Match  search=%1  ref=%2  n=%3")
-              .arg(result_ptr->rows).arg(result_ptr->cols).arg(result_ptr->n_traces)
-        : QString("Cross-Correlation [%1]  M=%2  n=%3")
-              .arg(method_str).arg(result_ptr->M).arg(result_ptr->n_traces);
-    if (!extra_title.isEmpty()) title += "  " + extra_title;
-    if (result_ptr->method == XCorrMethod::MPCleaned) {
-        title += QString("  λ+=%1").arg(result_ptr->lambda_plus, 0, 'g', 4);
-        if (result_ptr->mp_threshold_scale > 1.0)
-            title += QString("×%1").arg(result_ptr->mp_threshold_scale, 0, 'f', 2);
-        title += QString("  signal=%1").arg(result_ptr->n_signal);
-    }
-    dlg->setWindowTitle(title);
-    dlg->resize(820, 760);
-
-    auto* heatmap = new HeatmapWidget(dlg);
-    heatmap->setMatrix(result_ptr->matrix, result_ptr->rows, result_ptr->cols);
-
-    // Controls row
-    auto* lbl_hover   = new QLabel("Hover over matrix to inspect values");
-    lbl_hover->setTextInteractionFlags(Qt::TextSelectableByMouse);
-
-    auto* lbl_vmin    = new QLabel("Color min:");
-    auto* lbl_vmax    = new QLabel("Color max:");
-    auto* sp_vmin     = new QDoubleSpinBox;
-    auto* sp_vmax     = new QDoubleSpinBox;
-    sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setValue(-1.0);
-    sp_vmax->setRange(-1e9, 1e9); sp_vmax->setDecimals(4); sp_vmax->setValue( 1.0);
-    sp_vmin->setSingleStep(0.1);
-    sp_vmax->setSingleStep(0.1);
-
-    auto* btn_reset_view     = new QPushButton("Reset View");
-    auto* btn_exp_png        = new QPushButton("Export PNG…");
-    auto* btn_exp_npy        = new QPushButton("Export matrix .npy…");
-    auto* btn_show_traces    = new QPushButton("Show corr traces…");
-    auto* btn_exp_corr_trs   = new QPushButton("Export corr traces .trs…");
-
-    // Compute actual data range for sensible default colour bounds
-    {
-        float dmin =  1e38f, dmax = -1e38f;
-        for (float v : result_ptr->matrix) {
-            if (v < dmin) dmin = v;
-            if (v > dmax) dmax = v;
-        }
-        float abs_max = std::max(std::abs(dmin), std::abs(dmax));
-        sp_vmin->setValue(static_cast<double>(-abs_max));
-        sp_vmax->setValue(static_cast<double>( abs_max));
-        heatmap->setColorRange(-abs_max, abs_max);
-    }
-
-    connect(sp_vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(v), static_cast<float>(sp_vmax->value()));
-    });
-    connect(sp_vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(sp_vmin->value()), static_cast<float>(v));
-    });
-    connect(btn_reset_view, &QPushButton::clicked, heatmap, &HeatmapWidget::resetView);
-
-    connect(heatmap, &HeatmapWidget::hoverInfo, dlg, [lbl_hover, result_ptr](int s1, int s2, float val) {
-        if (result_ptr->method == XCorrMethod::TemplateMatch) {
-            int64_t abs_sample = result_ptr->tm_search_first_sample
-                               + static_cast<int64_t>(s2) * result_ptr->tm_lag_stride;
-            lbl_hover->setText(
-                QString("Trace %1  lag %2 (sample %3)  NCC = %4").arg(s1).arg(s2).arg(abs_sample)
-                    .arg(static_cast<double>(val), 0, 'g', 6));
-        } else {
-            lbl_hover->setText(
-                QString("C[%1, %2] = %3").arg(s1).arg(s2)
-                    .arg(static_cast<double>(val), 0, 'g', 6));
-        }
-    });
-
-    // Processing controls
-    auto* lbl_scheme2   = new QLabel("Color scheme:");
-    auto* combo_scheme2 = new QComboBox;
-    combo_scheme2->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma", "Lukasz"});
-    connect(combo_scheme2, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
-        heatmap->setColorScheme(static_cast<ColorScheme>(idx));
-    });
-
-    auto* lbl_sigma2  = new QLabel("Gaussian σ:");
-    auto* sp_sigma2   = new QDoubleSpinBox;
-    sp_sigma2->setRange(0.0, 50.0); sp_sigma2->setDecimals(1); sp_sigma2->setSingleStep(0.5);
-    sp_sigma2->setValue(0.0); sp_sigma2->setSpecialValueText("off");
-    connect(sp_sigma2, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setGaussianSigma(static_cast<float>(v));
-    });
-
-    auto* chk_abs2   = new QCheckBox("Abs value");
-
-    // A magnitude map wants a sequential colormap, a signed one a diverging
-    // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
-    // picked something else.
-    connect(chk_abs2, &QCheckBox::toggled, combo_scheme2, [combo_scheme2](bool on) {
-        if (on && combo_scheme2->currentIndex() == 0)       combo_scheme2->setCurrentIndex(3);
-        else if (!on && combo_scheme2->currentIndex() == 3) combo_scheme2->setCurrentIndex(0);
-    });
-    connect(chk_abs2, &QCheckBox::toggled, [=](bool on) {
-        heatmap->setAbsValue(on);
-        if (on) {
-            sp_vmin->setValue(0.0);
-            heatmap->setColorRange(0.0f, static_cast<float>(sp_vmax->value()));
-        } else {
-            double vm = sp_vmax->value();
-            sp_vmin->setValue(-vm);
-            heatmap->setColorRange(static_cast<float>(-vm), static_cast<float>(vm));
-        }
-    });
-
-    // Two-Window / Template Match: default to Lukasz colormap + abs value for
-    // template-match look
-    if (result_ptr->method == XCorrMethod::TwoWindow ||
-        result_ptr->method == XCorrMethod::TemplateMatch) {
-        combo_scheme2->setCurrentIndex(5);  // Lukasz (black → neon green)
-        chk_abs2->setChecked(true);         // abs: collapses to [0,1], snaps vmin→0
-    }
-
-    auto* lbl_gamma2 = new QLabel("Power γ:");
-    auto* sp_gamma2  = new QDoubleSpinBox;
-    sp_gamma2->setRange(1.0, 10.0); sp_gamma2->setDecimals(2); sp_gamma2->setSingleStep(0.1);
-    sp_gamma2->setValue(1.0); sp_gamma2->setSpecialValueText("off");
-    connect(sp_gamma2, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setPowerGamma(static_cast<float>(v));
-    });
-
-    auto* chk_thresh2 = new QCheckBox("Binary threshold |v|≥");
-    auto* sp_thresh2  = new QDoubleSpinBox;
-    sp_thresh2->setRange(0.0, 1e9); sp_thresh2->setDecimals(4);
-    sp_thresh2->setSingleStep(0.05); sp_thresh2->setValue(0.5);
-    sp_thresh2->setEnabled(false);
-    connect(chk_thresh2, &QCheckBox::toggled, [=](bool on) {
-        sp_thresh2->setEnabled(on);
-        heatmap->setBinaryThreshold(on, static_cast<float>(sp_thresh2->value()));
-    });
-    connect(sp_thresh2, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        if (chk_thresh2->isChecked())
-            heatmap->setBinaryThreshold(true, static_cast<float>(v));
-    });
-
-    QDoubleSpinBox* sp_clip_pct2 = nullptr;
-    auto* btn_autoclip2 = makeAutoClipRow(heatmap, sp_vmin, sp_vmax, &sp_clip_pct2);
-
-    connect(btn_exp_png, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Export heatmap as PNG",
-                                                    MainWindow::recentDir("export"), "PNG images (*.png)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("export", path);
-        if (!heatmap->exportPng(path))
-            QMessageBox::critical(dlg, "Export failed", "Could not write:\n" + path);
-        else
-            QMessageBox::information(dlg, "Saved", "Saved: " + path);
-    });
-
-    connect(btn_exp_npy, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Export matrix as NumPy",
-                                                    MainWindow::recentDir("npy"), "NumPy files (*.npy)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("npy", path);
-        // Write 2-D float32 .npy
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) { QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + path); return; }
-        const uint8_t magic[] = {0x93,'N','U','M','P','Y',0x01,0x00};
-        std::fwrite(magic, 1, 8, fp);
-        int32_t rows = result_ptr->rows, cols = result_ptr->cols;
-        std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                           std::to_string(rows) + ", " + std::to_string(cols) + "), }";
-        size_t content_len = dict.size() + 1;
-        size_t header_len  = ((content_len + 10 + 63) / 64) * 64 - 10;
-        dict.resize(header_len - 1, ' ');
-        dict += '\n';
-        uint16_t hl = static_cast<uint16_t>(header_len);
-        uint8_t hl_bytes[2] = {uint8_t(hl & 0xFF), uint8_t(hl >> 8)};
-        std::fwrite(hl_bytes, 1, 2, fp);
-        std::fwrite(dict.c_str(), 1, dict.size(), fp);
-        std::fwrite(result_ptr->matrix.data(), sizeof(float),
-                    static_cast<size_t>(rows) * static_cast<size_t>(cols), fp);
-        std::fclose(fp);
-        QMessageBox::information(dlg, "Saved", "Saved: " + path);
-    });
-
-    // ── Show correlation traces in a PlotWidget ───────────────────────────
-    connect(btn_show_traces, &QPushButton::clicked, dlg, [=]() {
-        int32_t rows = result_ptr->rows;
-        int32_t cols = result_ptr->cols;
-        if (rows <= 0 || cols <= 0) return;
-
-        const bool is_tm = (result_ptr->method == XCorrMethod::TemplateMatch);
-
-        // Rows can number in the thousands (M for matrix methods, n_traces for
-        // Template Match) and only NUM_COLORS distinct colours exist — ask which
-        // slice to actually plot instead of dumping every row into one view.
-        QDialog pick(dlg);
-        pick.setWindowTitle("Select rows to plot");
-        auto* pfl = new QFormLayout(&pick);
-        auto* lbl_avail = new QLabel(is_tm
-            ? QString("%1 traces available (trace %2..%3)")
-                  .arg(rows).arg(first_trace).arg(first_trace + rows - 1)
-            : QString("%1 rows available").arg(rows));
-        pfl->addRow(lbl_avail);
-        auto* sp_pick_first = new QSpinBox;
-        sp_pick_first->setRange(0, rows - 1);
-        sp_pick_first->setValue(0);
-        auto* sp_pick_count = new QSpinBox;
-        sp_pick_count->setRange(1, rows);
-        sp_pick_count->setValue(std::min(rows, NUM_COLORS));
-        sp_pick_count->setToolTip(QString("Only %1 distinct colours are used; they repeat past that many rows.")
-                                       .arg(NUM_COLORS));
-        pfl->addRow(is_tm ? "First trace row:" : "First row:", sp_pick_first);
-        pfl->addRow("Count:", sp_pick_count);
-        auto* pick_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        connect(pick_bb, &QDialogButtonBox::accepted, &pick, &QDialog::accept);
-        connect(pick_bb, &QDialogButtonBox::rejected, &pick, &QDialog::reject);
-        pfl->addRow(pick_bb);
-        if (pick.exec() != QDialog::Accepted) return;
-
-        int32_t sel_first = static_cast<int32_t>(sp_pick_first->value());
-        int32_t sel_count = std::min(static_cast<int32_t>(sp_pick_count->value()), rows - sel_first);
-
-        auto* tdlg = new QDialog(dlg);
-        tdlg->setWindowTitle(is_tm
-            ? QString("Match curves — %1 of %2 traces × %3 lags").arg(sel_count).arg(rows).arg(cols)
-            : QString("Correlation traces — %1 of %2 rows × %3 samples").arg(sel_count).arg(rows).arg(cols));
-        tdlg->setAttribute(Qt::WA_DeleteOnClose);
-        auto* tvl = new QVBoxLayout(tdlg);
-        auto* pw  = new PlotWidget(tdlg);
-        if (is_tm)
-            pw->setAxisLabels("Lag (samples)", "NCC");
-        tvl->addWidget(pw);
-
-        const float* mat = result_ptr->matrix.data();
-        for (int32_t i = sel_first; i < sel_first + sel_count; i++) {
-            auto trace = std::make_shared<std::vector<float>>(
-                mat + static_cast<ptrdiff_t>(i) * cols,
-                mat + static_cast<ptrdiff_t>(i) * cols + cols);
-            pw->addTrace(std::move(trace),
-                         themeTraceColor(i - sel_first),
-                         is_tm ? QString("Trace %1").arg(first_trace + i)
-                               : QString("C[%1,:]").arg(i));
-        }
-        pw->resetView();
-        tdlg->resize(1100, 500);
-        tdlg->show();
-    });
-
-    // ── Export correlation traces as TRS ─────────────────────────────────
-    connect(btn_exp_corr_trs, &QPushButton::clicked, dlg, [=]() {
-        int32_t rows = result_ptr->rows;
-        int32_t cols = result_ptr->cols;
-        if (rows <= 0 || cols <= 0) return;
-
-        QString path = QFileDialog::getSaveFileName(dlg, "Export correlation traces as TRS",
-                                                    MainWindow::recentDir("trs"), "TRS files (*.trs);;All files (*)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("trs", path);
-
-        FILE* fp = std::fopen(path.toLocal8Bit().constData(), "wb");
-        if (!fp) {
-            QMessageBox::critical(dlg, "Export failed", "Cannot create:\n" + path);
-            return;
-        }
-        // Write TRS header
-        auto wle32 = [&](int32_t v) {
-            uint8_t b[4] = { uint8_t(v), uint8_t(v>>8), uint8_t(v>>16), uint8_t(v>>24) };
-            std::fwrite(b, 1, 4, fp);
-        };
-        std::fputc(0x41, fp); std::fputc(4, fp); wle32(rows);  // NUMBER_TRACES
-        std::fputc(0x42, fp); std::fputc(4, fp); wle32(cols);  // NUMBER_SAMPLES
-        std::fputc(0x43, fp); std::fputc(1, fp); std::fputc(0x14, fp); // SAMPLE_CODING: float32
-        std::fputc(0x5F, fp); std::fputc(0, fp);               // TRACE_BLOCK
-        // Write trace data (each row of the matrix is one trace)
-        std::fwrite(result_ptr->matrix.data(), sizeof(float),
-                    static_cast<size_t>(rows) * static_cast<size_t>(cols), fp);
-        std::fclose(fp);
-        QMessageBox::information(dlg, "Saved", "Saved: " + path);
-    });
-
-    auto* ctrl = new QWidget(dlg);
-    auto* ctrl_l = new QHBoxLayout(ctrl);
-    ctrl_l->setContentsMargins(4, 2, 4, 2);
-    ctrl_l->addWidget(lbl_hover, 1);
-    ctrl_l->addWidget(btn_reset_view);
-    ctrl_l->addWidget(btn_show_traces);
-    ctrl_l->addWidget(makeMenuButton("Export", dlg, {
-        {"PNG image…",                 btn_exp_png},
-        {"Matrix as .npy…",            btn_exp_npy},
-        {"Correlation traces as .trs…", btn_exp_corr_trs}}));
-    delete lbl_vmin; delete lbl_vmax; delete lbl_scheme2; delete lbl_sigma2; delete lbl_gamma2;
-
-    // Info bar (λ+, n_signal for MP-Cleaned)
-    QWidget* info_bar = nullptr;
-    if (result_ptr->method == XCorrMethod::MPCleaned) {
-        info_bar = new QWidget(dlg);
-        auto* il = new QHBoxLayout(info_bar);
-        il->setContentsMargins(4, 0, 4, 0);
-        {
-            QString thr_str = QString("λ+ = <b>%1</b>").arg(result_ptr->lambda_plus, 0, 'g', 5);
-            if (result_ptr->mp_threshold_scale > 1.0)
-                thr_str += QString("  ×<b>%1</b> (threshold = <b>%2</b>)")
-                               .arg(result_ptr->mp_threshold_scale, 0, 'f', 2)
-                               .arg(result_ptr->lambda_plus * result_ptr->mp_threshold_scale, 0, 'g', 5);
-            thr_str += QString("    Signal eigenvalues above threshold: <b>%1</b>")
-                           .arg(result_ptr->n_signal);
-            il->addWidget(new QLabel(thr_str));
-        }
-        auto* l = qobject_cast<QLabel*>(il->itemAt(0)->widget());
-        if (l) l->setTextFormat(Qt::RichText);
-        il->addStretch();
-    }
-
-    // ---- Template Match: project match peaks back onto the main trace plot ----
-    // The trivial "best match" is the template matching its own source location
-    // (NCC=1) — not useful. This instead finds every recurrence of the pattern
-    // above a threshold and highlights each one on the main plot as an amber
-    // marker, since the same operation can repeat many times in a trace.
-    QWidget* peak_row = nullptr;
-    if (result_ptr->method == XCorrMethod::TemplateMatch) {
-        peak_row = new QWidget(dlg);
-        auto* pl = new QHBoxLayout(peak_row);
-        pl->setContentsMargins(4, 2, 4, 2);
-
-        auto* sp_peak_trace = new QSpinBox;
-        sp_peak_trace->setRange(0, std::max(0, result_ptr->rows - 1));
-        sp_peak_trace->setValue(0);
-        sp_peak_trace->setToolTip("Row (trace) in this result whose match curve is scanned for peaks.");
-
-        auto* sp_peak_thr = new QDoubleSpinBox;
-        sp_peak_thr->setRange(-1.0, 1.0);
-        sp_peak_thr->setDecimals(2);
-        sp_peak_thr->setSingleStep(0.05);
-        sp_peak_thr->setValue(0.8);
-        sp_peak_thr->setToolTip("Local maxima of NCC at or above this value are projected onto\n"
-                                "the main trace plot as amber markers — finds every recurrence\n"
-                                "of the pattern, not just the trivial self-match.");
-
-        auto* chk_peak_show  = new QCheckBox("Show on main plot");
-        auto* lbl_peak_count = new QLabel;
-        // The plot of the file this ran on — not whichever tab is active by
-        // the time the markers change — and it may be closed first.
-        const QPointer<PlotWidget> marked_plot = plotWidget();
-
-        auto updatePeaks = [=]() {
-            if (!marked_plot) return;
-            if (!chk_peak_show->isChecked()) {
-                marked_plot->clearMatchMarkers();
-                lbl_peak_count->setText(QString());
-                return;
-            }
-            int32_t ti = sp_peak_trace->value();
-            if (ti < 0 || ti >= result_ptr->rows) return;
-            const float* row = result_ptr->matrix.data()
-                             + static_cast<size_t>(ti) * static_cast<size_t>(result_ptr->cols);
-            float   thr     = static_cast<float>(sp_peak_thr->value());
-            // Minimum spacing between accepted peaks, in lag columns: one
-            // template length, so a single true hit isn't reported many times.
-            int64_t min_sep = std::max<int64_t>(1, result_ptr->tm_template_len / result_ptr->tm_lag_stride);
-
-            std::vector<std::pair<int64_t,int64_t>> ranges;
-            int64_t lag = 0;
-            while (lag < result_ptr->cols) {
-                if (row[lag] >= thr) {
-                    int64_t best = lag;
-                    int64_t end  = std::min<int64_t>(result_ptr->cols, lag + min_sep);
-                    for (int64_t j = lag + 1; j < end; j++)
-                        if (row[j] > row[best]) best = j;
-                    int64_t abs_start = result_ptr->tm_search_first_sample
-                                       + best * result_ptr->tm_lag_stride;
-                    ranges.push_back({abs_start, abs_start + result_ptr->tm_template_len});
-                    lag = best + min_sep;
-                } else {
-                    lag++;
-                }
-            }
-            marked_plot->setMatchMarkers(ranges);
-            lbl_peak_count->setText(QString("%1 match%2 found")
-                .arg(ranges.size()).arg(ranges.size() == 1 ? "" : "es"));
-        };
-
-        connect(sp_peak_trace, QOverload<int>::of(&QSpinBox::valueChanged),    dlg, [=](int)    { updatePeaks(); });
-        connect(sp_peak_thr,   QOverload<double>::of(&QDoubleSpinBox::valueChanged), dlg, [=](double) { updatePeaks(); });
-        connect(chk_peak_show, &QCheckBox::toggled,                            dlg, [=](bool)   { updatePeaks(); });
-
-        // Clear this window's markers when it is closed, but only if it was
-        // the one showing them — avoids stomping on another still-open result
-        // window. finished, not destroyed: destroyed also fires while the
-        // main window is being torn down, when no plot is safe to touch.
-        connect(dlg, &QDialog::finished, dlg, [chk_peak_show, marked_plot](int) {
-            if (marked_plot && chk_peak_show->isChecked()) marked_plot->clearMatchMarkers();
-        });
-
-        pl->addWidget(new QLabel("Trace:"));
-        pl->addWidget(sp_peak_trace);
-        pl->addSpacing(8);
-        pl->addWidget(new QLabel("Threshold ≥:"));
-        pl->addWidget(sp_peak_thr);
-        pl->addSpacing(8);
-        pl->addWidget(chk_peak_show);
-        pl->addWidget(lbl_peak_count);
-        pl->addStretch();
-    }
-
-    layoutHeatmapWindow(dlg, heatmap, {info_bar, peak_row, ctrl}, ctrl_l, {
-        panelSection("Colour", makeHeatmapColourSection(combo_scheme2, sp_vmin, sp_vmax,
-                                                        btn_autoclip2, chk_abs2, sp_sigma2,
-                                                        sp_gamma2, chk_thresh2, sp_thresh2)),
-        panelSection("Tone", makeHeatmapToneRow(heatmap, combo_scheme2, sp_sigma2, chk_abs2,
-                                                sp_gamma2, chk_thresh2, sp_thresh2,
-                                                sp_vmin, sp_vmax, sp_clip_pct2)),
-        panelSection("Navigate", makeHeatmapNavRow(heatmap, result_ptr->rows,
-                                                   result_ptr->cols, dlg)),
-        panelSection("Annotate", makeHeatmapAnnotateRow(heatmap, result_ptr->rows,
-                                                        result_ptr->cols, dlg)),
-    });
-
-    dlg->show();
-    };
-
-    // ---- Computation ----
-    std::string err;
-
-    if (is_template) {
-        int64_t ns = (num_samples_req == 0) ? (h.num_samples - first_sample) : num_samples_req;
-        const int n_tmpl = static_cast<int>(template_specs.size());
-        for (int ti = 0; ti < n_tmpl; ti++) {
-            const auto& spec = template_specs[static_cast<size_t>(ti)];
-            QString prefix = n_tmpl > 1 ? QString("Template %1/%2 — ").arg(ti + 1).arg(n_tmpl) : QString();
-
-            auto progCb = [&](int32_t done, int32_t total) -> bool {
-                if (prog.wasCanceled()) return false;
-                prog.setMaximum(total);
-                prog.setValue(done);
-                prog.setLabelText(
-                    total > 0 ? prefix + QString("Processing trace %1 / %2…").arg(done).arg(total)
-                              : prefix + QString("Processing…"));
-                QApplication::processEvents();
-                return true;
-            };
-
-            XCorrResult result;
-            bool ok = computeTemplateMatch(
-                dlg_file.get(), spec.trace, spec.first, spec.len,
-                first_trace, num_traces,
-                first_sample, ns,
-                stride, xc_pipeline, use_shifts, result, progCb, err);
-            prog.setValue(prog.maximum());
-
-            if (!ok) {
-                if (!err.empty())
-                    QMessageBox::critical(this, "Cross-Correlation failed",
-                                          QString::fromStdString(err));
-                return;  // cancelled / error — abort remaining templates too
-            }
-
-            QString extra = n_tmpl > 1
-                ? QString("[template %1/%2: trace %3, %4:%5]")
-                      .arg(ti + 1).arg(n_tmpl).arg(spec.trace).arg(spec.first).arg(spec.first + spec.len)
-                : QString();
-            showResultWindow(std::move(result), extra);
-        }
-    } else {
-        auto progCb = [&](int32_t done, int32_t total) -> bool {
-            if (prog.wasCanceled()) return false;
-            prog.setMaximum(total);
-            prog.setValue(done);
-            prog.setLabelText(
-                total > 0 ? QString("Processing trace %1 / %2…").arg(done).arg(total)
-                          : QString("Processing…"));
-            QApplication::processEvents();
-            return true;
-        };
-
-        XCorrResult result;
-        bool ok;
-        if (is_twowin) {
-            // sp_r_first/sp_r_count are pipeline-processed; convert to raw.
-            const auto& pl = xc_pipeline;
-            int64_t proc_ref_first = static_cast<int64_t>(sp_r_first->value());
-            int64_t proc_ref_end    = proc_ref_first + static_cast<int64_t>(sp_r_count->value());
-            int64_t ref_first = rawStartForProcessedIndex(pl, proc_ref_first, h.num_samples);
-            int64_t ref_end    = rawCountForProcessedCount(pl, proc_ref_end,   h.num_samples);
-            int64_t ref_count = std::max<int64_t>(1, ref_end - ref_first);
-            int64_t ns = (num_samples_req == 0) ? (h.num_samples - first_sample) : num_samples_req;
-            ok = computeTwoWindowCorr(
-                dlg_file.get(), first_trace, num_traces,
-                ref_first, ref_count,
-                first_sample, ns,
-                stride, xc_pipeline, use_shifts, result, progCb, err);
-        } else {
-            ok = computeXCorr(
-                dlg_file.get(),
-                first_trace, num_traces,
-                first_sample, num_samples_req,
-                stride, method, xc_pipeline, use_shifts, result, progCb, err,
-                mp_scale);
-        }
-        prog.setValue(prog.maximum());
-
-        if (!ok) {
-            if (!err.empty())
-                QMessageBox::critical(this, "Cross-Correlation failed",
-                                      QString::fromStdString(err));
-            return;  // cancelled
-        }
-        showResultWindow(std::move(result), QString());
-    }
-    }, Qt::QueuedConnection);
-
-    cfg->show();
-}
-
-
-
-// ---------------------------------------------------------------------------
-// Spectral line detection over an averaged spectrum.
-//
-// Launched from the FFT result window. The order matters and the UI enforces
-// it: detect first, look at what came back, then excise. Notching an assumed
-// harmonic comb without measuring is how you delete the leakage you were
-// hunting — the literature is explicit that side-channel leakage is not
-// confined to clock harmonics, and that non-harmonic frequencies routinely
-// carry more of it than the harmonics do.
-// ---------------------------------------------------------------------------
-void MainWindow::showSpectralLineDialog(QWidget* parent, PlotWidget* pw,
-                                         std::shared_ptr<std::vector<float>> spec,
-                                         bool spec_is_db, int64_t fft_in_n,
-                                         double fs_hz)
-{
-    if (!spec || spec->size() < 8) {
-        QMessageBox::information(parent, "Spectral lines",
-                                  "Spectrum too short to analyse.");
-        return;
-    }
-    const int64_t n_bins = static_cast<int64_t>(spec->size());
-
-    auto* d = new QDialog(parent);
-    d->setAttribute(Qt::WA_DeleteOnClose);
-    d->setWindowTitle("Spectral lines");
-    d->resize(820, 620);
-    auto* vl = new QVBoxLayout(d);
-
-    auto* blurb = new QLabel(
-        "A line is flagged when it stands above the <i>local</i> median floor "
-        "by more than the excess threshold <b>and</b> is narrower than the "
-        "width limit. The width limit is what separates interference from "
-        "signal: a carrier is a few bins wide on a smooth floor, whereas real "
-        "leakage is broadband and moves the floor itself. Both can be tall.");
-    blurb->setWordWrap(true);
-    vl->addWidget(blurb);
-
-    // --- Detection parameters --------------------------------------------
-    auto* form = new QFormLayout;
-    vl->addLayout(form);
-
-    auto* sp_win = new QSpinBox;
-    sp_win->setRange(5, 8191);
-    sp_win->setSingleStep(32);
-    sp_win->setValue(static_cast<int>(std::min<int64_t>(257, std::max<int64_t>(5, n_bins / 8))));
-    sp_win->setToolTip(
-        "Width of the running-median window that estimates the noise floor, in "
-        "bins. Must be comfortably wider than any line you want to find — a "
-        "line wide enough to fill this window pulls its own baseline up and "
-        "disappears — but narrower than real structure in the floor.");
-    form->addRow("Baseline window (bins):", sp_win);
-
-    auto* sp_exc = new QDoubleSpinBox;
-    sp_exc->setRange(0.5, 120.0);
-    sp_exc->setDecimals(1);
-    sp_exc->setValue(6.0);
-    sp_exc->setToolTip("How far above the local floor a peak must stand to count.");
-    form->addRow("Min excess (dB):", sp_exc);
-
-    auto* sp_wid = new QSpinBox;
-    sp_wid->setRange(1, 4096);
-    sp_wid->setValue(24);
-    sp_wid->setToolTip(
-        "Peaks wider than this are treated as broadband features and ignored. "
-        "This is the guard that stops the detector — and anything you excise on "
-        "its advice — from eating genuine leakage.");
-    form->addRow("Max width (bins):", sp_wid);
-
-    auto* sp_min = new QSpinBox;
-    sp_min->setRange(0, static_cast<int>(std::min<int64_t>(n_bins - 1, INT_MAX)));
-    sp_min->setValue(static_cast<int>(std::min<int64_t>(2, n_bins - 1)));
-    sp_min->setToolTip("Bins below this are skipped. The first few carry trace "
-                        "offset and drift, which are not lines in any useful sense.");
-    form->addRow("Ignore bins below:", sp_min);
-
-    auto* chk_base = new QCheckBox("Overlay the estimated noise floor on the plot");
-    chk_base->setChecked(true);
-    chk_base->setToolTip("Seeing the baseline the detector worked from is how you "
-                          "tell a sensible excess threshold from a silly one.");
-    form->addRow("", chk_base);
-
-    // --- Results ----------------------------------------------------------
-    auto* tbl = new QTableWidget(0, 5);
-    tbl->setHorizontalHeaderLabels({"", "Frequency", "Bin", "Excess (dB)", "Width (bins)"});
-    tbl->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    tbl->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
-    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tbl->setSortingEnabled(false);
-    vl->addWidget(tbl, 1);
-
-    auto* status = new QLabel("Press Detect to analyse the spectrum.");
-    status->setWordWrap(true);
-    vl->addWidget(status);
-
-    auto lines = std::make_shared<std::vector<SpectralLine>>();
-    // Where this dialog's noise-floor overlay sits in its plot's trace list,
-    // so a re-detect replaces it instead of stacking another copy (-1: none).
-    // Per dialog: each FFT tab can have its own.
-    auto baseline_marker = std::make_shared<int>(-1);
-
-    // A spectrum in dB and one in linear magnitude need different excess
-    // arithmetic; the detector is told which it got rather than guessing.
-    auto run = [=]() {
-        LineDetectParams prm;
-        prm.baseline_window = sp_win->value();
-        prm.min_excess_db   = static_cast<float>(sp_exc->value());
-        prm.max_width_bins  = sp_wid->value();
-        prm.min_bin         = sp_min->value();
-        prm.input_is_db     = spec_is_db;
-
-        std::vector<float> baseline;
-        std::string err;
-        if (!detectSpectralLines(*spec, prm, *lines, &baseline, err)) {
-            status->setText(QString("<span style='color:%1'>%2</span>")
-                                .arg(currentTheme().danger.name(),
-                                     QString::fromStdString(err).toHtmlEscaped()));
-            return;
-        }
-
-        tbl->setRowCount(static_cast<int>(lines->size()));
-        for (int i = 0; i < static_cast<int>(lines->size()); ++i) {
-            const SpectralLine& ln = (*lines)[static_cast<size_t>(i)];
-
-            auto* chk = new QTableWidgetItem();
-            chk->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-            chk->setCheckState(Qt::Checked);
-            tbl->setItem(i, 0, chk);
-
-            QString freq = QString("bin %1").arg(ln.bin);
-            if (fs_hz > 0.0) {
-                const double hz = binToHz(ln.bin, fft_in_n, fs_hz);
-                if      (hz >= 1e9) freq = QString("%1 GHz").arg(hz / 1e9, 0, 'f', 6);
-                else if (hz >= 1e6) freq = QString("%1 MHz").arg(hz / 1e6, 0, 'f', 4);
-                else if (hz >= 1e3) freq = QString("%1 kHz").arg(hz / 1e3, 0, 'f', 3);
-                else                freq = QString("%1 Hz").arg(hz, 0, 'f', 2);
-            }
-            tbl->setItem(i, 1, new QTableWidgetItem(freq));
-            tbl->setItem(i, 2, new QTableWidgetItem(QString::number(ln.bin)));
-            tbl->setItem(i, 3, new QTableWidgetItem(QString::number(ln.excess_db, 'f', 1)));
-            tbl->setItem(i, 4, new QTableWidgetItem(QString::number(ln.widthBins())));
-        }
-
-        // Mark every detected line's extent on the spectrum plot. The plot's
-        // x-axis is in bins here, which is exactly the marker unit.
-        std::vector<std::pair<int64_t, int64_t>> marks;
-        marks.reserve(lines->size());
-        for (const auto& ln : *lines) marks.emplace_back(ln.lo_bin, ln.hi_bin + 1);
-        pw->setMatchMarkers(marks);
-
-        if (chk_base->isChecked()) {
-            // Trace 0 is the spectrum itself; re-adding the baseline each run
-            // would stack copies, so the previous one is dropped first.
-            pw->removeTracesFrom(*baseline_marker);
-            auto base_ptr = std::make_shared<std::vector<float>>(std::move(baseline));
-            *baseline_marker = pw->traceCount();
-            pw->addTrace(base_ptr, currentTheme().muted, "Noise floor");
-        }
-
-        if (lines->empty()) {
-            status->setText(
-                "No narrowband lines found. Either the capture is clean, or the "
-                "thresholds are too strict — try a lower excess or a wider "
-                "baseline window.");
-        } else {
-            status->setText(QString(
-                "<b>%1 line%2 found</b>, strongest first. Everything checked "
-                "below is what \"Excise checked\" will remove. The band list is "
-                "in <i>pipeline-processed</i> frequency units, matching this "
-                "spectrum, so the excision stage belongs at the end of the "
-                "pipeline — which is where Add puts it.")
-                .arg(lines->size()).arg(lines->size() == 1 ? "" : "s"));
-        }
-    };
-
-    auto* btn_run    = new QPushButton("Detect");
-    auto* btn_excise = new QPushButton("Excise checked…");
-    auto* btn_none   = new QPushButton("Uncheck all");
-    auto* btn_close  = new QPushButton("Close");
-    btn_run->setDefault(true);
-    btn_run->setProperty("primary", true);
-
-    connect(btn_run, &QPushButton::clicked, d, run);
-    connect(btn_none, &QPushButton::clicked, d, [tbl]() {
-        for (int i = 0; i < tbl->rowCount(); ++i)
-            if (auto* it = tbl->item(i, 0)) it->setCheckState(Qt::Unchecked);
-    });
-    connect(btn_close, &QPushButton::clicked, d, &QDialog::close);
-
-    connect(btn_excise, &QPushButton::clicked, d, [=]() {
-        if (!hasActiveDs() || activeDs().is_result) {
-            QMessageBox::information(d, "Excise",
-                "Excision adds a pipeline stage, which needs a trace file tab.");
-            return;
-        }
-        std::vector<SpectralBand> bands;
-        for (int i = 0; i < tbl->rowCount() &&
-                        i < static_cast<int>(lines->size()); ++i) {
-            auto* it = tbl->item(i, 0);
-            if (!it || it->checkState() != Qt::Checked) continue;
-            const SpectralLine& ln = (*lines)[static_cast<size_t>(i)];
-
-            // Bin -> fraction of Nyquist. The last bin *is* Nyquist, so the
-            // divisor is n_bins-1. Half-width comes from the line's measured
-            // extent plus a one-bin margin, because an interferer that does
-            // not sit exactly on a bin has sinc skirts reaching past where its
-            // excess fell below the detection threshold.
-            const double denom  = static_cast<double>(n_bins - 1);
-            const double centre = static_cast<double>(ln.bin) / denom;
-            const double half   =
-                (static_cast<double>(ln.hi_bin - ln.lo_bin) / 2.0 + 1.0) / denom;
-            bands.push_back(SpectralBand{centre, std::max(half, 1.0 / denom)});
-        }
-        if (bands.empty()) {
-            QMessageBox::information(d, "Excise", "Nothing is checked.");
-            return;
-        }
-        // Hand them to the normal excision dialog rather than applying blind:
-        // the user still gets to see, widen, trim or extend the band list, and
-        // to pick the phase mode.
-        if (auto tx = createSpectralExciseTransform(bands)) {
-            const QString nm = QString::fromStdString(tx->name());
-            addTransformToPipeline(tx);
-            statusBar()->showMessage(QString("Added %1 to the pipeline.").arg(nm), 5000);
-        }
-    });
-
-    auto* hl = new QHBoxLayout;
-    hl->addWidget(btn_run);
-    hl->addWidget(btn_excise);
-    hl->addWidget(btn_none);
-    hl->addStretch();
-    hl->addWidget(btn_close);
-    vl->addLayout(hl);
-
-    // Clean the overlay up on close — leaving amber markers and a stray
-    // baseline trace on someone's spectrum after the dialog is gone is
-    // confusing, and the markers mean nothing without the table.
-    connect(d, &QDialog::finished, d, [pw, baseline_marker](int) {
-        pw->clearMatchMarkers();
-        pw->removeTracesFrom(*baseline_marker);
-        *baseline_marker = -1;
-    });
-
-    run();          // detect once up front with the defaults
-    d->show();
-}
-
-// ---------------------------------------------------------------------------
-// Frequency-domain dialog plumbing
-//
-// Everything that removes narrowband interference is configured in real
-// frequency units, because that is how the interference is known: "the BLE
-// carrier", "the switcher runs at 2 MHz", "13.56 MHz reader field". But the
-// transforms themselves only ever see fractions of Nyquist (TRS files can't be
-// relied on to carry a sample rate — see BiquadFilterTransform::cutoff), so
-// every such dialog needs the same two pieces: a way to establish the sample
-// rate, and a frequency entry that converts through it while showing the user
-// both numbers. These helpers are that, shared rather than re-typed three
-// times.
-// ---------------------------------------------------------------------------
-namespace {
-
-static const double kRateUnitMul[4] = {1.0, 1e3, 1e6, 1e9};
-static const char*  kRateUnitName[4] = {"Hz", "kHz", "MHz", "GHz"};
-
-struct RateEntry {
-    QDoubleSpinBox* spin = nullptr;
-    QComboBox*      unit = nullptr;
-    double          file_rate_hz = 0.0;   // 0 when the file doesn't say
-
-    // The rate to actually use: an explicit override beats file metadata,
-    // and 0 means "unknown", which callers must handle rather than divide by.
-    double effectiveHz() const {
-        if (spin && spin->value() > 0.0) {
-            const int ui = unit ? unit->currentIndex() : 0;
-            return spin->value() * kRateUnitMul[(ui >= 0 && ui < 4) ? ui : 0];
-        }
-        return file_rate_hz;
-    }
-};
-
-// scale_x is seconds/sample in TRS. A value of exactly 1.0 is the field's
-// default, i.e. "not set" — treating that as 1 sample/second would put every
-// frequency axis in the wrong place, so it counts as unknown.
-static double fileSampleRateHz(const TrsHeader& h) {
-    return (h.scale_x > 0.0f && h.scale_x < 1.0f)
-               ? 1.0 / static_cast<double>(h.scale_x) : 0.0;
-}
-
-static RateEntry addSampleRateRow(QFormLayout* fl, const TrsHeader& h) {
-    RateEntry re;
-    re.file_rate_hz = fileSampleRateHz(h);
-
-    re.spin = new QDoubleSpinBox;
-    re.spin->setRange(0.0, 1e7);
-    re.spin->setDecimals(4);
-    re.spin->setValue(0.0);
-    re.spin->setSpecialValueText(re.file_rate_hz > 0.0 ? "Use file metadata" : "Not set");
-    re.unit = new QComboBox;
-    for (const char* u : kRateUnitName) re.unit->addItem(u);
-    re.unit->setCurrentIndex(2);   // MHz — the usual SCA capture range
-
-    auto* row = new QWidget;
-    auto* hl  = new QHBoxLayout(row);
-    hl->setContentsMargins(0, 0, 0, 0);
-    hl->addWidget(re.spin);
-    hl->addWidget(re.unit);
-    fl->addRow("Sample rate:", row);
-
-    auto* hint = new QLabel(
-        re.file_rate_hz > 0.0
-            ? QString("File metadata implies %1 samples/sec — leave at 0 to use it.")
-                  .arg(re.file_rate_hz, 0, 'g', 6)
-            : QString("This file carries no sample rate. Set one here to enter "
-                       "frequencies in Hz; otherwise use × Nyquist."));
-    hint->setWordWrap(true);
-    hint->setStyleSheet(themeHintStyle());
-    fl->addRow("", hint);
-    return re;
-}
-
-// A frequency the user types, in whichever unit they pick. Unit index 0 is
-// "× Nyquist" (the transforms' native unit, always available); 1-4 are real
-// frequencies and need a sample rate.
-struct FreqEntry {
-    QDoubleSpinBox* spin = nullptr;
-    QComboBox*      unit = nullptr;
-    QLabel*         echo = nullptr;
-
-    // Fraction of Nyquist, or -1 when the user asked for Hz and no sample
-    // rate is available to convert with.
-    double normalized(double fs_hz) const {
-        if (!spin || !unit) return -1.0;
-        const int ui = unit->currentIndex();
-        if (ui == 0) return spin->value();
-        if (fs_hz <= 0.0) return -1.0;
-        return hzToNormalized(spin->value() * kRateUnitMul[ui - 1], fs_hz);
-    }
-};
-
-// Keeps a live "= 0.1234 × Nyquist (= 12.3 MHz)" readout under a frequency
-// entry. Showing both numbers is the point: normalised frequency is what the
-// transform stores and what a saved chain replays, so the user needs to see it
-// even while typing MHz.
-static void wireFreqEcho(FreqEntry& fe, const RateEntry& re) {
-    auto update = [&fe, &re]() {
-        const double fs = re.effectiveHz();
-        const double nrm = fe.normalized(fs);
-        if (nrm < 0.0) {
-            fe.echo->setText("needs a sample rate to convert");
-            fe.echo->setStyleSheet(themeErrorStyle());
-            return;
-        }
-        QString txt = QString("= %1 × Nyquist").arg(nrm, 0, 'f', 6);
-        if (fs > 0.0) {
-            const double hz = nrm * fs / 2.0;
-            int u = 0;
-            if      (hz >= 1e9) u = 3;
-            else if (hz >= 1e6) u = 2;
-            else if (hz >= 1e3) u = 1;
-            txt += QString("  (= %1 %2)").arg(hz / kRateUnitMul[u], 0, 'f', 4)
-                                          .arg(kRateUnitName[u]);
-        }
-        if (nrm >= 1.0) txt += "  — at or past Nyquist, will be ignored";
-        fe.echo->setText(txt);
-        fe.echo->setStyleSheet(nrm >= 1.0 ? themeErrorStyle() : themeHintStyle());
-    };
-    QObject::connect(fe.spin, &QDoubleSpinBox::valueChanged, fe.echo, update);
-    QObject::connect(fe.unit, QOverload<int>::of(&QComboBox::currentIndexChanged),
-                     fe.echo, update);
-    QObject::connect(re.spin, &QDoubleSpinBox::valueChanged, fe.echo, update);
-    QObject::connect(re.unit, QOverload<int>::of(&QComboBox::currentIndexChanged),
-                     fe.echo, update);
-    update();
-}
-
-static FreqEntry addFreqRow(QFormLayout* fl, const QString& label,
-                            const RateEntry& re, double default_value,
-                            int default_unit, const QString& tooltip) {
-    FreqEntry fe;
-    fe.spin = new QDoubleSpinBox;
-    fe.spin->setRange(0.0, 1e9);
-    fe.spin->setDecimals(6);
-    fe.spin->setValue(default_value);
-    fe.spin->setToolTip(tooltip);
-    fe.unit = new QComboBox;
-    fe.unit->addItem("× Nyquist");
-    for (const char* u : kRateUnitName) fe.unit->addItem(u);
-    fe.unit->setCurrentIndex(default_unit);
-
-    auto* row = new QWidget;
-    auto* hl  = new QHBoxLayout(row);
-    hl->setContentsMargins(0, 0, 0, 0);
-    hl->addWidget(fe.spin);
-    hl->addWidget(fe.unit);
-    fl->addRow(label, row);
-
-    fe.echo = new QLabel;
-    fe.echo->setWordWrap(true);
-    fl->addRow("", fe.echo);
-    wireFreqEcho(fe, re);
-    return fe;
-}
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 // Harmonic Notch — a comb of notches at f0, 2·f0, …
@@ -9452,7 +4568,7 @@ std::shared_ptr<ITransform> MainWindow::createSpectralExciseTransform(
             tbl->setItem(i, 2, new QTableWidgetItem(hz));
         }
     };
-    connect(re.spin, &QDoubleSpinBox::valueChanged, &d, [&]() { refresh(); });
+    connect(re.spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &d, [&]() { refresh(); });
     connect(re.unit, QOverload<int>::of(&QComboBox::currentIndexChanged),
             &d, [&]() { refresh(); });
 
@@ -9567,463 +4683,6 @@ std::shared_ptr<ITransform> MainWindow::createSpectralExciseTransform(
 }
 
 
-
-// ---------------------------------------------------------------------------
-// Leakage vs Frequency — a t-test run per (time window, frequency bin)
-//
-// The counterpart to spectral line detection, and the reason the detector can
-// afford to be conservative. The detector answers "what narrowband energy is
-// in this capture"; this answers "which of it actually leaks". A tall line
-// that shows no t-statistic is interference, and excising it costs nothing;
-// a band that lights up here is signal, and filtering it away would be the
-// expensive mistake.
-//
-// It is also the frequency scan described in the screaming-channel literature,
-// where exploitable leakage was found spread over hundreds of MHz — and where
-// non-harmonic frequencies regularly beat the clock harmonics that
-// interference-focused hardening assumes are the only thing worth protecting.
-//
-// The STFT is applied here rather than being left to the pipeline, so the
-// window/bin geometry is known exactly and the result can be reshaped back
-// into a time-frequency plane instead of arriving as one flat vector.
-// ---------------------------------------------------------------------------
-namespace {
-
-struct SpectralLeakageOut {
-    std::vector<float> t_plane;     // n_windows x n_bins, row-major
-    std::vector<float> max_abs_t;   // per bin, reduced over all windows
-    int32_t n_windows = 0;
-    int32_t n_bins    = 0;
-    int64_t n_group[2] = {0, 0};
-    int32_t skipped   = 0;
-    int32_t discarded = 0;
-    QString err;
-
-    // Every shift actually applied. Its spread is the *residual* misalignment
-    // this run had to live with, and that is the number which decides whether
-    // the time axis of the result means anything — see the warning that
-    // onRunSpectralLeakage() builds from it.
-    std::vector<int32_t> shift_seen;
-    double  shift_stddev = 0.0;
-    int32_t shift_span   = 0;
-};
-
-bool computeSpectralLeakageCore(
-    TrsFile* file,
-    const std::vector<std::shared_ptr<ITransform>>& pipeline,
-    int32_t first, int32_t count,
-    int64_t eff_first_sample, int64_t raw_ns,
-    GroupBy group_by, int stft_window, int stft_hop, int win_fn,
-    const std::vector<int32_t>& shifts, int32_t shifts_first_trace,
-    int64_t read_lo, int64_t read_hi,
-    const std::function<bool(int64_t, int64_t)>& progress,
-    SpectralLeakageOut& out)
-{
-    const TrsHeader& h = file->header();
-    if (read_hi <= read_lo) { read_lo = 0; read_hi = h.num_samples; }
-
-    // Geometry is fixed up front from the *processed* sample count, so every
-    // trace contributes the same shape and the flat accumulator can be folded
-    // back into a plane at the end.
-    int64_t processed = raw_ns;
-    for (const auto& t : pipeline) processed = t->transformedCount(processed);
-
-    STFTMagnitudeTransform stft(stft_window, stft_hop,
-                                 static_cast<STFTMagnitudeTransform::Window>(win_fn));
-    const int64_t n_bins    = stft_window / 2 + 1;
-    const int64_t total     = stft.transformedCount(processed);
-    const int64_t n_windows = (n_bins > 0) ? total / n_bins : 0;
-    if (n_windows < 1) {
-        out.err = "The selected region is shorter than one STFT window after "
-                   "the pipeline. Use a smaller window or a wider region.";
-        return false;
-    }
-
-    TTestAccumulator acc(static_cast<int32_t>(total));
-    std::vector<float> buf(static_cast<size_t>(std::max<int64_t>(raw_ns, total)));
-
-    for (int32_t ti = 0; ti < count; ++ti) {
-        if (progress && !progress(ti, count)) { out.err = "Cancelled."; return false; }
-
-        const int32_t src_idx = first + ti;
-        auto data_bytes = file->readData(src_idx);
-        const int group = group_by.groupOf(data_bytes);
-        if (group < 0) { out.skipped++; continue; }
-
-        // Per-trace alignment shift, looked up by the trace's position in the
-        // *alignment's own* range rather than by ti — `first` may start
-        // anywhere inside it. Same contract as the t-test: a trace outside
-        // that range, or one the aligner marked discarded, is excluded
-        // entirely rather than used unshifted.
-        int32_t shift = 0;
-        if (!shifts.empty()) {
-            const int64_t si = static_cast<int64_t>(src_idx) - shifts_first_trace;
-            if (si < 0 || si >= static_cast<int64_t>(shifts.size())) {
-                out.discarded++; continue;
-            }
-            shift = shifts[static_cast<size_t>(si)];
-            if (shift == kAlignDiscardShift) { out.discarded++; continue; }
-        }
-        out.shift_seen.push_back(shift);
-
-        const int64_t adj_start = eff_first_sample + shift;
-        std::fill(buf.begin(), buf.end(), 0.0f);
-        if (adj_start < read_hi && adj_start + raw_ns > read_lo) {
-            const int64_t s0  = std::max<int64_t>(read_lo, adj_start);
-            const int64_t s1  = std::min<int64_t>(read_hi, adj_start + raw_ns);
-            const int64_t off = s0 - adj_start;
-            if (file->readSamples(src_idx, s0, s1 - s0, buf.data() + off) <= 0) {
-                out.skipped++; continue;
-            }
-        }
-
-        for (const auto& t : pipeline) t->reset();
-        int64_t n = raw_ns;
-        for (const auto& t : pipeline) n = t->apply(buf.data(), n, 0);
-
-        stft.reset();
-        n = stft.apply(buf.data(), n, 0);
-        if (n != total) { out.skipped++; continue; }
-        acc.addTrace(group, buf.data(), static_cast<int32_t>(total));
-    }
-
-    std::vector<float> tv;
-    std::string cerr;
-    if (!acc.compute(tv, cerr)) { out.err = QString::fromStdString(cerr); return false; }
-
-    // Residual-misalignment summary. A spread comparable to (or larger than)
-    // the STFT window means an event does not stay inside one window across
-    // traces, so its energy is split between neighbouring windows and both
-    // t-statistics are diluted.
-    if (!out.shift_seen.empty()) {
-        double mean = 0.0;
-        for (int32_t v : out.shift_seen) mean += v;
-        mean /= static_cast<double>(out.shift_seen.size());
-        double var = 0.0;
-        for (int32_t v : out.shift_seen) { const double d = v - mean; var += d * d; }
-        out.shift_stddev = std::sqrt(var / static_cast<double>(out.shift_seen.size()));
-        const auto mm = std::minmax_element(out.shift_seen.begin(), out.shift_seen.end());
-        out.shift_span = *mm.second - *mm.first;
-    }
-
-    out.n_windows  = static_cast<int32_t>(n_windows);
-    out.n_bins     = static_cast<int32_t>(n_bins);
-    out.n_group[0] = acc.countGroup(0);
-    out.n_group[1] = acc.countGroup(1);
-    out.t_plane    = std::move(tv);
-
-    // Collapse time away: the largest |t| any window reached at each
-    // frequency. Max rather than mean because leakage is usually confined to a
-    // few windows — the moment the operation of interest happens — and
-    // averaging over a long quiet capture would bury it.
-    out.max_abs_t.assign(static_cast<size_t>(n_bins), 0.0f);
-    for (int64_t w = 0; w < n_windows; ++w)
-        for (int64_t b = 0; b < n_bins; ++b) {
-            const float v = std::abs(out.t_plane[static_cast<size_t>(w * n_bins + b)]);
-            if (v > out.max_abs_t[static_cast<size_t>(b)])
-                out.max_abs_t[static_cast<size_t>(b)] = v;
-        }
-    return true;
-}
-
-} // namespace
-
-void MainWindow::onRunSpectralLeakage() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Leakage vs Frequency", "No file loaded.");
-        return;
-    }
-    // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    const TrsHeader& h = run_file->header();
-    if (h.data_length <= 0) {
-        QMessageBox::critical(this, "Leakage vs Frequency",
-            noDataBytesText(*activeDs().file) + "\n"
-            "A fixed-vs-random group label is needed, exactly as for the t-test.");
-        return;
-    }
-
-    const int n_total = h.num_traces;
-    QDialog cfg(this);
-    cfg.setWindowTitle("Leakage vs Frequency — configuration");
-    auto* fl = new QFormLayout(&cfg);
-
-    auto* blurb = new QLabel(
-        "Runs a Welch t-test at every (time window, frequency bin) of an STFT, "
-        "then reports the largest |t| each frequency ever reached.<br><br>"
-        "Use it to tell interference from signal before filtering anything: a "
-        "tall spectral line with no t-statistic is safe to excise, whereas a "
-        "band that lights up here is the leakage itself.");
-    blurb->setWordWrap(true);
-    fl->addRow(blurb);
-
-    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1));
-    auto* sp_count = new QSpinBox; sp_count->setRange(2, n_total); sp_count->setValue(n_total);
-    fl->addRow("First trace:", sp_first);
-    fl->addRow("Count:", sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-
-    auto* sp_s_first = new QSpinBox;
-    sp_s_first->setRange(0, std::max(0, static_cast<int>(h.num_samples) - 1));
-    auto* sp_s_count = new QSpinBox;
-    sp_s_count->setRange(0, static_cast<int>(h.num_samples));
-    sp_s_count->setSpecialValueText("All");
-    fl->addRow("First sample:", sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
-
-    const bool have_param = h.param_map.count("ttest") > 0;
-    auto* picker = new GroupPicker(activeDs().file);
-    if (have_param) picker->selectField("ttest");
-    picker->setEnabled(!have_param);
-    fl->addRow(have_param ? "Group (from \"ttest\" param):" : "Group by:", picker);
-
-    auto* sp_win = new QSpinBox;
-    sp_win->setRange(8, 65536);
-    sp_win->setValue(256);
-    sp_win->setToolTip("STFT window length. Longer = finer frequency resolution but "
-                        "coarser in time, and fewer windows to take a maximum over.");
-    fl->addRow("STFT window:", sp_win);
-
-    auto* sp_ov = new QDoubleSpinBox;
-    sp_ov->setRange(0.0, 0.95);
-    sp_ov->setDecimals(2);
-    sp_ov->setValue(0.5);
-    sp_ov->setToolTip("Window overlap. More overlap means more time windows, so a "
-                       "short leakage event is less likely to straddle a boundary "
-                       "and be split between two windows.");
-    fl->addRow("Overlap:", sp_ov);
-
-    auto* cmb_fn = new QComboBox;
-    cmb_fn->addItems({"Rectangular", "Hann", "Hamming", "Blackman"});
-    cmb_fn->setCurrentIndex(1);
-    fl->addRow("Window function:", cmb_fn);
-
-    RateEntry re = addSampleRateRow(fl, h);
-
-    const bool has_alignment = (activeDs().align_n_samples > 0);
-    const int  n_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    QSpinBox*  sp_tile  = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentGroup(fl, has_alignment,
-        activeDs().align_first_trace, static_cast<int>(activeDs().align_shifts.size()),
-        n_discarded, activeDs().align_tile_size, h.num_samples,
-        activeDs().align_baked_tile, sp_first, sp_count, &sp_tile, &chk_crop);
-
-    // The one thing that most often makes this analysis lie. STFT magnitude
-    // discards phase, and a time shift is a phase ramp, so misalignment
-    // *smaller than the window* is largely absorbed — which is why
-    // frequency-domain SCA is often sold as alignment-free. That only holds
-    // while the leaking event stays inside the same window across traces.
-    // Once the residual jitter pushes it over a window boundary, its energy
-    // splits between two windows and both t-statistics are diluted.
-    auto* jitter_note = new QLabel(
-        "<b>With jittered traces, size the window for the jitter.</b> "
-        "STFT magnitude absorbs a shift smaller than one window — that is why "
-        "frequency-domain analysis tolerates misalignment at all — but only "
-        "while the leaking event stays inside the same window in every trace. "
-        "Aim for a window several times the residual shift spread, and raise "
-        "the overlap to 0.75 so an event near a boundary is still well inside "
-        "some window.<br><br>"
-        "If you aligned on a single pattern, alignment holds near that anchor "
-        "and decays away from it. Read the time-frequency map before trusting "
-        "the time axis: |t| falling off symmetrically either side of the "
-        "anchor is an alignment artefact, not a property of the device.");
-    jitter_note->setWordWrap(true);
-    jitter_note->setStyleSheet(themeNoteStyle());
-    fl->addRow(jitter_note);
-
-    DialogMemory mem("leakage_freq");
-    if (!have_param) picker->remember(mem);
-    mem.bind(sp_win, "stft_window");
-    mem.bind(sp_ov, "overlap");
-    mem.bind(cmb_fn, "window_fn");
-
-    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    bb->button(QDialogButtonBox::Ok)->setText("Run");
-    fl->addRow(bb);
-    connect(bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    mem.restore();
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
-    mem.save();
-
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> use_shifts;
-    int64_t read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved =
-            resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-        use_shifts = resolved.shifts;
-        // Tiled alignment: clamp reads to this tile's own bounds so a shift
-        // cannot pull in a neighbouring tile's samples.
-        if (activeDs().align_tile_size > 0) {
-            read_lo = resolved.first_sample;
-            read_hi = resolved.first_sample + resolved.n_samples;
-        }
-    }
-    const int32_t shifts_first_trace = activeDs().align_first_trace;
-
-    const int32_t first  = sp_first->value();
-    const int32_t count  = sp_count->value();
-    const GroupBy group_by = picker->groupBy();
-    const int     wlen   = sp_win->value();
-    const int     hop    = std::max(1, static_cast<int>(
-                              std::llround(wlen * (1.0 - sp_ov->value()))));
-    const int     win_fn = cmb_fn->currentIndex();
-    const double  fs_hz  = re.effectiveHz();
-
-    const int64_t eff_first_sample = sp_s_first->value();
-    const int64_t raw_ns = (sp_s_count->value() == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(sp_s_count->value(), h.num_samples - eff_first_sample);
-
-    std::shared_ptr<TrsFile> job_file = activeDs().file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-
-    {
-        // Every window's spectrum per trace: the t-test sums (32 bytes per
-        // cell), the trace's STFT and its copy, and the t-plane shown. With
-        // a large overlap this is many times the trace length.
-        int64_t eff = raw_ns;
-        for (const auto& t : job_pipeline) eff = t->transformedCount(eff);
-        const int64_t n_windows = eff >= wlen ? (eff - wlen) / hop + 1 : 0;
-        const int64_t cells = n_windows * (wlen / 2 + 1);
-        if (!confirmMemory(this, cells * (32 + 4 + 4 + 4) + raw_ns * 4, "Leakage vs Frequency",
-                           "Less overlap, a narrower sample range or a Window Resample step in "
-                           "the pipeline needs less."))
-            return;
-    }
-
-    auto out = std::make_shared<SpectralLeakageOut>();
-    const QString title = QString("Leakage vs Frequency — %1 (%2 traces)")
-                              .arg(activeDs().display_name).arg(count);
-
-    jobs_->submit(title,
-        [=](JobContext& ctx) {
-            return computeSpectralLeakageCore(
-                job_file.get(), job_pipeline, first, count,
-                eff_first_sample, raw_ns, group_by, wlen, hop, win_fn,
-                use_shifts, shifts_first_trace, read_lo, read_hi,
-                [&ctx](int64_t done, int64_t total) {
-                    ctx.setProgress(done, total);
-                    return !ctx.cancelled();
-                }, *out);
-        },
-        [=](bool ok) {
-            if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "Leakage vs Frequency failed", out->err);
-                return;
-            }
-            if (out->skipped > 0 || out->discarded > 0)
-                QMessageBox::warning(this, "Leakage vs Frequency",
-                    QString("%1 trace(s) skipped, %2 excluded by the alignment.")
-                        .arg(out->skipped).arg(out->discarded));
-
-            // Say plainly whether the window was big enough for the residual
-            // jitter. Getting this wrong does not fail loudly — it just
-            // quietly lowers every t-statistic, which reads as "no leakage".
-            if (out->shift_stddev > 0.0) {
-                const double ratio = static_cast<double>(wlen) / out->shift_stddev;
-                if (ratio < 4.0) {
-                    QMessageBox::warning(this, "Leakage vs Frequency",
-                        QString("Residual misalignment is large for this window.\n\n"
-                                 "Shift spread: σ = %1 samples (full span %2), "
-                                 "STFT window: %3 samples — only %4× σ.\n\n"
-                                 "A leaking event will not stay inside the same window "
-                                 "across traces, so its energy is split between "
-                                 "neighbouring windows and every |t| here is diluted. "
-                                 "A flat result does not mean the device does not leak.\n\n"
-                                 "Try a window of at least %5 samples, raise the overlap "
-                                 "to 0.75, or align per tile so the alignment holds across "
-                                 "the whole region rather than only near one anchor.")
-                            .arg(out->shift_stddev, 0, 'f', 1)
-                            .arg(out->shift_span)
-                            .arg(wlen)
-                            .arg(ratio, 0, 'f', 1)
-                            .arg(static_cast<int64_t>(std::ceil(out->shift_stddev * 8.0))));
-                }
-            }
-
-            auto curve = std::make_shared<std::vector<float>>(out->max_abs_t);
-            addResultTab(*curve,
-                QString("Leakage vs Frequency — %1/%2 traces, STFT %3, %4 windows%5")
-                    .arg(out->n_group[0]).arg(out->n_group[1])
-                    .arg(wlen).arg(out->n_windows)
-                    .arg(out->shift_stddev > 0.0
-                             ? QString(", shift σ=%1").arg(out->shift_stddev, 0, 'f', 1)
-                             : QString()),
-                themeTraceColor(0), "max |t|");
-
-            PlotWidget* pw = plotWidget();
-            pw->setTraceFilled(0, true);
-            // One-sided threshold: this curve is already |t|, so the usual
-            // symmetric +-4.5 pair would put a line below the axis floor.
-            pw->setThresholdOneSided(true);
-            pw->setThresholds(true, 4.5, -4.5);
-
-            // Bin k of an STFT of length `wlen` sits at k * fs/wlen.
-            if (fs_hz > 0.0) {
-                const double df      = fs_hz / static_cast<double>(wlen);
-                const double nyquist = fs_hz / 2.0;
-                double  us = 1.0; QString un = "Hz";
-                if      (nyquist >= 1e9) { us = 1e9; un = "GHz"; }
-                else if (nyquist >= 1e6) { us = 1e6; un = "MHz"; }
-                else if (nyquist >= 1e3) { us = 1e3; un = "kHz"; }
-                pw->setXScale(df / us, 0.0);
-                pw->setAxisLabels(QString("Frequency (%1)").arg(un), "max |t|");
-            } else {
-                pw->setAxisLabels("Frequency Bin", "max |t|");
-            }
-            pw->resetView();
-
-            // The collapsed curve says *which* frequencies leak; the plane says
-            // when. Both matter — a band that only lights up in one window is a
-            // specific operation, whereas one lit throughout is more likely a
-            // property of the whole capture.
-            auto* btn_map = new QPushButton("Time-frequency map…");
-            const int32_t nw = out->n_windows, nb = out->n_bins;
-            auto plane = std::make_shared<std::vector<float>>(out->t_plane);
-            connect(btn_map, &QPushButton::clicked, pw, [this, plane, nw, nb, wlen]() {
-                auto* dlg = new QDialog(this);
-                dlg->setAttribute(Qt::WA_DeleteOnClose);
-                dlg->setWindowTitle(QString("Leakage t-plane — %1 windows × %2 bins")
-                                        .arg(nw).arg(nb));
-                dlg->resize(1100, 620);
-                auto* hm = new HeatmapWidget(dlg);
-                hm->setMatrix(*plane, nw, nb);
-                hm->setAbsValue(true);        // sign is not informative here
-                hm->setColorScheme(ColorScheme::Viridis);   // magnitudes: sequential map
-                auto* lbl = new QLabel(QString(
-                    "Rows: STFT time windows (0 = start of the region). "
-                    "Columns: frequency bins, 0 = DC, %1 = Nyquist. "
-                    "Brightness is |t|.").arg(nb - 1));
-                lbl->setWordWrap(true);
-                auto* bar   = new QWidget(dlg);
-                auto* bar_l = new QHBoxLayout(bar);
-                bar_l->setContentsMargins(4, 2, 4, 2);
-                bar_l->addWidget(lbl, 1);
-                layoutHeatmapWindow(dlg, hm, {bar}, bar_l, {
-                    panelSection("Annotate", makeHeatmapAnnotateRow(hm, nw, nb, dlg)),
-                });
-                dlg->show();
-            });
-            if (QWidget* bar = activeDs().extra_toolbar) {
-                if (auto* lay = qobject_cast<QHBoxLayout*>(bar->layout()))
-                    lay->insertWidget(0, btn_map);
-                else
-                    btn_map->setParent(bar);
-            } else {
-                btn_map->setParent(pw);
-                btn_map->move(8, 8);
-                btn_map->show();
-            }
-        });
-}
 
 // ---------------------------------------------------------------------------
 // Periodic Subtract — synchronous averaging of a periodic interferer
@@ -10217,6 +4876,36 @@ std::shared_ptr<ITransform> MainWindow::createDemodulateTransform() {
 
 // ---------------------------------------------------------------------------
 
+// A new pipeline stage of registry entry `id`, asking the user for its
+// parameters. The built-in stages have their own editors (createTransform()
+// below); any other entry gets the generic dialog built from its ParamSpecs,
+// or none when it has no parameters.
+std::shared_ptr<ITransform> MainWindow::createTransformById(const QString& id,
+                                                            QJsonObject* params_out) {
+    const TransformInfo* info = TransformRegistry::instance().find(id);
+    if (!info) return nullptr;
+
+    if (info->legacy_index >= 0 && info->describe) {
+        auto tx = createTransform(info->legacy_index);
+        if (tx && params_out) *params_out = info->describe(*tx);
+        return tx;
+    }
+
+    Params params = normalizedParams(info->params, {});
+    if (!info->params.empty()
+        && !editParams(this, info->shortName() + " — parameters", info->summary,
+                       info->params, params))
+        return nullptr;
+    auto tx = info->make(params);
+    if (!tx) {
+        QMessageBox::warning(this, info->shortName(),
+                             "This stage could not be created with these parameters.");
+        return nullptr;
+    }
+    if (params_out) *params_out = params;
+    return tx;
+}
+
 std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
     switch (idx) {
     case 0: return std::make_shared<AbsTransform>();
@@ -10302,7 +4991,7 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
         return std::make_shared<ScaleTransform>(static_cast<float>(v));
     }
     case 7: {
-        QStringList wins = { "Rectangular", "Hann", "Hamming", "Blackman" };
+        const QStringList wins = windowNameList();
         bool ok;
         QString choice = QInputDialog::getItem(this, "FFT Magnitude",
                                                "Window function:", wins, 1, false, &ok);
@@ -10329,7 +5018,7 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
         sp_overlap->setToolTip("Fraction of each window reused by the next one "
                                "(hop = window × (1 - overlap)).");
         auto* cmb = new QComboBox;
-        cmb->addItems({ "Rectangular", "Hann", "Hamming", "Blackman" });
+        cmb->addItems(windowNameList());
         cmb->setCurrentIndex(1);
 
         fl->addRow("Window size (samples):", sp_win);
@@ -10463,19 +5152,23 @@ std::shared_ptr<ITransform> MainWindow::createTransform(int idx) {
 // ---------------------------------------------------------------------------
 // Builds up to max_display aligned traces (raw window per shifts[i]/
 // output_mode, pipeline applied) onto pw. Shared by Align Traces' "Show in
-// New Window"/"Apply to Main View" buttons and the Chain "Align" step.
+// New Window"/"Use Alignment for This Dataset" buttons and the Chain "Align" step.
 // output_mode: 0=avg-pad, 1=zero-pad, 2=crop to common range (untiled only —
 // see mainwindow.h for base_sample/window_len). Returns false (and warns on
 // msg_parent) if crop mode leaves no common range, or a large-allocation
 // warning is declined.
 // ---------------------------------------------------------------------------
-bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& shifts,
+bool MainWindow::buildAlignedTraces(PlotWidget* pw, ResolvedAlignment& alignment,
                                      int32_t first_tr, int output_mode, int max_display,
-                                     QWidget* msg_parent,
-                                     int64_t base_sample, int64_t window_len)
+                                     QWidget* msg_parent, bool replace_main_plot)
 {
-    const TrsHeader& h = activeDs().file->header();
-    if (window_len <= 0) window_len = h.num_samples;
+    const auto file = activeDs().file;
+    const auto pipeline = clonePipeline(activeDs().pipeline);
+    const QPointer<PlotWidget> plot_guard(pw);
+    const TrsHeader& h = file->header();
+    const auto& shifts = alignment.shifts;
+    const int64_t base_sample = alignment.first_sample;
+    const int64_t window_len = alignment.n_samples;
     // A non-default window means the caller resolved one tile's own bounds —
     // "Crop to common range" doesn't make sense there (per-tile crop bounds
     // reassembling into one trace is ambiguous), so it's only honored when
@@ -10483,26 +5176,13 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
     const bool tiled_window = (base_sample != 0 || window_len != h.num_samples);
     int32_t num_tr = static_cast<int32_t>(shifts.size());
 
-    int64_t out_start, out_len;
+    int64_t out_start = base_sample, out_len = window_len;
     if (output_mode == 2 && !tiled_window) {
-        int64_t crop_start = 0;
-        int64_t crop_end   = h.num_samples;
-        for (int i = 0; i < num_tr; i++) {
-            int64_t s = shifts[static_cast<size_t>(i)];
-            if (s == kAlignDiscardShift) continue;   // excluded — ignore for crop range
-            crop_start = std::max(crop_start, -s);
-            crop_end   = std::min(crop_end, h.num_samples - s);
-        }
-        if (crop_end <= crop_start) {
-            QMessageBox::warning(msg_parent, "Align Traces",
-                "No common valid range after cropping (shifts too large).");
+        QString err;
+        if (!cropRangeForShifts(shifts, first_tr, first_tr, num_tr, h.num_samples, out_start, out_len, err)) {
+            QMessageBox::warning(msg_parent, "Align Traces", err);
             return false;
         }
-        out_start = crop_start;
-        out_len   = crop_end - crop_start;
-    } else {
-        out_start = base_sample;
-        out_len   = window_len;
     }
     // Valid raw-sample bounds for the shift-adjusted read below: the whole
     // file untiled, one tile's own [base_sample, +window_len) when tiled.
@@ -10511,40 +5191,37 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
 
     // Effective sample count after the processing pipeline — an expanding
     // stage (e.g. STFT) needs a larger buffer than out_len.
-    int64_t effective_len = out_len;
-    for (const auto& t : activeDs().pipeline)
-        effective_len = t->transformedCount(effective_len);
+    const int64_t buf_len = peakCountForRaw(pipeline, out_len);
 
     // Memory estimate: an expanding pipeline stage (e.g. STFT) combined with
     // "Full trace" mode (out_len = the entire raw trace) can need far more
     // memory than the raw file itself, especially for "Show in New Window"
-    // (and the Chain step) which — unlike "Apply to Main View" — has no cap
+    // (and the Chain step) which — unlike "Use Alignment for This Dataset" — has no cap
     // on how many traces it builds. Warn before allocating instead of
     // crashing partway through.
-    {
-        int64_t n_kept = 0;
-        for (int i = 0; i < num_tr; i++)
-            if (shifts[static_cast<size_t>(i)] != kAlignDiscardShift) n_kept++;
-        int64_t n_to_build = std::min<int64_t>(n_kept, max_display);
-        int64_t bytes_per_trace = std::max(out_len, effective_len)
-                                 * static_cast<int64_t>(sizeof(float));
-        int64_t total_bytes = bytes_per_trace * n_to_build;
-        if (!confirmMemory(msg_parent, total_bytes,
-                           QString("Building %1 aligned trace(s)").arg(n_to_build)))
-            return false;
+    const int to_build = static_cast<int>(std::min<int64_t>(max_display,
+        std::count_if(shifts.begin(), shifts.end(), [](int32_t shift) { return shift != kAlignDiscardShift; })));
+    const int64_t bytes_per_trace = buf_len * static_cast<int64_t>(sizeof(float));
+    if (!confirmMemory(msg_parent, bytes_per_trace * to_build,
+                       QString("Building %1 aligned trace(s)").arg(to_build)))
+        return false;
+    if (!plot_guard) return false;
+    if (replace_main_plot) {
+        if (!returnToFile(file, msg_parent)) return false;
+        saveSnapshot();
+        pw->clearTraces();
     }
 
     int shown = 0;
     struct BusyEnd { MainWindow* w; ~BusyEnd() { w->hideBusy(); } } busy_end{this};
-    const int to_build = static_cast<int>(std::min<int64_t>(max_display,
-        std::count_if(shifts.begin(), shifts.end(), [](int32_t s) { return s != kAlignDiscardShift; })));
     for (int i = 0; i < num_tr && shown < max_display; i++) {
         int64_t shift = static_cast<int64_t>(shifts[static_cast<size_t>(i)]);
         if (shift == kAlignDiscardShift) continue;   // below correlation threshold
         showBusy("Building aligned traces…", shown, to_build);
+        if (!plot_guard) return false;
 
         auto data = std::make_shared<std::vector<float>>(
-            static_cast<size_t>(std::max(out_len, effective_len)), 0.0f);
+            static_cast<size_t>(buf_len), 0.0f);
 
         int64_t raw_start = out_start + shift;
         int64_t raw_end   = raw_start + out_len;
@@ -10553,7 +5230,7 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
         int64_t dst_off   = src_start - raw_start;
 
         if (src_start < src_end)
-            activeDs().file->readSamples(first_tr + i, src_start,
+            file->readSamples(first_tr + i, src_start,
                                    src_end - src_start,
                                    data->data() + static_cast<size_t>(dst_off));
 
@@ -10577,9 +5254,9 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
         // Apply the processing pipeline so the displayed/baked trace is the
         // aligned *result of the pipeline* — the same processed signal the
         // alignment search itself matched against, not the raw trace.
-        for (const auto& t : activeDs().pipeline) t->reset();
+        for (const auto& t : pipeline) t->reset();
         int64_t n_out = out_len;
-        for (const auto& t : activeDs().pipeline)
+        for (const auto& t : pipeline)
             n_out = t->apply(data->data(), n_out, 0);
         data->resize(static_cast<size_t>(std::max<int64_t>(0, n_out)));
 
@@ -10591,13 +5268,15 @@ bool MainWindow::buildAlignedTraces(PlotWidget* pw, const std::vector<int32_t>& 
                          .arg(shift));
         shown++;
     }
+    alignment.first_sample = out_start;
+    alignment.n_samples = out_len;
     return true;
 }
 
 // ---------------------------------------------------------------------------
 // Commits shifts (possibly a tile-flattened array, when tile_size > 0) as
 // the active dataset's alignment and bakes a NUM_COLORS preview of tile_idx
-// into the main plot — exactly what Align Traces' "Apply to Main View" does,
+// into the main plot — exactly what Align Traces' "Use Alignment for This Dataset" does,
 // factored out so the Chain "Align" step can reuse it after running
 // alignByPeak/alignByXCorr (or runTiledAlignment) itself.
 // ---------------------------------------------------------------------------
@@ -10605,58 +5284,33 @@ bool MainWindow::computeAndStoreAlignment(const std::vector<int32_t>& shifts, in
                                            int output_mode, int32_t tile_size, int32_t tile_idx,
                                            QWidget* msg_parent, QString& err)
 {
-    const TrsHeader& h = activeDs().file->header();
-
-    // Resolve tile_idx's own plain per-trace shifts + sample window out of
-    // `shifts` — untiled (tile_size==0), this is `shifts` itself with the
-    // whole-file window.
-    ResolvedAlignment resolved = sliceAlignmentTile(shifts, tile_size, h.num_samples, tile_idx,
-                                                      0, h.num_samples);
-
-    // Crop-mode range (untiled only — "Crop to common range" is disabled in
-    // the UI when tiled, since per-tile crop bounds reassembling into one
-    // trace is ambiguous; a stale tiled step still requesting it silently
-    // falls back to the tile's own window here instead of crashing).
-    int64_t out_start = resolved.first_sample, out_len = resolved.n_samples;
-    if (output_mode == 2 && tile_size <= 0) {
-        int32_t num_tr = static_cast<int32_t>(shifts.size());
-        int64_t crop_start = 0, crop_end = h.num_samples;
-        for (int i = 0; i < num_tr; i++) {
-            int32_t sraw = shifts[static_cast<size_t>(i)];
-            if (sraw == kAlignDiscardShift) continue;   // excluded — ignore for crop range
-            int64_t s = static_cast<int64_t>(sraw);
-            crop_start = std::max(crop_start, -s);
-            crop_end   = std::min(crop_end, h.num_samples - s);
-        }
-        if (crop_end > crop_start) { out_start = crop_start; out_len = crop_end - crop_start; }
+    if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+        err = "No trace tab is active to store the alignment on.";
+        return false;
     }
+    const auto file = activeDs().file;
+    const auto& h = file->header();
+    auto resolved = sliceAlignmentTile(shifts, tile_size, h.num_samples, tile_idx, 0, h.num_samples);
+    if (tile_size > 0 && output_mode == 2) output_mode = 1;
 
-    // Store alignment state (including any kAlignDiscardShift entries) for
-    // later reuse by t-test/CPA/cross-correlation/export.
-    saveSnapshot();
-    activeDs().align_first_trace  = first_tr;
-    activeDs().align_first_sample = out_start;
-    activeDs().align_n_samples    = out_len;
-    activeDs().align_shifts.assign(shifts.begin(), shifts.end());
-    activeDs().align_tile_size    = tile_size;
-    activeDs().align_baked_tile   = tile_idx;
-
-    // Show only NUM_COLORS representative traces in the main plot. These
-    // are in-memory baked-in traces — mark as not file-backed so drag-align
-    // on them won't overwrite the stored alignment state.
-    // buildAlignedTraces() already applied activeDs().pipeline to produce
-    // them, so the plot's own live transforms must stay empty here —
-    // otherwise the pipeline would be applied a second time on top of the
-    // already-processed result.
-    plotWidget()->clearTraces();
-    if (!buildAlignedTraces(plotWidget(), resolved.shifts, first_tr, output_mode, NUM_COLORS,
-                             msg_parent, resolved.first_sample, resolved.n_samples)) {
+    if (!buildAlignedTraces(plotWidget(), resolved, first_tr, output_mode, NUM_COLORS, msg_parent, true) ||
+        !returnToFile(file, msg_parent)) {
         err = "Failed to build aligned preview.";
         return false;
     }
+
+    Dataset& ds = activeDs();
+    ds.align_first_trace = first_tr;
+    ds.align_first_sample = resolved.first_sample;
+    ds.align_n_samples = resolved.n_samples;
+    ds.align_shifts = shifts;
+    ds.align_tile_size = tile_size;
+    ds.align_baked_tile = tile_idx;
+    ds.plot_file_backed = false;
+
+    // The preview already contains the processed samples.
     plotWidget()->setTransforms({});
     plotWidget()->resetView();
-    activeDs().plot_file_backed = false;
     preparePlot("Drawing the aligned traces…");
     updateUndoButton();   // also refreshes btn_unapply_'s enabled state
     return true;
@@ -10752,1316 +5406,6 @@ void MainWindow::refreshPatternBands(Dataset& ds) {
     ds.plot_widget->setPatternBands(bands);
 }
 
-void MainWindow::onPatternEditor() {
-    if (pattern_dlg_) { pattern_dlg_->raise(); pattern_dlg_->activateWindow(); return; }
-    if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
-        QMessageBox::information(this, "Patterns", "Open a trace file first.");
-        return;
-    }
-
-    // The editor stays bound to the file it was opened on, even if another
-    // tab becomes active meanwhile.
-    std::weak_ptr<TrsFile> bound = activeDs().file;
-    auto dsIndex = [this, bound]() -> int {
-        auto f = bound.lock();
-        if (!f) return -1;
-        for (size_t i = 0; i < datasets_.size(); i++)
-            if (!datasets_[i].is_result && datasets_[i].file == f) return static_cast<int>(i);
-        return -1;
-    };
-    const TrsHeader& h = activeDs().file->header();
-    const int32_t n_total = h.num_traces;
-
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle("Patterns — " + activeDs().display_name);
-    dlg->resize(760, 560);
-    pattern_dlg_ = dlg;
-    // An alignment job can finish after this editor was closed (and another
-    // opened): its completion only rebuilds the editor it was started from.
-    const QPointer<QDialog> this_editor = dlg;
-    auto* vl = new QVBoxLayout(dlg);
-
-    auto* hint = new QLabel(
-        "Mark the regions you want to analyse — add a Window Resample stage first if the "
-        "structure is hard to see. Each pattern is aligned on its own and only its shifts are "
-        "kept; the t-test can then use them on the raw traces.");
-    hint->setWordWrap(true);
-    vl->addWidget(hint);
-
-    // Positions can be shown in the units of the (resampled) signal on the
-    // plot — easier to relate to what you see — or in raw samples; edits are
-    // converted back to exact raw positions either way.
-    auto* cmb_units = new QComboBox;
-    cmb_units->addItems({"Pipeline samples (as on the plot)", "Raw samples"});
-    cmb_units->setToolTip("Units for Start, End, Length and Search. Pipeline samples are the "
-                          "positions of the resampled signal you align on; patterns are always "
-                          "stored and applied in raw samples.");
-    {
-        auto* row = new QHBoxLayout;
-        row->addWidget(new QLabel("Positions in:"));
-        row->addWidget(cmb_units);
-        row->addStretch();
-        vl->addLayout(row);
-    }
-
-    enum Col { CName, CStart, CEnd, CLen, CSearch, CMethod, CMinCorr, CResult, NCols };
-    auto* tbl = new QTableWidget(0, NCols);
-    tbl->setHorizontalHeaderLabels({"Name", "Start", "End", "Length", "Search ±", "Method",
-                                    "Min corr.", "Result"});
-    tbl->horizontalHeader()->setSectionResizeMode(CResult, QHeaderView::Stretch);
-    tbl->setColumnWidth(CName, 110);
-    for (int c : {CStart, CEnd, CLen, CSearch}) tbl->setColumnWidth(c, 80);
-    tbl->setColumnWidth(CMethod, 150);
-    tbl->setColumnWidth(CMinCorr, 90);
-    tbl->verticalHeader()->setVisible(false);
-    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
-    tbl->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    tbl->setToolTip("Start, End, Length and Search are in raw samples; editing Length moves End. "
-                    "Select rows (Ctrl/Shift-click) to align only those.");
-    tbl->horizontalHeaderItem(CMinCorr)->setToolTip(
-        "Cross-correlation only: traces whose best correlation with the template is below "
-        "this are excluded from the pattern. off = keep every trace.");
-    vl->addWidget(tbl, 1);
-
-    auto* btn_draw   = new QPushButton("Draw on Plot");
-    auto* btn_redraw = new QPushButton("Redraw Selected");
-    btn_redraw->setToolTip("Your next drag on the plot replaces the selected pattern's region "
-                           "(name and settings stay); then Align Selected again");
-    btn_draw->setCheckable(true);
-    btn_draw->setToolTip("Drag across the plot to add a pattern; stays on until you click again");
-    auto* btn_view   = new QPushButton("Add Current View");
-    auto* btn_repeat = new QPushButton("Repeat…");
-    btn_repeat->setToolTip("Copy the selected pattern N times at a fixed period (e.g. cipher rounds)");
-    auto* btn_remove = new QPushButton("Remove");
-    auto* btn_clear  = new QPushButton("Clear All");
-    vl->addWidget(widgetRow({btn_draw, btn_redraw, btn_view, btn_repeat, btn_remove, btn_clear}));
-
-    auto* grp = new QGroupBox("Alignment");
-    auto* fl  = new QFormLayout(grp);
-    // Start from the traces loaded in the view (like Align Traces): first =
-    // the view's first trace, count = the rest of the file, template = that
-    // same first trace. The template is an absolute trace index, as in Align
-    // Traces.
-    const int32_t loaded_first = std::clamp(activeDs().plot_first_trace, 0, std::max(0, n_total - 1));
-    auto* sp_first = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1));
-    sp_first->setValue(loaded_first);
-    auto* sp_count = new QSpinBox; sp_count->setRange(2, std::max(2, n_total));
-    sp_count->setValue(std::max(2, n_total - loaded_first));
-    auto* sp_ref   = new QSpinBox; sp_ref->setRange(0, std::max(0, n_total - 1));
-    sp_ref->setValue(loaded_first);
-    sp_ref->setToolTip("Absolute index of the template trace; must lie within the traces above");
-    // Keep the template inside [first, first + count).
-    auto clampRef = [=]() {
-        const int lo = sp_first->value();
-        const int hi = std::min(n_total - 1, lo + sp_count->value() - 1);
-        if (sp_ref->value() < lo) sp_ref->setValue(lo);
-        if (sp_ref->value() > hi) sp_ref->setValue(hi);
-    };
-    connect(sp_first, QOverload<int>::of(&QSpinBox::valueChanged), dlg, clampRef);
-    connect(sp_count, QOverload<int>::of(&QSpinBox::valueChanged), dlg, clampRef);
-    connect(sp_ref,   &QSpinBox::editingFinished, dlg, clampRef);
-    auto* sp_refn  = new QSpinBox; sp_refn->setRange(1, 1000); sp_refn->setValue(1);
-    sp_refn->setToolTip("Average this many traces into the template (only helps if they are "
-                        "already roughly aligned)");
-    auto* chk_refine = new QCheckBox("Refine to the exact raw sample");
-    chk_refine->setChecked(true);
-    chk_refine->setToolTip("After aligning on the resampled signal, re-match at full resolution "
-                           "within one resampling step");
-    auto* chk_strip = new QCheckBox("Remove the pipeline stages once every pattern is aligned");
-    chk_strip->setChecked(true);
-    chk_strip->setToolTip("The resampling and filters only help you see and align the patterns; "
-                          "the t-test should normally run on the raw traces. They stay while some "
-                          "patterns are still unaligned, so you can align them one at a time.");
-    fl->addRow("Traces:", widgetRow({new QLabel("first"), sp_first, new QLabel("count"), sp_count}));
-    fl->addRow("Template:", widgetRow({new QLabel("trace"), sp_ref, new QLabel("average"), sp_refn}));
-    fl->addRow(chk_refine);
-    fl->addRow(chk_strip);
-    vl->addWidget(grp);
-
-    auto* lbl_on = new QLabel;
-    lbl_on->setWordWrap(true);
-    lbl_on->setTextFormat(Qt::RichText);
-    vl->addWidget(lbl_on);
-    auto* lbl_status = new QLabel;
-    lbl_status->setWordWrap(true);
-    vl->addWidget(lbl_status);
-
-    auto* btn_load  = new QPushButton("Load Shifts…");
-    auto* btn_save  = new QPushButton("Save Shifts…");
-    auto* btn_close = new QPushButton("Close");
-    auto* btn_align_sel = new QPushButton("Align Selected");
-    btn_align_sel->setToolTip("Align only the selected patterns (Ctrl/Shift-click rows)");
-    auto* btn_align = new QPushButton("Align All");
-    btn_align->setProperty("primary", true);
-    auto* bottom = new QHBoxLayout;
-    bottom->addWidget(btn_load);
-    bottom->addWidget(btn_save);
-    bottom->addStretch();
-    bottom->addWidget(btn_close);
-    bottom->addWidget(btn_align_sel);
-    bottom->addWidget(btn_align);
-    vl->addLayout(bottom);
-
-    // Which pipeline alignment uses: the view's own if it has one (and that
-    // becomes the remembered one), otherwise the one the patterns were last
-    // aligned on — so clearing the view's pipeline afterwards doesn't send
-    // later re-alignments to the full-resolution raw traces.
-    auto alignmentPipeline = [this](const Dataset& ds) -> const std::vector<std::shared_ptr<ITransform>>& {
-        return ds.pipeline.empty() ? ds.pattern_pipeline : ds.pipeline;
-    };
-    // Raw <-> displayed units (see cmb_units).
-    struct Units { bool pipe = false; std::vector<std::shared_ptr<ITransform>> pl; int64_t step = 1; };
-    auto currentUnits = [=]() {
-        Units u;
-        const int i = dsIndex();
-        if (i < 0) return u;
-        u.pl = alignmentPipeline(datasets_[static_cast<size_t>(i)]);
-        u.step = std::max<int64_t>(1, rawStartForProcessedIndex(u.pl, 1, h.num_samples));
-        u.pipe = cmb_units->currentIndex() == 0 && u.step > 1;
-        return u;
-    };
-    auto toDisplay = [=](const Units& u, int64_t raw) {
-        return u.pipe ? processedCountForRaw(u.pl, raw) : raw;
-    };
-    auto describePipeline = [](const std::vector<std::shared_ptr<ITransform>>& pl) {
-        QStringList names;
-        for (const auto& t : pl) names << QString::fromStdString(t->name());
-        return names.join(" → ");
-    };
-
-    // ---- model <-> table ----
-    auto refreshing = std::make_shared<bool>(false);
-    // Cell widgets inside the table re-render the table, which is built by
-    // rebuild itself; a weak handle avoids a reference cycle.
-    auto rebuild_holder = std::make_shared<std::function<void()>>();
-    std::weak_ptr<std::function<void()>> rebuild_ref = rebuild_holder;
-    auto rebuild = [=]() {
-        const int idx = dsIndex();
-        *refreshing = true;
-        tbl->setRowCount(0);
-        if (idx >= 0) {
-            const auto& pats = datasets_[static_cast<size_t>(idx)].patterns;
-            tbl->setRowCount(static_cast<int>(pats.size()));
-            for (int r = 0; r < static_cast<int>(pats.size()); r++) {
-                const auto& p = pats[static_cast<size_t>(r)];
-                auto* it_name = new QTableWidgetItem(QString::fromStdString(p.def.name));
-                it_name->setForeground(themeTraceColor(r));
-                tbl->setItem(r, CName,   it_name);
-                const Units un = currentUnits();
-                const int64_t ds_ = toDisplay(un, p.def.raw_start), de_ = toDisplay(un, p.def.raw_end);
-                tbl->setItem(r, CStart,  new QTableWidgetItem(QString::number(ds_)));
-                tbl->setItem(r, CEnd,    new QTableWidgetItem(QString::number(de_)));
-                tbl->setItem(r, CLen,    new QTableWidgetItem(QString::number(de_ - ds_)));
-                for (int c : {CStart, CEnd, CLen})
-                    tbl->item(r, c)->setToolTip(QString("raw samples: %1 – %2 (length %3)")
-                        .arg(p.def.raw_start).arg(p.def.raw_end).arg(p.def.raw_end - p.def.raw_start));
-                auto* it_search = new QTableWidgetItem(QString::number(
-                    un.pipe ? static_cast<int64_t>(std::llround(static_cast<double>(p.def.search_half) / un.step))
-                            : static_cast<int64_t>(p.def.search_half)));
-                {
-                    // In units of the signal alignment runs on: a window of a
-                    // couple of resampled samples can't catch real jitter.
-                    const auto& pl = alignmentPipeline(datasets_[static_cast<size_t>(idx)]);
-                    const int64_t L = std::max<int64_t>(1, p.def.raw_end - p.def.raw_start);
-                    const int64_t pl_len = processedCountForRaw(pl, L);
-                    const double step = pl_len > 0 ? static_cast<double>(L) / pl_len : 1.0;
-                    const double in_steps = p.def.search_half / step;
-                    if (step > 1.5) {
-                        it_search->setToolTip(QString("±%1 raw samples = ±%2 samples of the resampled "
-                                                      "signal it is aligned on").arg(p.def.search_half)
-                                                  .arg(in_steps, 0, 'f', 1));
-                        if (in_steps < 3.0) {
-                            it_search->setForeground(currentTheme().warn);
-                            it_search->setToolTip(it_search->toolTip() + QString(" — too narrow to "
-                                                  "catch real misalignment; widen it, e.g. to 50 pipeline "
-                                                  "samples (%1 raw).").arg(static_cast<int64_t>(step * 50)));
-                        }
-                    }
-                }
-                tbl->setItem(r, CSearch, it_search);
-                auto* sp_mc = new QDoubleSpinBox;
-                sp_mc->setRange(0.0, 1.0);
-                sp_mc->setSingleStep(0.05);
-                sp_mc->setDecimals(2);
-                sp_mc->setSpecialValueText("off");
-                sp_mc->setValue(p.def.min_corr > 0.0f ? p.def.min_corr : 0.0);
-                sp_mc->setEnabled(p.def.method == PatternDef::Method::XCorr);
-                sp_mc->setToolTip(tbl->horizontalHeaderItem(CMinCorr)->toolTip());
-                connect(sp_mc, QOverload<double>::of(&QDoubleSpinBox::valueChanged), dlg, [=](double v) {
-                    const int i = dsIndex();
-                    if (i < 0 || r >= static_cast<int>(datasets_[static_cast<size_t>(i)].patterns.size())) return;
-                    auto& pat = datasets_[static_cast<size_t>(i)].patterns[static_cast<size_t>(r)];
-                    pat.def.min_corr = v > 0.0 ? static_cast<float>(v) : -2.0f;
-                    if (pat.res.aligned) {   // excluded traces lost their shift — realign
-                        pat.res = PatternResult{};
-                        if (auto f = rebuild_ref.lock()) QTimer::singleShot(0, dlg, *f);
-                    }
-                });
-                tbl->setCellWidget(r, CMinCorr, sp_mc);
-                QString res = "not aligned";
-                QColor res_col;
-                if (p.res.aligned) {
-                    const int64_t total = static_cast<int64_t>(p.res.shifts.size());
-                    const int64_t kept  = total - p.res.discarded;
-                    const int pct = total > 0 ? static_cast<int>(std::lround(100.0 * kept / total)) : 0;
-                    res = QString("kept %1 / %2 (%3%)").arg(kept).arg(total).arg(pct);
-                    if (!std::isnan(p.res.median_score))
-                        res += QString(" · median r %1").arg(p.res.median_score, 0, 'f', 2);
-                    if (p.res.at_limit > 0)
-                        res += QString(" · %1 at search limit").arg(p.res.at_limit);
-                    // Few traces kept usually means the region or template is off:
-                    // redraw it and align it again.
-                    if (pct < 25)      res_col = currentTheme().danger;
-                    else if (pct < 50 || p.res.at_limit > total / 10) res_col = currentTheme().warn;
-                }
-                auto* it_res = new QTableWidgetItem(res);
-                if (res_col.isValid()) {
-                    it_res->setForeground(res_col);
-                    it_res->setToolTip("Few traces matched well, or many matched only at the edge of "
-                                       "the search window (their real position is probably outside "
-                                       "it). Try a wider Search ±, Redraw Selected around clearer "
-                                       "structure, or a lower Min corr.");
-                }
-                it_res->setFlags(it_res->flags() & ~Qt::ItemIsEditable);
-                tbl->setItem(r, CResult, it_res);
-                auto* cmb = new QComboBox;
-                cmb->addItems({"Cross-correlation", "Peak"});
-                cmb->setCurrentIndex(static_cast<int>(p.def.method));
-                connect(cmb, QOverload<int>::of(&QComboBox::currentIndexChanged), dlg, [=](int m) {
-                    const int i = dsIndex();
-                    if (i < 0 || r >= static_cast<int>(datasets_[static_cast<size_t>(i)].patterns.size())) return;
-                    auto& pat = datasets_[static_cast<size_t>(i)].patterns[static_cast<size_t>(r)];
-                    pat.def.method = static_cast<PatternDef::Method>(m);
-                    pat.res = PatternResult{};
-                    if (QWidget* w = tbl->cellWidget(r, CMinCorr))
-                        w->setEnabled(m == static_cast<int>(PatternDef::Method::XCorr));
-                    refreshPatternBands(datasets_[static_cast<size_t>(i)]);
-                    if (auto f = rebuild_ref.lock()) QTimer::singleShot(0, dlg, *f);
-                });
-                tbl->setCellWidget(r, CMethod, cmb);
-            }
-            refreshPatternBands(datasets_[static_cast<size_t>(idx)]);
-        }
-        *refreshing = false;
-        int aligned = 0, n = tbl->rowCount();
-        if (idx >= 0) for (const auto& p : datasets_[static_cast<size_t>(idx)].patterns) aligned += p.res.aligned;
-        if (idx >= 0) {
-            const Dataset& dsx = datasets_[static_cast<size_t>(idx)];
-            const auto& pl = alignmentPipeline(dsx);
-            if (pl.empty())
-                lbl_on->setText("<b>Aligning on:</b> the raw traces. For long patterns add a "
-                                "<i>Window Resample</i> stage first — it is much faster, and the "
-                                "shifts are still refined to the exact sample.");
-            else if (dsx.pipeline.empty())
-                lbl_on->setText(QString("<b>Aligning on:</b> %1 <i>(the pipeline the patterns "
-                                        "were aligned on; the view itself shows raw traces)</i>")
-                                    .arg(describePipeline(pl).toHtmlEscaped()));
-            else
-                lbl_on->setText(QString("<b>Aligning on:</b> %1").arg(describePipeline(pl).toHtmlEscaped()));
-        }
-        lbl_status->setText(idx < 0 ? "The file this editor was opened on is closed."
-                                    : QString("%1 pattern%2, %3 aligned.").arg(n).arg(n == 1 ? "" : "s").arg(aligned));
-        btn_align->setEnabled(idx >= 0 && n > 0);
-        btn_align_sel->setEnabled(idx >= 0 && !tbl->selectionModel()->selectedRows().isEmpty());
-        btn_save->setEnabled(idx >= 0 && aligned > 0);
-        updateStateIndicators();
-    };
-    *rebuild_holder = rebuild;
-    {
-        const int i = dsIndex();
-        bool view_decimates = false, align_decimates = false;
-        if (i >= 0) {
-            const Dataset& d0 = datasets_[static_cast<size_t>(i)];
-            view_decimates  = rawStartForProcessedIndex(d0.pipeline, 1, h.num_samples) > 1;
-            align_decimates = rawStartForProcessedIndex(alignmentPipeline(d0), 1, h.num_samples) > 1;
-        }
-        cmb_units->setCurrentIndex(view_decimates ? 0 : 1);
-        cmb_units->setEnabled(align_decimates);
-        connect(cmb_units, QOverload<int>::of(&QComboBox::currentIndexChanged), dlg, [=](int) { rebuild(); });
-    }
-    // Keep the holder alive exactly as long as the dialog (the cell widgets
-    // only hold a weak reference to it).
-    connect(dlg, &QObject::destroyed, dlg, [rebuild_holder]() {});
-    connect(tbl, &QTableWidget::itemChanged, dlg, [=](QTableWidgetItem* it) {
-        if (*refreshing) return;
-        const int i = dsIndex();
-        if (i < 0) return;
-        auto& pats = datasets_[static_cast<size_t>(i)].patterns;
-        const int r = it->row();
-        if (r < 0 || r >= static_cast<int>(pats.size())) return;
-        auto& d = pats[static_cast<size_t>(r)].def;
-        bool ok = true;
-        // Typed values are in the displayed units; store raw positions.
-        const Units un = currentUnits();
-        auto rawStart = [&](qlonglong v) { return un.pipe ? rawStartForProcessedIndex(un.pl, v, h.num_samples) : static_cast<int64_t>(v); };
-        auto rawEnd   = [&](qlonglong v) { return un.pipe ? rawCountForProcessedCount(un.pl, v, h.num_samples) : static_cast<int64_t>(v); };
-        switch (it->column()) {
-        case CName:   d.name = it->text().toStdString(); break;
-        case CStart:  { const qlonglong v = it->text().toLongLong(&ok); if (ok) d.raw_start = std::clamp<int64_t>(rawStart(v), 0, h.num_samples); } break;
-        case CEnd:    { const qlonglong v = it->text().toLongLong(&ok); if (ok) d.raw_end = std::clamp<int64_t>(rawEnd(v), 0, h.num_samples); } break;
-        case CLen:    { const qlonglong v = it->text().toLongLong(&ok);
-                        if (ok && v >= 1) {
-                            const int64_t end = un.pipe ? rawEnd(toDisplay(un, d.raw_start) + v) : d.raw_start + v;
-                            if (end - d.raw_start >= 4) d.raw_end = std::clamp<int64_t>(end, 0, h.num_samples);
-                        } } break;
-        case CSearch: { const qlonglong v = it->text().toLongLong(&ok);
-                        if (ok) d.search_half = static_cast<int32_t>(std::clamp<int64_t>(
-                            un.pipe ? v * un.step : v, 1, h.num_samples)); } break;
-        default: return;
-        }
-        if (d.raw_end < d.raw_start) std::swap(d.raw_start, d.raw_end);
-        if (it->column() != CName) pats[static_cast<size_t>(r)].res = PatternResult{};
-        QTimer::singleShot(0, dlg, rebuild);   // re-render (also reverts unparsable input)
-    });
-
-    auto addPattern = [=](int64_t a, int64_t b) {
-        const int i = dsIndex();
-        if (i < 0 || b - a < 4) return;
-        auto& pats = datasets_[static_cast<size_t>(i)].patterns;
-        Pattern p;
-        p.def.name = "P" + std::to_string(pats.size() + 1);
-        p.def.raw_start = std::min(a, b);
-        p.def.raw_end   = std::max(a, b);
-        // ±¼ of the pattern: wide enough for the jitter a resampled view
-        // shows (no fixed cap — at a 2000× resample even 100k raw samples
-        // are only 50 steps of the signal being aligned).
-        p.def.search_half = static_cast<int32_t>(std::clamp<int64_t>((p.def.raw_end - p.def.raw_start) / 4,
-                                                                     8, std::max<int64_t>(8, h.num_samples / 2)));
-        p.def.min_corr    = 0.7f;   // keep only traces that clearly match the template
-        pats.push_back(std::move(p));
-        rebuild();
-    };
-
-    // ---- drawing on the plot ----
-    auto draw_conn = std::make_shared<QMetaObject::Connection>();
-    auto redraw_row = std::make_shared<int>(-1);   // >= 0: the next drag replaces this pattern
-    auto stopDrawing = [=]() {
-        QObject::disconnect(*draw_conn);
-        const int i = dsIndex();
-        if (i >= 0 && datasets_[static_cast<size_t>(i)].plot_widget) {
-            datasets_[static_cast<size_t>(i)].plot_widget->setCropAutoConfirm(false);
-            if (datasets_[static_cast<size_t>(i)].plot_widget->mode() == InteractionMode::CropSelect)
-                datasets_[static_cast<size_t>(i)].plot_widget->setMode(InteractionMode::Pan);
-        }
-        resetInteractionModeToPan();
-    };
-    connect(btn_draw, &QPushButton::toggled, dlg, [=](bool on) {
-        const int i = dsIndex();
-        if (!on || i < 0) { stopDrawing(); return; }
-        tab_bar_->setCurrentIndex(i);
-        PlotWidget* pw = datasets_[static_cast<size_t>(i)].plot_widget;
-        mode_group_->setExclusive(false);
-        for (QAbstractButton* b : mode_group_->buttons()) b->setChecked(false);
-        mode_group_->setExclusive(true);
-        pw->setCropAutoConfirm(true);
-        pw->setMode(InteractionMode::CropSelect);
-        // React only to a newly drawn range; removing it again (below) or the
-        // user's own Range Editor ranges must not turn into patterns.
-        auto known = std::make_shared<size_t>(pw->cropRanges().size());
-        *draw_conn = connect(pw, &PlotWidget::cropRangesChanged, dlg, [=]() {
-            const auto& cr = pw->cropRanges();
-            if (cr.size() <= *known) { *known = cr.size(); return; }
-            const auto [a, b] = cr.back();
-            *known = cr.size() - 1;
-            pw->removeCropRangeAt(static_cast<int>(cr.size()) - 1);
-            const int row = *redraw_row;
-            const int di  = dsIndex();
-            if (row >= 0 && di >= 0
-                && row < static_cast<int>(datasets_[static_cast<size_t>(di)].patterns.size())
-                && std::abs(b - a) >= 4) {
-                auto& pat = datasets_[static_cast<size_t>(di)].patterns[static_cast<size_t>(row)];
-                pat.def.raw_start = std::min(a, b);
-                pat.def.raw_end   = std::max(a, b);
-                pat.res = PatternResult{};
-                *redraw_row = -1;
-                btn_draw->setChecked(false);   // one redraw per click
-                if (auto f = rebuild_ref.lock()) (*f)();
-                tbl->selectRow(row);
-                return;
-            }
-            addPattern(a, b);
-        });
-    });
-    connect(mode_group_, &QButtonGroup::idClicked, btn_draw, [btn_draw]() { btn_draw->setChecked(false); });
-    connect(btn_draw, &QPushButton::toggled, dlg, [=](bool on) { if (!on) *redraw_row = -1; });
-    connect(btn_redraw, &QPushButton::clicked, dlg, [=]() {
-        const auto sel = tbl->selectionModel()->selectedRows();
-        if (sel.size() != 1) {
-            QMessageBox::information(dlg, "Redraw", "Select one pattern to redraw.");
-            return;
-        }
-        btn_draw->setChecked(false);
-        *redraw_row = sel.front().row();
-        btn_draw->setChecked(true);   // reuses the drawing mode; the handler sees redraw_row
-    });
-    connect(btn_view, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
-        PlotWidget* pw = datasets_[static_cast<size_t>(i)].plot_widget;
-        addPattern(pw->viewStart(), pw->viewEnd());
-    });
-    connect(btn_remove, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        const int r = tbl->currentRow();
-        if (i < 0 || r < 0) return;
-        auto& pats = datasets_[static_cast<size_t>(i)].patterns;
-        if (r < static_cast<int>(pats.size())) pats.erase(pats.begin() + r);
-        rebuild();
-    });
-    connect(btn_clear, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0 || datasets_[static_cast<size_t>(i)].patterns.empty()) return;
-        if (QMessageBox::question(dlg, "Patterns", "Remove all patterns and their shifts?")
-                != QMessageBox::Yes) return;
-        datasets_[static_cast<size_t>(i)].patterns.clear();
-        rebuild();
-    });
-    connect(btn_repeat, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        const int r = tbl->currentRow();
-        if (i < 0 || r < 0) { QMessageBox::information(dlg, "Repeat", "Select a pattern first."); return; }
-        const PatternDef base = datasets_[static_cast<size_t>(i)].patterns[static_cast<size_t>(r)].def;
-        QDialog d(dlg);
-        d.setWindowTitle("Repeat pattern");
-        auto* f = new QFormLayout(&d);
-        auto* sp_n = new QSpinBox; sp_n->setRange(1, 1000); sp_n->setValue(9);
-        auto* sp_p = new QSpinBox; sp_p->setRange(1, std::max<int>(1, static_cast<int>(h.num_samples)));
-        sp_p->setValue(static_cast<int>(std::max<int64_t>(1, base.raw_end - base.raw_start)));
-        f->addRow("Copies to add:", sp_n);
-        f->addRow("Period (raw samples):", sp_p);
-        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        bb->button(QDialogButtonBox::Ok)->setText("Add");
-        f->addRow(bb);
-        connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
-        connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
-        if (d.exec() != QDialog::Accepted) return;
-        auto& pats = datasets_[static_cast<size_t>(dsIndex())].patterns;
-        for (int k = 1; k <= sp_n->value(); k++) {
-            Pattern p;
-            p.def = base;
-            p.def.raw_start = base.raw_start + static_cast<int64_t>(k) * sp_p->value();
-            p.def.raw_end   = base.raw_end   + static_cast<int64_t>(k) * sp_p->value();
-            if (p.def.raw_end > h.num_samples) break;
-            p.def.name = base.name + " #" + std::to_string(k + 1);
-            pats.push_back(std::move(p));
-        }
-        rebuild();
-    });
-
-    // ---- shifts files ----
-    connect(btn_save, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
-        const QString path = QFileDialog::getSaveFileName(dlg, "Save pattern shifts",
-            recentDir("chain"), "Shift tables (*.csv);;All files (*)");
-        if (path.isEmpty()) return;
-        updateRecentDir("chain", path);
-        std::string err;
-        if (!savePatternShifts(path.toStdString(), datasets_[static_cast<size_t>(i)].patterns, err))
-            QMessageBox::critical(dlg, "Save failed", QString::fromStdString(err));
-    });
-    connect(btn_load, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
-        const QString path = QFileDialog::getOpenFileName(dlg, "Load pattern shifts",
-            recentDir("chain"), "Shift tables (*.csv *.txt);;All files (*)");
-        if (path.isEmpty()) return;
-        updateRecentDir("chain", path);
-        std::vector<Pattern> pats;
-        std::string err;
-        if (!loadPatternShifts(path.toStdString(), h.num_samples, pats, err)) {
-            QMessageBox::critical(dlg, "Load failed", QString::fromStdString(err));
-            return;
-        }
-        tab_bar_->setCurrentIndex(i);
-        saveSnapshot();
-        datasets_[static_cast<size_t>(i)].patterns = std::move(pats);
-        rebuild();
-    });
-
-    // ---- align all ----
-    auto alignRows = [=](std::vector<int> rows) {
-        const int i = dsIndex();
-        if (i < 0 || rows.empty()) return;
-        btn_draw->setChecked(false);
-        Dataset& ds = datasets_[static_cast<size_t>(i)];
-        std::vector<PatternDef> defs;
-        for (int row : rows) {
-            const auto& p = ds.patterns[static_cast<size_t>(row)];
-            PatternDef d = p.def;
-            d.refine_raw = chk_refine->isChecked();
-            // Absolute template index -> offset within the aligned traces.
-            d.ref_offset = std::clamp(sp_ref->value() - sp_first->value(), 0,
-                                      std::max(0, std::min(sp_count->value(), n_total - sp_first->value()) - 1));
-            d.ref_count  = sp_refn->value();
-            defs.push_back(d);
-        }
-        std::shared_ptr<TrsFile> file = ds.file;
-        std::vector<std::shared_ptr<ITransform>> pipeline;
-        for (const auto& t : alignmentPipeline(ds)) pipeline.push_back(t->clone());
-        const int32_t first = sp_first->value();
-        const int32_t count = std::min(sp_count->value(), n_total - first);
-        const bool strip = chk_strip->isChecked();
-        auto results = std::make_shared<std::vector<PatternResult>>(defs.size());
-        auto err = std::make_shared<std::string>();
-        btn_align->setEnabled(false);
-        btn_align_sel->setEnabled(false);
-        lbl_status->setText("Aligning…");
-
-        jobs_->submit(QString("Align %1 pattern%2 — %3").arg(defs.size())
-                          .arg(defs.size() == 1 ? "" : "s").arg(ds.display_name),
-            [=](JobContext& ctx) {
-                const int64_t per = 1000;
-                for (size_t k = 0; k < defs.size(); k++) {
-                    auto prog = [&](int done, int total) {
-                        ctx.setProgress(static_cast<int64_t>(k) * per + (total > 0 ? per * done / total : 0),
-                                        per * static_cast<int64_t>(defs.size()));
-                        return !ctx.cancelled();
-                    };
-                    if (!alignPattern(file.get(), pipeline, first, count, defs[k],
-                                      (*results)[k], prog, *err)) {
-                        *err = "\"" + defs[k].name + "\": " + *err;
-                        return false;
-                    }
-                }
-                return true;
-            },
-            [=](bool ok) {
-                const int j = dsIndex();
-                if (j < 0) return;
-                if (!ok) {
-                    if (*err != "Cancelled." && err->find("Cancelled.") == std::string::npos)
-                        QMessageBox::critical(this, "Pattern alignment failed", QString::fromStdString(*err));
-                    if (this_editor) rebuild();
-                    return;
-                }
-                tab_bar_->setCurrentIndex(j);
-                saveSnapshot();   // undoable, including the pipeline change below
-                Dataset& d = datasets_[static_cast<size_t>(j)];
-                // Remember what these patterns were aligned on.
-                d.pattern_pipeline.clear();
-                for (const auto& t : pipeline) d.pattern_pipeline.push_back(t->clone());
-                for (size_t k = 0; k < rows.size(); k++) {
-                    const size_t row = static_cast<size_t>(rows[k]);
-                    // Skip if the pattern was removed or moved meanwhile.
-                    if (row >= d.patterns.size() || d.patterns[row].def.raw_start != defs[k].raw_start
-                        || d.patterns[row].def.raw_end != defs[k].raw_end) continue;
-                    d.patterns[row].def = defs[k];      // keep the template/refine settings used
-                    d.patterns[row].res = (*results)[k];
-                }
-                const bool all_aligned = std::all_of(d.patterns.begin(), d.patterns.end(),
-                    [](const Pattern& p) { return p.res.aligned; });
-                if (strip && all_aligned && !d.pipeline.empty()) {
-                    d.pipeline.clear();
-                    rebuildTransformList();
-                    d.plot_widget->setTransforms(d.pipeline);
-                    onApplyTraces();
-                }
-                refreshPatternBands(d);
-                updateStateIndicators();
-                if (this_editor) rebuild();
-            });
-    };
-    connect(btn_align, &QPushButton::clicked, dlg, [=]() {
-        const int i = dsIndex();
-        if (i < 0) return;
-        std::vector<int> rows(datasets_[static_cast<size_t>(i)].patterns.size());
-        std::iota(rows.begin(), rows.end(), 0);
-        alignRows(rows);
-    });
-    connect(btn_align_sel, &QPushButton::clicked, dlg, [=]() {
-        std::vector<int> rows;
-        for (const QModelIndex& m : tbl->selectionModel()->selectedRows()) rows.push_back(m.row());
-        std::sort(rows.begin(), rows.end());
-        alignRows(rows);
-    });
-    connect(tbl->selectionModel(), &QItemSelectionModel::selectionChanged, dlg, [=]() {
-        btn_align_sel->setEnabled(dsIndex() >= 0 && !tbl->selectionModel()->selectedRows().isEmpty());
-    });
-
-    connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
-    // On close, not on destroyed: the dialog is also destroyed as a child
-    // while MainWindow is being torn down, when datasets_ is already gone.
-    connect(dlg, &QDialog::finished, dlg, [stopDrawing]() { stopDrawing(); });
-    rebuild();
-    dlg->show();
-}
-
-void MainWindow::onAlignTraces() {
-    showAlignDialog(nullptr);
-}
-
-void MainWindow::showAlignDialog(std::function<void(const ChainStep&)> onAddToChain)
-{
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Align Traces", "No file loaded.");
-        return;
-    }
-    // A non-modal dialog: by the time a button here is pressed another tab
-    // may be active. Its actions go back to this file first (returnToFile).
-    const std::shared_ptr<TrsFile> dlg_file = activeDs().file;
-    const TrsHeader& h = activeDs().file->header();
-
-    // Every range control below (reference region, search window, drag-to-
-    // select) is expressed in *pipeline-processed* sample units, not raw —
-    // with a decimating pipeline stage active, that's the domain the user
-    // actually cares about, and it lets the raw window read+processed per
-    // candidate trace stay as small as the request needs instead of the
-    // caller having to over-provision a raw count "just in case". Converted
-    // back to raw right before calling alignByPeak/alignByXCorr, which still
-    // take raw sample positions/counts (see rawCountForProcessedCount()).
-    // Identity when there's no pipeline, so this is a no-op in the common case.
-    const int64_t proc_total = processedCountForRaw(activeDs().pipeline, h.num_samples);
-
-    auto* dlg = new QDialog(this);
-    dlg->setWindowTitle("Align Traces");
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    auto* vl = new QVBoxLayout(dlg);
-
-    // ── Parameters ───────────────────────────────────────────────────────────
-    auto* grp = new QGroupBox("Parameters");
-    auto* fl  = new QFormLayout(grp);
-
-    // Reference trace
-    auto* sp_ref = new QSpinBox;
-    sp_ref->setRange(0, h.num_traces - 1);
-    sp_ref->setValue(spin_first_->value());
-    sp_ref->setToolTip("Absolute trace index used as the alignment template.");
-
-    // Optional averaging: build the template from the elementwise average of
-    // this many consecutive traces starting at Reference trace, instead of
-    // that one trace alone. A less noisy template — but only an improvement
-    // if those traces are already close to aligned with each other; averaging
-    // jittered traces blurs the very feature being searched for. Default 1 =
-    // today's exact single-trace behavior.
-    auto* sp_ref_count = new QSpinBox;
-    sp_ref_count->setRange(1, h.num_traces);
-    sp_ref_count->setValue(1);
-    sp_ref_count->setToolTip(
-        "Average this many consecutive traces (starting at Reference trace) "
-        "into the template instead of using a single trace — reduces noise "
-        "in the template, but only helps if those traces are already close "
-        "to aligned with each other. 1 = use the reference trace alone.");
-
-    // Reference region — in pipeline-processed sample units (see note above).
-    auto* sp_ref_first = new QSpinBox;
-    sp_ref_first->setRange(0, static_cast<int>(std::max<int64_t>(0, proc_total - 1)));
-    sp_ref_first->setToolTip("Pipeline-processed sample index (after any active pipeline stages).");
-    auto* sp_ref_len = new QSpinBox;
-    sp_ref_len->setRange(2, static_cast<int>(std::max<int64_t>(2, proc_total)));
-    sp_ref_len->setValue(static_cast<int>(std::min<int64_t>(200, proc_total)));
-    sp_ref_len->setToolTip("Length in pipeline-processed samples.");
-
-    // Seed from first crop range if one exists (crop ranges are always raw —
-    // the plot's own coordinate system — so convert to processed here).
-    if (!plotWidget()->cropRanges().empty()) {
-        auto [cs, ce] = plotWidget()->cropRanges()[0];
-        int64_t pcs = processedCountForRaw(activeDs().pipeline, cs);
-        int64_t pce = processedCountForRaw(activeDs().pipeline, ce);
-        sp_ref_first->setValue(static_cast<int>(pcs));
-        sp_ref_len->setValue(static_cast<int>(std::max<int64_t>(2, pce - pcs)));
-    }
-
-    // "Draw on plot" button — puts the main plot into CropSelect mode;
-    // when the user draws a region the spinboxes update automatically.
-    auto* btn_draw = new QPushButton("Draw on plot →");
-    btn_draw->setToolTip("Switch the main plot to crop-select mode.\n"
-                         "Drag to mark the reference region — releasing the "
-                         "mouse confirms it immediately, no Enter needed.");
-
-    connect(btn_draw, &QPushButton::clicked, dlg, [=]() {
-        plotWidget()->clearCropRanges();
-        plotWidget()->setCropAutoConfirm(true);
-        plotWidget()->setMode(InteractionMode::CropSelect);
-        btn_draw->setText("Drawing… (drag on plot)");
-        btn_draw->setEnabled(false);
-    });
-
-    // A QObject parented to dlg so the connection is torn down when the dialog
-    // closes, even if the user never finishes drawing.
-    auto* crop_guard = new QObject(dlg);
-    connect(plotWidget(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = plotWidget()->cropRanges();
-        if (ranges.empty()) return;
-        auto [s, e] = ranges.back();
-        int64_t ps = processedCountForRaw(activeDs().pipeline, s);
-        int64_t pe = processedCountForRaw(activeDs().pipeline, e);
-        sp_ref_first->setValue(static_cast<int>(ps));
-        sp_ref_len->setValue(static_cast<int>(std::max<int64_t>(2, pe - ps)));
-        // Restore normal mode and re-enable button
-        plotWidget()->setCropAutoConfirm(false);
-        plotWidget()->setMode(InteractionMode::Pan);
-        btn_draw->setText("Draw on plot →");
-        btn_draw->setEnabled(true);
-    });
-
-    // Restore Pan mode if the dialog is closed mid-draw
-    connect(dlg, &QDialog::finished, dlg, [=](int) {
-        plotWidget()->setCropAutoConfirm(false);
-        if (plotWidget()->mode() == InteractionMode::CropSelect)
-            plotWidget()->setMode(InteractionMode::Pan);
-    });
-
-    auto* region_row = new QWidget;
-    auto* region_hl  = new QHBoxLayout(region_row);
-    region_hl->setContentsMargins(0, 0, 0, 0);
-    region_hl->addWidget(new QLabel("First:"));
-    region_hl->addWidget(sp_ref_first);
-    region_hl->addWidget(new QLabel("Length:"));
-    region_hl->addWidget(sp_ref_len);
-    region_hl->addWidget(btn_draw);
-    region_hl->addStretch();
-
-    // Tile size — 0 (default) is today's untiled behavior. >0 splits each
-    // trace into num_samples/tile_size independent tiles and computes one
-    // shift per (trace, tile) pair — see runTiledAlignment().
-    auto* sp_tile_size = new QSpinBox;
-    sp_tile_size->setRange(0, static_cast<int>(std::min<int64_t>(INT32_MAX, h.num_samples)));
-    sp_tile_size->setValue(0);
-    sp_tile_size->setSpecialValueText("Whole trace");
-    sp_tile_size->setToolTip(
-        "Split each trace into num_samples/tile_size independent tiles and align "
-        "each (trace, tile) pair separately — e.g. a capture that repeats the same "
-        "operation N times back-to-back. Must evenly divide the trace's raw sample "
-        "count. 0 = whole trace (today's untiled behavior).\n"
-        "The reference region above is relative to the start of each tile, not the "
-        "start of the trace. Keep the search half-window within one tile — this is "
-        "not enforced, and a too-large search window can pull in a neighboring "
-        "tile's samples.");
-
-    // Method
-    auto* combo_method = new QComboBox;
-    combo_method->addItem("Peak alignment");
-    combo_method->addItem("Cross-correlation");
-    combo_method->setToolTip(
-        "Peak: each trace's highest peak within the search window is matched "
-        "to the reference peak.\n"
-        "Cross-correlation: the reference region is used as a template; "
-        "the lag with maximum normalised correlation is used.");
-
-    // Search window — also in pipeline-processed sample units.
-    auto* sp_search = new QSpinBox;
-    sp_search->setRange(1, static_cast<int>(std::max<int64_t>(1, proc_total / 2)));
-    sp_search->setValue(static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, proc_total / 2))));
-    sp_search->setToolTip("Maximum shift to consider (± pipeline-processed samples "
-                          "around the reference position).");
-
-    // Peak mode row (hidden for XCorr)
-    auto* peak_row = new QWidget;
-    auto* peak_hl  = new QHBoxLayout(peak_row);
-    peak_hl->setContentsMargins(0, 0, 0, 0);
-    auto* combo_peak = new QComboBox;
-    combo_peak->addItem("Absolute max  |v|");
-    combo_peak->addItem("Signed max");
-    peak_hl->addWidget(new QLabel("Peak mode:"));
-    peak_hl->addWidget(combo_peak);
-    peak_hl->addStretch();
-
-    // Discard-below-threshold row (Cross-correlation only)
-    auto* corr_row = new QWidget;
-    auto* corr_hl  = new QHBoxLayout(corr_row);
-    corr_hl->setContentsMargins(0, 0, 0, 0);
-    auto* chk_discard = new QCheckBox("Discard below correlation:");
-    auto* sp_min_corr = new QDoubleSpinBox;
-    sp_min_corr->setRange(-1.0, 1.0);
-    sp_min_corr->setSingleStep(0.05);
-    sp_min_corr->setDecimals(2);
-    sp_min_corr->setValue(0.5);
-    sp_min_corr->setEnabled(false);
-    chk_discard->setToolTip(
-        "Traces whose best normalised cross-correlation (NCC, -1..1) against "
-        "the reference falls below this value are excluded rather than "
-        "shifted — from this dialog's own output, and later from t-test/CPA/"
-        "cross-correlation if the stored alignment is reused.");
-    connect(chk_discard, &QCheckBox::toggled, sp_min_corr, &QDoubleSpinBox::setEnabled);
-    corr_hl->addWidget(chk_discard);
-    corr_hl->addWidget(sp_min_corr);
-    corr_hl->addStretch();
-
-    connect(combo_method, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            dlg, [peak_row, corr_row](int idx) {
-                peak_row->setVisible(idx == 0);
-                corr_row->setVisible(idx == 1);
-            });
-    // Cross-correlation is the usual choice, so it's the default.
-    combo_method->setCurrentIndex(1);
-    peak_row->setVisible(false);
-    corr_row->setVisible(true);
-
-    // Traces to align
-    auto* sp_tr_first = new QSpinBox;
-    sp_tr_first->setRange(0, h.num_traces - 1);
-    sp_tr_first->setValue(spin_first_->value());
-    auto* sp_tr_count = new QSpinBox;
-    sp_tr_count->setRange(1, h.num_traces);
-    sp_tr_count->setValue(spin_count_->value());
-
-    auto* tr_row = new QWidget;
-    auto* tr_hl  = new QHBoxLayout(tr_row);
-    tr_hl->setContentsMargins(0, 0, 0, 0);
-    tr_hl->addWidget(new QLabel("First:"));
-    tr_hl->addWidget(sp_tr_first);
-    tr_hl->addWidget(new QLabel("Count:"));
-    tr_hl->addWidget(sp_tr_count);
-    auto* btn_tr_all = new QPushButton("All");
-    btn_tr_all->setToolTip("First = 0, Count = every trace in the file.");
-    int32_t h_num_traces = h.num_traces;
-    connect(btn_tr_all, &QPushButton::clicked, dlg, [sp_tr_first, sp_tr_count, h_num_traces]() {
-        sp_tr_first->setValue(0);
-        sp_tr_count->setValue(h_num_traces);
-    });
-    tr_hl->addWidget(btn_tr_all);
-    tr_hl->addStretch();
-
-    fl->addRow("Reference trace:",   sp_ref);
-    fl->addRow("Average reference over (traces):", sp_ref_count);
-    fl->addRow("Reference region (pipeline samples):", region_row);
-    fl->addRow("Tile size (samples, 0 = whole trace):", sp_tile_size);
-    fl->addRow("Method:",            combo_method);
-    fl->addRow("Search window ± (pipeline samples):", sp_search);
-    fl->addRow(peak_row);
-    fl->addRow(corr_row);
-    fl->addRow("Traces:",            tr_row);
-    vl->addWidget(grp);
-
-    auto* run_row = new QWidget;
-    auto* run_hl  = new QHBoxLayout(run_row);
-    run_hl->setContentsMargins(0, 0, 0, 0);
-    auto* btn_run = new QPushButton("Run");
-    auto* btn_load_shifts = new QPushButton("Load Shifts from File…");
-    btn_load_shifts->setToolTip(
-        "Load a previously-exported (trace,offset) shift table instead of "
-        "running a search — e.g. shifts computed elsewhere, or with some "
-        "traces manually omitted.");
-    run_hl->addWidget(btn_run);
-    run_hl->addWidget(btn_load_shifts);
-    vl->addWidget(run_row);
-
-    // ── Results (shown after a successful run) ────────────────────────────────
-    // Tile selector — shown only when the current result is tiled (Run with
-    // Tile size > 0, or a loaded shift table, which is always untiled).
-    // Drives showResults()'s displayed slice, "Show in New Window…"'s
-    // preview, and the tile Apply to Main View bakes.
-    auto* result_tile_row = new QWidget;
-    auto* result_tile_hl  = new QHBoxLayout(result_tile_row);
-    result_tile_hl->setContentsMargins(0, 0, 0, 0);
-    result_tile_hl->addWidget(new QLabel("Tile:"));
-    auto* sp_result_tile = new QSpinBox;
-    sp_result_tile->setRange(0, 0);
-    result_tile_hl->addWidget(sp_result_tile);
-    result_tile_hl->addStretch();
-    result_tile_row->setVisible(false);
-    vl->addWidget(result_tile_row);
-
-    auto* tbl = new QTableWidget(0, 3);
-    tbl->setHorizontalHeaderLabels({"Trace", "Shift (samples)", "Correlation"});
-    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tbl->horizontalHeader()->setStretchLastSection(true);
-    tbl->setMaximumHeight(220);
-    tbl->hide();
-    vl->addWidget(tbl);
-
-    auto* lbl_discard_summary = new QLabel;
-    lbl_discard_summary->setWordWrap(true);
-    lbl_discard_summary->hide();
-    vl->addWidget(lbl_discard_summary);
-
-    // Output mode selector + show button (hidden until run completes)
-    auto* output_row = new QWidget;
-    auto* output_hl  = new QHBoxLayout(output_row);
-    output_hl->setContentsMargins(0, 0, 0, 0);
-    auto* combo_output = new QComboBox;
-    combo_output->addItem("Full trace — pad with average");
-    combo_output->addItem("Full trace — pad with zeros");
-    combo_output->addItem("Crop to common range");
-    combo_output->setToolTip(
-        "Pad with average: fill the shifted-in region with the mean of each trace.\n"
-        "Pad with zeros: fill with 0.\n"
-        "Crop: trim all traces to the sample range where every trace has real data.\n"
-        "Crop is unavailable when tiled — per-tile crop bounds reassembling into "
-        "one trace is ambiguous.");
-    // "Crop to common range" doesn't make sense when tiled (see tooltip
-    // above) — disable that combo entry, and bounce a current selection of
-    // it back to avg-pad, whenever Tile size is set.
-    auto* combo_output_model = qobject_cast<QStandardItemModel*>(combo_output->model());
-    auto updateCropAvailability = [=]() {
-        bool tiled_now = sp_tile_size->value() > 0;
-        if (combo_output_model) {
-            if (auto* item = combo_output_model->item(2)) item->setEnabled(!tiled_now);
-        }
-        if (tiled_now && combo_output->currentIndex() == 2)
-            combo_output->setCurrentIndex(0);
-    };
-    connect(sp_tile_size, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
-            [updateCropAvailability](int){ updateCropAvailability(); });
-    updateCropAvailability();
-    auto* btn_show  = new QPushButton("Show in New Window…");
-    auto* btn_apply = new QPushButton(onAddToChain ? "Apply to Main View + Add to Chain"
-                                                     : "Apply to Main View");
-    btn_apply->setToolTip(onAddToChain
-        ? "Replace the main plot with the aligned traces, and capture these exact "
-          "parameters (method, range, reference, region, search window, threshold, "
-          "output mode) as an Align step in the chain being built."
-        : "Replace the main plot with the aligned traces.");
-    auto* btn_export_shifts = new QPushButton("Export Shifts…");
-    btn_export_shifts->setToolTip(
-        "Save the (trace,offset) table shown above to a text file — omitted/"
-        "discarded traces are left out, so it can later be reloaded with "
-        "some traces intentionally excluded.");
-    output_hl->addWidget(combo_output);
-    output_hl->addWidget(btn_show);
-    output_hl->addWidget(btn_apply);
-    output_hl->addWidget(btn_export_shifts);
-    output_row->hide();
-    vl->addWidget(output_row);
-
-    // Shared mutable state between Run and Show. result_ptr->shifts is the
-    // flattened tile-aware array when result_tile_size_ptr's value is > 0
-    // (size == num_traces*n_tiles), a plain per-trace array otherwise —
-    // result_first_tr_ptr remembers the first_tr that produced it, so the
-    // Tile selector's own valueChanged handler (which has no other way to
-    // know it) can re-run showResults() with the right trace numbering.
-    auto result_ptr           = std::make_shared<AlignResult>();
-    auto result_tile_size_ptr = std::make_shared<int32_t>(0);
-    auto result_first_tr_ptr  = std::make_shared<int32_t>(0);
-
-    // Populates the results table + reveals the output controls from
-    // whatever's currently in result_ptr — shared by a live Run and by
-    // loading a shift table from a file, so both end up in the same state.
-    // When tiled, result_ptr->shifts is the flattened
-    // shifts[local_trace*n_tiles+tile_idx] array — iterates local_trace and
-    // indexes accordingly, showing first_tr+local_trace (not first_tr+i) in
-    // the Trace column, same as every other tile-aware consumer.
-    auto showResults = [=](int32_t first_tr) {
-        const int32_t tsz = *result_tile_size_ptr;
-        const int32_t n_tiles = tsz > 0
-            ? static_cast<int32_t>(h.num_samples / tsz) : 1;
-        const int32_t sel_tile = std::clamp(
-            static_cast<int32_t>(sp_result_tile->value()), 0, std::max(0, n_tiles - 1));
-        const int32_t num_tr = (tsz > 0 && n_tiles > 0)
-            ? static_cast<int32_t>(result_ptr->shifts.size()) / n_tiles
-            : static_cast<int32_t>(result_ptr->shifts.size());
-        const auto& scores = result_ptr->scores;
-        int n_discarded = 0;
-        tbl->setRowCount(0);
-        for (int local_trace = 0; local_trace < num_tr; local_trace++) {
-            int idx = (tsz > 0) ? local_trace * n_tiles + sel_tile : local_trace;
-            int row = tbl->rowCount();
-            tbl->insertRow(row);
-            const int32_t shift = result_ptr->shifts[static_cast<size_t>(idx)];
-            const bool discarded = (shift == kAlignDiscardShift);
-            if (discarded) n_discarded++;
-
-            auto* item_trace = new QTableWidgetItem(QString::number(first_tr + local_trace));
-            auto* item_shift = new QTableWidgetItem(
-                discarded ? QString("discarded") : QString::number(shift));
-            auto* item_score = new QTableWidgetItem(
-                (idx < static_cast<int>(scores.size()))
-                    ? QString::number(scores[static_cast<size_t>(idx)], 'f', 3)
-                    : QString());
-            if (discarded) {
-                for (auto* item : {item_trace, item_shift, item_score}) {
-                    item->setBackground(QColor(255, 200, 200));
-                    item->setForeground(QColor(150, 0, 0));
-                }
-            }
-            tbl->setItem(row, 0, item_trace);
-            tbl->setItem(row, 1, item_shift);
-            tbl->setItem(row, 2, item_score);
-        }
-        tbl->show();
-
-        if (n_discarded > 0) {
-            lbl_discard_summary->setText(
-                QString("%1 of %2 traces discarded/omitted.").arg(n_discarded).arg(num_tr));
-            lbl_discard_summary->show();
-        } else {
-            lbl_discard_summary->hide();
-        }
-
-        result_tile_row->setVisible(tsz > 0);
-        if (tsz > 0) {
-            QSignalBlocker blocker(sp_result_tile);   // avoid re-entering showResults
-            sp_result_tile->setRange(0, std::max(0, n_tiles - 1));
-            sp_result_tile->setValue(sel_tile);
-        }
-        output_row->show();
-        dlg->adjustSize();
-    };
-    connect(sp_result_tile, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
-            [=](int){ showResults(*result_first_tr_ptr); });
-
-    // ── Run ──────────────────────────────────────────────────────────────────
-    connect(btn_run, &QPushButton::clicked, dlg, [=]() {
-        if (!returnToFile(dlg_file, dlg)) return;
-        int32_t first_tr = static_cast<int32_t>(sp_tr_first->value());
-        int32_t num_tr   = static_cast<int32_t>(sp_tr_count->value());
-        num_tr = std::min(num_tr, h.num_traces - first_tr);
-        if (num_tr <= 0) {
-            QMessageBox::warning(dlg, "Align Traces", "No traces in range.");
-            return;
-        }
-
-        int32_t ref_abs = static_cast<int32_t>(sp_ref->value());
-        int32_t ref_off = ref_abs - first_tr;
-        if (ref_off < 0 || ref_off >= num_tr) {
-            QMessageBox::warning(dlg, "Align Traces",
-                QString("Reference trace %1 is outside the selected range [%2, %3).")
-                    .arg(ref_abs).arg(first_tr).arg(first_tr + num_tr));
-            return;
-        }
-        int32_t ref_count = static_cast<int32_t>(sp_ref_count->value());
-
-        // sp_ref_first/sp_ref_len/sp_search are pipeline-processed sample
-        // units (see comment at the top of onAlignTraces); convert to raw
-        // sample positions/counts here, right before calling into align.cpp,
-        // which — like the rest of the app — works in raw terms and applies
-        // the pipeline itself.
-        // Copies: the progress loop below runs the event loop, where the tab
-        // can be closed or its pipeline edited.
-        const auto pipeline_now = clonePipeline(activeDs().pipeline);
-        const std::shared_ptr<TrsFile> file_now = activeDs().file;
-        int64_t proc_ref_first = static_cast<int64_t>(sp_ref_first->value());
-        int64_t proc_ref_end   = proc_ref_first + static_cast<int64_t>(sp_ref_len->value());
-        int64_t ref_first = rawStartForProcessedIndex(pipeline_now, proc_ref_first, h.num_samples);
-        int64_t ref_end   = rawCountForProcessedCount(pipeline_now, proc_ref_end,   h.num_samples);
-        int64_t ref_len   = std::max<int64_t>(1, ref_end - ref_first);
-        int32_t shalf     = static_cast<int32_t>(std::max<int64_t>(1,
-            rawStartForProcessedIndex(pipeline_now, sp_search->value(), h.num_samples)));
-        bool    use_abs   = (combo_peak->currentIndex() == 0);
-        bool    is_peak   = (combo_method->currentIndex() == 0);
-
-        QProgressDialog prog(
-            is_peak ? "Finding peaks…" : "Cross-correlating…",
-            "Cancel", 0, num_tr, dlg);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(300);
-        prog.setValue(0);
-
-        auto progress_fn = [&](int done, int total) -> bool {
-            prog.setValue(done);
-            prog.setMaximum(total);
-            QApplication::processEvents();
-            return !prog.wasCanceled();
-        };
-
-        const bool  discard_enabled = !is_peak && chk_discard->isChecked();
-        const float min_corr        = discard_enabled
-            ? static_cast<float>(sp_min_corr->value()) : -2.0f;
-        const int32_t tile_size_val = static_cast<int32_t>(sp_tile_size->value());
-
-        std::string err;
-        bool ok;
-        if (tile_size_val > 0) {
-            ok = runTiledAlignment(file_now.get(), pipeline_now,
-                                    first_tr, num_tr, ref_off, ref_count,
-                                    ref_first, ref_len, shalf, tile_size_val,
-                                    is_peak, use_abs, min_corr,
-                                    *result_ptr, progress_fn, err);
-        } else if (is_peak) {
-            ok = alignByPeak(file_now.get(), pipeline_now,
-                             first_tr, num_tr, ref_off, ref_count,
-                             ref_first, ref_len, shalf, use_abs,
-                             *result_ptr, progress_fn, err);
-        } else {
-            ok = alignByXCorr(file_now.get(), pipeline_now,
-                              first_tr, num_tr, ref_off, ref_count,
-                              ref_first, ref_len, shalf, min_corr,
-                              *result_ptr, progress_fn, err);
-        }
-        prog.setValue(prog.maximum());
-
-        if (!ok) {
-            if (!err.empty())
-                QMessageBox::critical(dlg, "Alignment failed",
-                                      QString::fromStdString(err));
-            return;
-        }
-
-        *result_tile_size_ptr = tile_size_val;
-        *result_first_tr_ptr  = first_tr;
-        // A tiled result can't round-trip through the flat (trace,offset)
-        // CSV format — see the Export Shifts handler below.
-        btn_export_shifts->setEnabled(tile_size_val == 0);
-        btn_export_shifts->setToolTip(tile_size_val == 0
-            ? "Save the (trace,offset) table shown above to a text file — omitted/"
-              "discarded traces are left out, so it can later be reloaded with "
-              "some traces intentionally excluded."
-            : "Export/Load Shifts doesn't support tiled alignment yet — use the "
-              "per-tile Export (TRS/NPY/NPZ) buttons instead.");
-        showResults(first_tr);
-    });
-
-    // ── Load shifts from file ───────────────────────────────────────────────
-    // File format: one "trace,offset" pair per line (blank lines and lines
-    // starting with '#' are ignored). Trace numbers not present in the file
-    // are treated as discarded/omitted, same as a live run's threshold
-    // filter — so a hand-edited or filtered export can leave traces out.
-    connect(btn_load_shifts, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getOpenFileName(dlg, "Load alignment shifts",
-                                                     MainWindow::recentDir("align_shifts"),
-                                                     "Shift tables (*.csv *.txt);;All files (*)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("align_shifts", path);
-
-        int32_t first_tr = 0;
-        int bad_lines = 0;
-        QString err;
-        if (!loadShiftsCsv(path, first_tr, result_ptr->shifts, err, &bad_lines)) {
-            QMessageBox::critical(dlg, "Load failed", err);
-            return;
-        }
-        result_ptr->scores.clear();   // not available from a file — table shows blank scores
-        // A loaded (trace,offset) CSV is always a flat, untiled table.
-        *result_tile_size_ptr = 0;
-        *result_first_tr_ptr  = first_tr;
-        btn_export_shifts->setEnabled(true);
-        btn_export_shifts->setToolTip(
-            "Save the (trace,offset) table shown above to a text file — omitted/"
-            "discarded traces are left out, so it can later be reloaded with "
-            "some traces intentionally excluded.");
-
-        sp_tr_first->setValue(first_tr);
-        sp_tr_count->setValue(static_cast<int>(result_ptr->shifts.size()));
-        showResults(first_tr);
-
-        if (bad_lines > 0)
-            QMessageBox::warning(dlg, "Load shifts",
-                QString("Loaded %1 trace(s); skipped %2 unparseable line(s).")
-                    .arg(result_ptr->shifts.size()).arg(bad_lines));
-    });
-
-    // ── Export shifts to file ───────────────────────────────────────────────
-    // saveShiftsCsv()'s flat (trace,offset) format has no room for a tile
-    // axis, so exporting a tiled result_ptr->shifts (btn_export_shifts is
-    // also disabled in that case — this is a belt-and-braces guard) would
-    // silently write the wrong thing rather than erroring.
-    connect(btn_export_shifts, &QPushButton::clicked, dlg, [=]() {
-        if (result_ptr->shifts.empty()) return;
-        if (*result_tile_size_ptr > 0) {
-            QMessageBox::critical(dlg, "Export Shifts",
-                "Export/Load Shifts doesn't support tiled alignment yet — use the "
-                "per-tile Export (TRS/NPY/NPZ) buttons instead.");
-            return;
-        }
-        QString path = QFileDialog::getSaveFileName(dlg, "Export alignment shifts",
-                                                     MainWindow::recentDir("align_shifts"),
-                                                     "CSV files (*.csv);;All files (*)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("align_shifts", path);
-
-        int32_t first_tr = static_cast<int32_t>(sp_tr_first->value());
-        int32_t n_written = static_cast<int32_t>(std::count_if(
-            result_ptr->shifts.begin(), result_ptr->shifts.end(),
-            [](int32_t s) { return s != kAlignDiscardShift; }));
-        QString err;
-        if (!saveShiftsCsv(path, first_tr, result_ptr->shifts, err)) {
-            QMessageBox::critical(dlg, "Export failed", err);
-            return;
-        }
-        QMessageBox::information(dlg, "Export complete",
-            QString("Saved %1 trace shift(s) to:\n%2").arg(n_written).arg(path));
-    });
-
-    // ── Show aligned traces ───────────────────────────────────────────────────
-    // Builds aligned trace data into a PlotWidget from the dialog's current
-    // result/range/output-mode — thin wrapper around buildAlignedTraces(),
-    // which also backs the Chain "Align" step (see mainwindow.h). Resolves
-    // the selected tile (if any) via sliceAlignmentTile() first, since
-    // result_ptr->shifts may still be the flattened tile-aware array.
-    auto buildAligned = [=](PlotWidget* pw, int max_display = INT_MAX) -> bool {
-        int32_t tsz = *result_tile_size_ptr;
-        int32_t tile_idx = tsz > 0 ? static_cast<int32_t>(sp_result_tile->value()) : 0;
-        ResolvedAlignment resolved = sliceAlignmentTile(result_ptr->shifts, tsz, h.num_samples,
-                                                          tile_idx, 0, h.num_samples);
-        return buildAlignedTraces(pw, resolved.shifts,
-                                   static_cast<int32_t>(sp_tr_first->value()),
-                                   combo_output->currentIndex(), max_display, dlg,
-                                   resolved.first_sample, resolved.n_samples);
-    };
-
-    connect(btn_show, &QPushButton::clicked, dlg, [=]() {
-        if (!returnToFile(dlg_file, dlg)) return;
-        if (result_ptr->shifts.empty()) return;
-        int32_t tsz = *result_tile_size_ptr;
-        int32_t tile_idx = tsz > 0 ? static_cast<int32_t>(sp_result_tile->value()) : 0;
-        ResolvedAlignment resolved = sliceAlignmentTile(result_ptr->shifts, tsz, h.num_samples,
-                                                          tile_idx, 0, h.num_samples);
-        int32_t num_tr = static_cast<int32_t>(std::count_if(
-            resolved.shifts.begin(), resolved.shifts.end(),
-            [](int32_t s) { return s != kAlignDiscardShift; }));
-
-        auto* vdlg = new QDialog(dlg);
-        vdlg->setWindowTitle(QString("Aligned traces — %1 traces%2").arg(num_tr)
-                                 .arg(tsz > 0 ? QString(" (tile %1)").arg(tile_idx) : QString()));
-        vdlg->setAttribute(Qt::WA_DeleteOnClose);
-        auto* vl2 = new QVBoxLayout(vdlg);
-        auto* pw  = new PlotWidget(vdlg);
-        vl2->addWidget(pw);
-
-        if (!buildAligned(pw)) { vdlg->deleteLater(); return; }
-
-        pw->resetView();
-        vdlg->resize(1100, 500);
-        vdlg->show();
-    });
-
-    connect(btn_apply, &QPushButton::clicked, dlg, [=]() {
-        if (!returnToFile(dlg_file, dlg)) return;
-        if (result_ptr->shifts.empty()) return;
-        const int32_t tsz = *result_tile_size_ptr;
-        // The tile applied is whatever the current result was actually
-        // produced with (result_tile_size_ptr), not sp_tile_size's live
-        // value — the user may have changed Tile size after Running without
-        // Running again, in which case result_ptr->shifts is still shaped
-        // for the old tile_size and must be resolved accordingly.
-        const int32_t apply_tile_idx = tsz > 0 ? static_cast<int32_t>(sp_result_tile->value()) : 0;
-        QString err;
-        if (!computeAndStoreAlignment(result_ptr->shifts,
-                                       static_cast<int32_t>(sp_tr_first->value()),
-                                       combo_output->currentIndex(), tsz, apply_tile_idx, dlg, err))
-            return;   // buildAlignedTraces() already showed the warning, if any
-
-        if (onAddToChain) {
-            // Same fields btn_run just used to produce result_ptr->shifts —
-            // captured from the dialog's own widgets rather than duplicated
-            // into a separate blind parameter form, so adding an Align step
-            // to a chain means actually running it against the current view
-            // first, same as using this dialog normally.
-            ChainStep s;
-            s.kind            = ChainStep::Kind::Align;
-            s.align_method    = combo_method->currentIndex();
-            s.first_trace     = static_cast<int32_t>(sp_tr_first->value());
-            s.trace_count     = static_cast<int32_t>(sp_tr_count->value());
-            s.ref_offset      = static_cast<int32_t>(sp_ref->value()) - s.first_trace;
-            s.ref_count       = static_cast<int32_t>(sp_ref_count->value());
-            s.ref_first       = static_cast<int64_t>(sp_ref_first->value());
-            s.ref_len         = static_cast<int64_t>(sp_ref_len->value());
-            s.search_half     = static_cast<int32_t>(sp_search->value());
-            s.peak_use_abs    = (combo_peak->currentIndex() == 0);
-            s.discard_enabled = chk_discard->isChecked();
-            s.min_corr        = sp_min_corr->value();
-            s.output_mode     = combo_output->currentIndex();
-            s.align_tile_size    = tsz;
-            s.align_preview_tile = apply_tile_idx;
-            onAddToChain(s);
-        }
-        dlg->accept();
-    });
-
-    dlg->resize(480, 220);
-    dlg->show();
-}
-
-// ---------------------------------------------------------------------------
-// Chain "Run T-test" step: always runs over the step's own
-// first_trace/trace_count (the exact range chosen when the step was
-// authored — matches showTTestDialog(), which no longer forces the full
-// aligned range either). use_last_alignment only controls whether shifts
-// get looked up/applied for that range, so a step can run alignment-shifted
-// on any subset of the aligned traces.
-// ---------------------------------------------------------------------------
 bool MainWindow::runAlignPatternsChainStep(const ChainStep& step, QWidget* msg_parent, QString& err) {
     if (step.pattern_defs.empty()) { err = "The step has no patterns."; return false; }
     const TrsHeader& h = activeDs().file->header();
@@ -12109,133 +5453,6 @@ bool MainWindow::runAlignPatternsChainStep(const ChainStep& step, QWidget* msg_p
     return true;
 }
 
-bool MainWindow::runTTestChainStep(const ChainStep& step, QWidget* msg_parent, QString& err) {
-    const TrsHeader& h = activeDs().file->header();
-    if (h.data_length <= 0) {
-        err = noDataBytesText(*activeDs().file);
-        return false;
-    }
-
-    bool have_ttest_param = h.param_map.count("ttest") > 0;
-    const GroupBy group_by = have_ttest_param
-        ? GroupBy(static_cast<int32_t>(h.param_map.at("ttest").offset))
-        : GroupBy(step.ttest_byte_idx, step.ttest_bit_mask);
-    const QString group_note = groupNote(h, group_by);
-
-    const int32_t eff_first = step.first_trace;
-    const int32_t eff_count = step.trace_count;
-    if (eff_count < 2) {
-        err = "Not enough traces in range (need at least 2).";
-        return false;
-    }
-    TTestOptions topt;
-    topt.order        = step.ttest_order == 2 ? 2 : 1;
-    topt.integrate    = std::max(1, step.ttest_integrate);
-    topt.sanity_split = step.ttest_sanity;
-    const bool show_first = topt.order == 2 && step.ttest_show_first;
-    const QString run_kind = QString("Welch t-test%1%2%3%4")
-        .arg(group_note.isEmpty() ? QString() : " · " + group_note)
-        .arg(topt.order == 2 ? QString(" 2nd order") : QString())
-        .arg(topt.order == 2 && topt.integrate > 1 ? QString(" (window %1)").arg(topt.integrate) : QString())
-        .arg(topt.sanity_split ? QString(" · SANITY SPLIT") : QString());
-    auto progressFor = [](QProgressDialog& prog) {
-        return [&prog](int64_t done, int64_t total) {
-            prog.setMaximum(static_cast<int>(std::min<int64_t>(total, INT32_MAX)));
-            prog.setValue(static_cast<int>(std::min<int64_t>(done, INT32_MAX)));
-            QApplication::processEvents();
-            return !prog.wasCanceled();
-        };
-    };
-
-    if (step.ttest_use_patterns) {
-        std::vector<Pattern> pats;
-        for (const auto& p : activeDs().patterns) if (p.res.aligned) pats.push_back(p);
-        if (pats.empty()) { err = "No aligned patterns — run an Align Patterns step first."; return false; }
-        std::vector<std::shared_ptr<TTestAccumulator>> accs(pats.size());
-        std::vector<std::vector<float>> ts(pats.size()), t1s(pats.size());
-        std::vector<int64_t> n0s(pats.size()), n1s(pats.size());
-        QStringList warns;
-        QProgressDialog prog("T-test on patterns…", "Cancel", 0, 100, msg_parent);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(400);
-        for (size_t k = 0; k < pats.size(); k++) {
-            const auto& p = pats[k];
-            prog.setLabelText(QString("Pattern %1 of %2 (%3)…").arg(k + 1).arg(pats.size())
-                                  .arg(QString::fromStdString(p.def.name)));
-            QString w;
-            if (!computeTTest(activeDs().file.get(), activeDs().pipeline, eff_first, eff_count,
-                              p.def.raw_start, p.def.raw_end - p.def.raw_start, group_by,
-                              p.res.shifts, p.res.first_trace, 0, h.num_samples,
-                              step.ttest_abs, topt, progressFor(prog),
-                              accs[k], ts[k], n0s[k], n1s[k], w, err, nullptr,
-                              show_first ? &t1s[k] : nullptr))
-                return false;
-            if (!w.isEmpty()) warns << QString("%1: %2").arg(QString::fromStdString(p.def.name), w);
-        }
-        if (!warns.isEmpty()) QMessageBox::warning(msg_parent, "T-test", warns.join('\n'));
-        showPatternTTestResult(pats, accs, std::move(ts), t1s, n0s, n1s, eff_count,
-                               step.ttest_abs, run_kind, show_first);
-        return true;
-    }
-
-    const bool use_alignment = step.use_last_alignment && activeDs().align_n_samples > 0;
-    const bool ds_tiled = activeDs().align_tile_size > 0;
-    const int32_t tile_idx = std::max<int32_t>(0, step.tile_idx);
-    ResolvedAlignment resolved_tt = resolveAlignmentTile(activeDs(), tile_idx);
-    const std::vector<int32_t> use_shifts = use_alignment ? resolved_tt.shifts
-                                                             : std::vector<int32_t>{};
-    const int32_t shifts_first_trace = activeDs().align_first_trace;
-    const int64_t read_lo = ds_tiled ? resolved_tt.first_sample : 0;
-    const int64_t read_hi = ds_tiled ? resolved_tt.first_sample + resolved_tt.n_samples : h.num_samples;
-
-    // Deliberately synchronous, unlike the menu action: chain steps run in
-    // order and a later one may depend on this result, so the Run loop has
-    // to wait here rather than moving on while it computes.
-    const int64_t prompt_ns = (step.ttest_n_samples == 0)
-        ? (h.num_samples - step.ttest_first_sample)
-        : std::min<int64_t>(step.ttest_n_samples, h.num_samples - step.ttest_first_sample);
-#ifdef _OPENMP
-    const int prompt_threads = std::clamp(omp_get_max_threads(), 1, 8);
-#else
-    const int prompt_threads = 1;
-#endif
-    if (!confirmTTestMemory(msg_parent, activeDs().pipeline, prompt_ns, prompt_threads, topt.order)) {
-        err = "Cancelled.";
-        return false;
-    }
-
-    QProgressDialog prog("Accumulating traces…", "Cancel", 0, eff_count, msg_parent);
-    prog.setWindowModality(Qt::WindowModal);
-    prog.setMinimumDuration(400);
-
-    std::shared_ptr<TTestAccumulator> acc_ptr;
-    std::vector<float> tstat, tstat1;
-    int64_t n0 = 0, n1 = 0;
-    QString warn;
-    if (!computeTTest(activeDs().file.get(), activeDs().pipeline,
-                      eff_first, eff_count, step.ttest_first_sample, step.ttest_n_samples,
-                      group_by, use_shifts, shifts_first_trace, read_lo, read_hi,
-                      step.ttest_abs, topt, progressFor(prog),
-                      acc_ptr, tstat, n0, n1, warn, err, nullptr,
-                      show_first ? &tstat1 : nullptr))
-        return false;
-    prog.setValue(prog.maximum());
-    if (!warn.isEmpty()) QMessageBox::warning(msg_parent, "T-test", warn);
-
-    const QString title = (topt.order == 1 && !topt.sanity_split && group_note.isEmpty()) ? QString()
-        : QString("%1 — %2 traces (G0:%3  G1:%4)%5").arg(run_kind).arg(eff_count).arg(n0).arg(n1)
-              .arg(step.ttest_abs ? QString(" |t|") : QString());
-    buildTTestResultTab(acc_ptr, std::move(tstat), n0, n1, eff_count, step.ttest_abs,
-                        nullptr, {}, title);
-    if (keepsSamplePositions(activeDs().pipeline))
-        plotWidget()->setAxisMeta(fileSampleInterval(h), step.ttest_first_sample);
-    if (show_first && !tstat1.empty()) {
-        QColor c = currentTheme().muted;
-        c.setAlpha(150);
-        plotWidget()->addTrace(std::make_shared<std::vector<float>>(std::move(tstat1)), c, "1st order");
-    }
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // Chain: executes one saved step against the active dataset. Returns false
@@ -12252,7 +5469,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
     switch (step.kind) {
     case ChainStep::Kind::AddTransform: {
         auto tx = buildTransformFromStep(step);
-        if (!tx) { err = "Unknown transform type in step."; return false; }
+        if (!tx) { err = chainStepUnavailable(step); return false; }
         // Same tail as onAddTransform(), minus the interactive createTransform() call.
         saveSnapshot();
         activeDs().pipeline.push_back(tx);
@@ -12341,6 +5558,12 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             err = !aerr.empty() ? QString::fromStdString(aerr) : "Alignment cancelled.";
             return false;
         }
+        // The progress loop ran the event loop: a finished job may have made
+        // another tab active. Commit to the file the shifts were computed on.
+        if (!returnToFile(file_now, msg_parent)) {
+            err = "The file was closed during alignment.";
+            return false;
+        }
         return computeAndStoreAlignment(result.shifts, first_tr, step.output_mode,
                                          step.align_tile_size, step.align_preview_tile, msg_parent, err);
     }
@@ -12372,7 +5595,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             case 1: title = "Export traces as NPY";    filter = "NumPy files (*.npy)";      break;
             default: title = "Export traces as NPZ";   filter = "NumPy archives (*.npz)";   break;
             }
-            path = QFileDialog::getSaveFileName(msg_parent, title, recentDir("chain"), filter);
+            path = pickSaveFile(msg_parent, title, recentDir("chain"), filter);
             if (path.isEmpty()) { err = "Export cancelled."; return false; }
             updateRecentDir("chain", path);
         }
@@ -12383,7 +5606,13 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
             // tile_idx < 0 means "unset" (JSON backward compat, or an
             // untiled step) — default to tile 0, which resolveAlignmentTile
             // ignores entirely when the dataset's alignment isn't tiled.
-            ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), std::max<int32_t>(0, step.tile_idx));
+            // Untiled, the stored window is the Align step's (possibly cropped)
+            // preview: export the whole trace, as the Export dialog does; crop
+            // below narrows it when asked.
+            const int64_t n_total = activeDs().file->header().num_samples;
+            ResolvedAlignment resolved = activeDs().align_tile_size > 0
+                ? resolveAlignmentTile(activeDs(), std::max<int32_t>(0, step.tile_idx))
+                : sliceAlignmentTile(activeDs().align_shifts, 0, n_total, 0, 0, n_total);
             shifts      = resolved.shifts;
             base_sample = resolved.first_sample;
             window_len  = resolved.n_samples;
@@ -12446,7 +5675,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
         }
         QString path = step.path;
         if (path.isEmpty()) {
-            path = QFileDialog::getSaveFileName(msg_parent, "Export alignment shifts",
+            path = pickSaveFile(msg_parent, "Export alignment shifts",
                                                  recentDir("chain"), "CSV files (*.csv)");
             if (path.isEmpty()) { err = "Export cancelled."; return false; }
             updateRecentDir("chain", path);
@@ -12457,7 +5686,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
     case ChainStep::Kind::LoadShifts: {
         QString path = step.path;
         if (path.isEmpty()) {
-            path = QFileDialog::getOpenFileName(msg_parent, "Load alignment shifts",
+            path = pickOpenFile(msg_parent, "Load alignment shifts",
                 recentDir("chain"), "Shift tables (*.csv *.txt);;All files (*)");
             if (path.isEmpty()) { err = "Load cancelled."; return false; }
             updateRecentDir("chain", path);
@@ -12480,10 +5709,21 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
     }
 
     case ChainStep::Kind::RunTTest:
-        return runTTestChainStep(step, msg_parent, err);
+        return runTTestChainStep(*this, step, msg_parent, err);
 
     case ChainStep::Kind::AlignPatterns:
         return runAlignPatternsChainStep(step, msg_parent, err);
+
+    case ChainStep::Kind::Module: {
+        const ChainStepInfo* info = ChainStepRegistry::instance().find(step.module_kind);
+        if (!info) { err = chainStepUnavailable(step); return false; }
+        // A step may leave one of its result tabs active: back to the traces
+        // for the steps after it.
+        const std::shared_ptr<TrsFile> file = activeDs().file;
+        const bool ok = info->run(*this, step.module_params, msg_parent, err);
+        if (ok) activateTraceTab(file);
+        return ok;
+    }
     }
     err = "Unknown step kind.";
     return false;
@@ -12504,10 +5744,10 @@ void MainWindow::onChainEditor() {
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     auto* vl = new QVBoxLayout(dlg);
 
-    vl->addWidget(new QLabel(
-        "A saved, ordered sequence of steps — build it once, then Run it "
-        "(or save it and load it back later) instead of redoing the same "
-        "clicks by hand every time."));
+    auto* lbl_workflow = new QLabel(
+        "Run executes these steps on the active dataset. Save Workflow writes the step settings as JSON.");
+    lbl_workflow->setWordWrap(true);
+    vl->addWidget(lbl_workflow);
 
     auto* list = new QListWidget;
     vl->addWidget(list, 1);
@@ -12519,28 +5759,45 @@ void MainWindow::onChainEditor() {
     auto refreshList = [=]() {
         if (!list_guard) return;
         list_guard->clear();
-        for (const auto& s : *steps) list_guard->addItem(s.summary());
+        for (const auto& s : *steps) {
+            auto* item = new QListWidgetItem(chainStepLabel(s), list_guard);
+            // A step of a module this build doesn't have: kept, so the chain
+            // still saves as it was loaded, but Run refuses the chain.
+            if (const QString why = chainStepUnavailable(s); !why.isEmpty()) {
+                item->setText(item->text() + "  (not available)");
+                item->setForeground(currentTheme().danger);
+                item->setToolTip(why);
+            }
+        }
     };
 
     // ── Add Transform sub-dialog: reuses combo_transform_'s item list and
-    // createTransform() itself (fully interactive, unchanged) — the result
-    // is then read back into a step via describeTransformStep() so running
-    // it later needs no dialogs. ──────────────────────────────────────────
+    // createTransformById() itself (fully interactive, unchanged) — the
+    // parameters it reports are stored in the step, so running it later needs
+    // no dialogs. ─────────────────────────────────────────────────────────
     auto addTransformStep = [=]() {
         bool ok = false;
+        // Two transforms may share a name: those get their ID appended, so
+        // every entry maps back to exactly one row.
+        QStringList items;
+        for (int i = 0; i < combo_transform_->count(); i++) {
+            const QString text = combo_transform_->itemText(i);
+            const bool shared = combo_transform_->findText(text) != i
+                || [&]() { for (int j = i + 1; j < combo_transform_->count(); j++)
+                               if (combo_transform_->itemText(j) == text) return true;
+                           return false; }();
+            items << (shared ? text + " (" + combo_transform_->itemData(i).toString() + ")" : text);
+        }
         QString choice = QInputDialog::getItem(dlg, "Add Step — Add Transform",
-            "Transform type:", [this]() {
-                QStringList items;
-                for (int i = 0; i < combo_transform_->count(); i++)
-                    items << combo_transform_->itemText(i);
-                return items;
-            }(), 0, false, &ok);
+            "Transform type:", items, 0, false, &ok);
         if (!ok) return;
-        int idx = combo_transform_->findText(choice);
+        const int idx = static_cast<int>(items.indexOf(choice));
         if (idx < 0) return;
-        auto tx = createTransform(idx);   // interactive per-type parameter dialog
-        if (!tx) return;                  // user cancelled the parameter dialog
-        steps->push_back(describeTransformStep(idx, *tx));
+        const QString id = combo_transform_->itemData(idx).toString();
+        QJsonObject params;
+        auto tx = createTransformById(id, &params);   // interactive per-type parameter dialog
+        if (!tx) return;                              // user cancelled the parameter dialog
+        steps->push_back(makeTransformStep(id, params));
         refreshList();
     };
 
@@ -12551,7 +5808,7 @@ void MainWindow::onChainEditor() {
     // current view first (via that dialog's "Apply to Main View + Add to
     // Chain" button) and capturing the exact parameters that just worked.
     auto addAlignStep = [=]() {
-        showAlignDialog([=](const ChainStep& s) {
+        showAlignDialog(*this, [=](const ChainStep& s) {
             steps->push_back(s);
             refreshList();
         });
@@ -12559,6 +5816,12 @@ void MainWindow::onChainEditor() {
 
     // ── Export sub-dialog ──────────────────────────────────────────────────
     auto addExportStep = [=]() {
+        // The Chain Editor stays open while the user switches tabs.
+        if (!hasActiveDs() || activeDs().is_result || !activeDs().file) {
+            QMessageBox::information(dlg, "Add Step — Export",
+                "Select a trace tab first: the export options come from its file.");
+            return;
+        }
         const TrsHeader& h = activeDs().file->header();
 
         QDialog d(dlg);
@@ -12594,6 +5857,9 @@ void MainWindow::onChainEditor() {
         // very chain computes it), so this can't reflect or sync against
         // *current* alignment state the way the interactive export dialogs'
         // checkbox does — it just controls what happens when this step runs.
+        auto* lbl_processing = new QLabel("Export uses the pipeline active when this step runs.");
+        lbl_processing->setWordWrap(true);
+        fl->addRow(lbl_processing);
         auto* chk_align = new QCheckBox("Apply alignment shifts (if any) when this step runs");
         chk_align->setChecked(true);
         chk_align->setToolTip("If the dataset has a stored alignment when this step "
@@ -12636,7 +5902,7 @@ void MainWindow::onChainEditor() {
             QString filter = combo_fmt->currentIndex() == 0 ? "TRS files (*.trs)"
                             : combo_fmt->currentIndex() == 1 ? "NumPy files (*.npy)"
                                                                : "NumPy archives (*.npz)";
-            QString p = QFileDialog::getSaveFileName(&d, "Output path", recentDir("chain"), filter);
+            QString p = pickSaveFile(&d, "Output path", recentDir("chain"), filter);
             if (!p.isEmpty()) le_path->setText(p);
         });
 
@@ -12677,9 +5943,9 @@ void MainWindow::onChainEditor() {
         fl->addRow("File:", path_row);
         connect(btn_browse, &QPushButton::clicked, &d, [&]() {
             QString p = is_export
-                ? QFileDialog::getSaveFileName(&d, "Shift table path", recentDir("chain"),
+                ? pickSaveFile(&d, "Shift table path", recentDir("chain"),
                                                 "CSV files (*.csv)")
-                : QFileDialog::getOpenFileName(&d, "Shift table path", recentDir("chain"),
+                : pickOpenFile(&d, "Shift table path", recentDir("chain"),
                                                 "Shift tables (*.csv *.txt);;All files (*)");
             if (!p.isEmpty()) le_path->setText(p);
         });
@@ -12698,11 +5964,11 @@ void MainWindow::onChainEditor() {
     };
 
     // ── Run T-test: reuses the real, interactive config dialog (see
-    // showAlignDialog()'s "Apply to Main View + Add to Chain" for why) — its
+    // showAlignDialog()'s "Use Alignment and Add to Chain" for why) — its
     // own "Add to Chain" checkbox captures the parameters and actually runs
     // the t-test, showing the same result tab as the menu action. ─────────
     auto addRunTTestStep = [=]() {
-        showTTestDialog([=](const ChainStep& s) {
+        showTTestDialog(*this, [=](const ChainStep& s) {
             steps->push_back(s);
             refreshList();
         });
@@ -12713,7 +5979,8 @@ void MainWindow::onChainEditor() {
     auto* btn_up       = new QPushButton("↑");
     auto* btn_down     = new QPushButton("↓");
     auto* btn_load     = new QPushButton("Load…");
-    auto* btn_save     = new QPushButton("Save…");
+    auto* btn_save     = new QPushButton("Save Workflow (JSON)…");
+    btn_save->setToolTip("Save the listed steps for later. Run executes the workflow.");
     auto* btn_run      = new QPushButton("Run");
 
     connect(btn_add_step, &QPushButton::clicked, dlg, [=]() {
@@ -12728,6 +5995,12 @@ void MainWindow::onChainEditor() {
         QAction* act_ttest   = menu.addAction("Run T-test…");
         QAction* act_patterns = menu.addAction("Align Patterns (current patterns)");
         act_patterns->setEnabled(hasActiveDs() && !activeDs().is_result && !activeDs().patterns.empty());
+        // Steps from the chain step registry (modules), by their order.
+        std::vector<std::pair<QAction*, const ChainStepInfo*>> module_acts;
+        const auto module_steps = ChainStepRegistry::instance().sorted();
+        if (!module_steps.empty()) menu.addSeparator();
+        for (const ChainStepInfo* info : module_steps)
+            module_acts.push_back({menu.addAction(info->menu_text), info});
         QAction* chosen = menu.exec(btn_add_step->mapToGlobal(QPoint(0, btn_add_step->height())));
         if (chosen == act_tx) {
             addTransformStep();
@@ -12765,6 +6038,15 @@ void MainWindow::onChainEditor() {
                 "analyse the raw traces?") == QMessageBox::Yes;
             steps->push_back(s);
             refreshList();
+        } else {
+            for (const auto& [act, info] : module_acts) {
+                if (chosen != act) continue;
+                QJsonObject params;
+                if (info->edit && !info->edit(*this, dlg, params)) break;
+                steps->push_back(makeModuleStep(info->id, params));
+                refreshList();
+                break;
+            }
         }
     });
 
@@ -12790,7 +6072,7 @@ void MainWindow::onChainEditor() {
     });
 
     connect(btn_load, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getOpenFileName(dlg, "Load Chain",
+        QString path = pickOpenFile(dlg, "Load Chain",
             recentDir("chain"), "Chain files (*.json);;All files (*)");
         if (path.isEmpty()) return;
         updateRecentDir("chain", path);
@@ -12805,7 +6087,7 @@ void MainWindow::onChainEditor() {
     });
     connect(btn_save, &QPushButton::clicked, dlg, [=]() {
         if (steps->empty()) return;
-        QString path = QFileDialog::getSaveFileName(dlg, "Save Chain",
+        QString path = pickSaveFile(dlg, "Save Chain",
             recentDir("chain"), "Chain files (*.json)");
         if (path.isEmpty()) return;
         updateRecentDir("chain", path);
@@ -12820,21 +6102,31 @@ void MainWindow::onChainEditor() {
             QMessageBox::information(dlg, "Chain Editor", "No file loaded.");
             return;
         }
+        // Every step must be one this build can run before the first one
+        // changes anything: stopping halfway at a missing module would leave
+        // the steps before it applied, and a second Run would apply them again.
+        if (const QStringList missing = unavailableChainSteps(*steps); !missing.isEmpty()) {
+            QMessageBox::critical(dlg, "Chain not run",
+                "This build cannot run every step of the chain, so none was run:\n\n"
+                    + missing.join("\n"));
+            return;
+        }
         int n = static_cast<int>(steps->size());
         QProgressDialog prog("Running chain…", "Cancel", 0, n, dlg);
         prog.setWindowModality(Qt::WindowModal);
         prog.setMinimumDuration(300);
         for (int i = 0; i < n; i++) {
             if (prog.wasCanceled()) return;
-            prog.setLabelText(QString("Step %1/%2: %3").arg(i + 1).arg(n).arg((*steps)[static_cast<size_t>(i)].summary()));
+            prog.setLabelText(QString("Step %1/%2: %3").arg(i + 1).arg(n).arg(chainStepLabel((*steps)[static_cast<size_t>(i)])));
             prog.setValue(i);
             QApplication::processEvents();
+            if (prog.wasCanceled()) return;   // Cancel may arrive during processEvents
             QString err;
             if (!runChainStep((*steps)[static_cast<size_t>(i)], dlg, err)) {
                 prog.close();
                 QMessageBox::critical(dlg, "Chain failed",
                     QString("Step %1/%2 (%3) failed:\n%4")
-                        .arg(i + 1).arg(n).arg((*steps)[static_cast<size_t>(i)].summary()).arg(err));
+                        .arg(i + 1).arg(n).arg(chainStepLabel((*steps)[static_cast<size_t>(i)])).arg(err));
                 return;
             }
         }
@@ -12857,2022 +6149,6 @@ void MainWindow::onChainEditor() {
     dlg->show();
 }
 
-// ---------------------------------------------------------------------------
-// CPA / DPA
-// ---------------------------------------------------------------------------
-void MainWindow::onRunCpa() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "CPA", "No file loaded.");
-        return;
-    }
-    const TrsHeader& h = activeDs().file->header();
-    if (h.data_length <= 0) {
-        QMessageBox::warning(this, "CPA",
-            noDataBytesText(*activeDs().file) + "\n"
-            "CPA requires plaintext/ciphertext data stored in each trace.");
-        return;
-    }
-
-    const int n_total   = h.num_traces;
-    const int n_samples = h.num_samples;
-
-    // ---- Step 1: Configuration dialog ----
-    // Non-modal, like the FFT's: "Draw on plot" has to reach the main plot
-    // while the dialog stays open. Run captures everything and closes it.
-    auto* cfg = new QDialog(this);
-    cfg->setAttribute(Qt::WA_DeleteOnClose);
-    cfg->setWindowTitle("CPA — Configuration");
-    auto* vl_cfg = new QVBoxLayout(cfg);
-    const std::shared_ptr<TrsFile> cfg_file = activeDs().file;
-
-    auto* grp_traces = new QGroupBox("Traces");
-    auto* fl_traces  = new QFormLayout(grp_traces);
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total - 1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(2, n_total); sp_count->setValue(n_total);
-    fl_traces->addRow("First trace:", sp_first);
-    fl_traces->addRow("Count:",       sp_count);
-    addSelectAllTracesButton(fl_traces, sp_first, sp_count, n_total);
-
-    auto* grp_samples = new QGroupBox("Samples");
-    auto* fl_samples  = new QFormLayout(grp_samples);
-    auto* sp_s_first  = new QSpinBox; sp_s_first->setRange(0, std::max(0, n_samples - 1)); sp_s_first->setValue(0);
-    auto* sp_s_count  = new QSpinBox; sp_s_count->setRange(0, n_samples); sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-    fl_samples->addRow("First sample:", sp_s_first);
-    fl_samples->addRow("Count (0=all):", sp_s_count);
-
-    // "Draw on plot": drag the sample range on the main plot (raw samples,
-    // the same units as the spin boxes), as in the FFT dialog.
-    auto* btn_draw = new QPushButton("Draw on plot →");
-    btn_draw->setToolTip("Switch the main plot to crop-select mode and drag the region to "
-                         "run CPA over — releasing the mouse sets First sample and Count.");
-    fl_samples->addRow(btn_draw);
-    connect(btn_draw, &QPushButton::clicked, cfg, [=]() {
-        plotWidget()->clearCropRanges();
-        plotWidget()->setCropAutoConfirm(true);
-        plotWidget()->setMode(InteractionMode::CropSelect);
-        btn_draw->setText("Drawing… (drag on plot)");
-        btn_draw->setEnabled(false);
-    });
-    auto* crop_guard = new QObject(cfg);
-    connect(plotWidget(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = plotWidget()->cropRanges();
-        if (ranges.empty()) return;
-        auto [a, b] = ranges.back();
-        sp_s_first->setValue(static_cast<int>(a));
-        sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
-        plotWidget()->setCropAutoConfirm(false);
-        plotWidget()->setMode(InteractionMode::Pan);
-        btn_draw->setText("Draw on plot →");
-        btn_draw->setEnabled(true);
-    });
-    connect(cfg, &QDialog::finished, cfg, [=](int) {
-        plotWidget()->setCropAutoConfirm(false);
-        if (plotWidget()->mode() == InteractionMode::CropSelect)
-            plotWidget()->setMode(InteractionMode::Pan);
-    });
-
-    auto* grp_hyp = new QGroupBox("Hypotheses");
-    auto* fl_hyp  = new QFormLayout(grp_hyp);
-    auto* sp_m = new QSpinBox;
-    sp_m->setRange(1, 65536);
-    sp_m->setValue(256);
-    sp_m->setToolTip("Number of model evaluations (0 to M-1). 256 for a full AES key byte.");
-    fl_hyp->addRow("M:", sp_m);
-    const std::vector<LabelModel> label_models = labelModels(h);
-    auto* cmb_model = new QComboBox;
-    cmb_model->setObjectName("cpa_model");
-    cmb_model->addItem("AES S-box, key byte (a template to edit)");
-    for (const LabelModel& lm : label_models) cmb_model->addItem(lm.name);
-    cmb_model->setToolTip("What the next step's editor starts from; it sets M to match. "
-                          "You can change the code there, or load a saved model.");
-    cmb_model->setVisible(!label_models.empty());
-    if (!label_models.empty()) fl_hyp->addRow("Model:", cmb_model);
-    connect(cmb_model, QOverload<int>::of(&QComboBox::currentIndexChanged), cfg, [=](int i) {
-        if (i > 0) sp_m->setValue(label_models[static_cast<size_t>(i - 1)].M);
-    });
-    auto* mem = new DialogMemory("cpa");
-    mem->bind(sp_m, "hypotheses");
-    connect(cfg, &QObject::destroyed, cfg, [mem]() { delete mem; });
-
-    // Alignment shifts option — populated by the last "Apply to Main View"
-    // run. Tiled alignment isn't supported here yet, so it counts as "no
-    // alignment" (checkbox off and disabled, with its own tooltip).
-    const bool has_alignment  = (activeDs().align_n_samples > 0) && (activeDs().align_tile_size <= 0);
-    const bool tiled_alignment = (activeDs().align_n_samples > 0) && (activeDs().align_tile_size > 0);
-    const int  n_align_discarded = static_cast<int>(std::count(
-        activeDs().align_shifts.begin(), activeDs().align_shifts.end(), kAlignDiscardShift));
-    const int32_t align_first = activeDs().align_first_trace;
-    const std::vector<int32_t> align_shifts = activeDs().align_shifts;
-    const int64_t align_s_first = activeDs().align_first_sample, align_s_count = activeDs().align_n_samples;
-    auto* grp_align  = new QGroupBox("Alignment");
-    auto* fl_align   = new QFormLayout(grp_align);
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    chk_shifts->setEnabled(has_alignment);
-    chk_shifts->setToolTip(tiled_alignment
-        ? "The last alignment run used tiling — CPA doesn't support tiled alignment yet."
-        : has_alignment
-              ? QString("Use shifts from the last alignment run (%1 traces from %2, samples %3–%4). "
-                        "Ticking it fills in the aligned range; you can then narrow the traces and "
-                        "samples to any part of it. Traces outside the alignment are left out.%5")
-                    .arg(align_shifts.size()).arg(align_first)
-                    .arg(align_s_first).arg(align_s_first + align_s_count - 1)
-                    .arg(n_align_discarded > 0
-                             ? QString(" %1 of those are marked discarded and will be skipped.").arg(n_align_discarded)
-                             : QString())
-              : "No alignment has been applied to the main view yet.");
-    fl_align->addRow(chk_shifts);
-
-    // Ticking fills in the aligned range as a starting point; the ranges
-    // stay editable, since each trace's shift is looked up by its own index.
-    auto applyAlignmentToSpinboxes = [=](bool on) {
-        if (!on) return;
-        sp_first ->setValue(align_first);
-        sp_count ->setValue(static_cast<int>(align_shifts.size()));
-        sp_s_first->setValue(static_cast<int>(align_s_first));
-        sp_s_count->setValue(static_cast<int>(align_s_count));
-    };
-    connect(chk_shifts, &QCheckBox::toggled, cfg, applyAlignmentToSpinboxes);
-    if (has_alignment) applyAlignmentToSpinboxes(true);  // apply immediately if pre-checked
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run CPA");
-    connect(cfg_bb, &QDialogButtonBox::rejected, cfg, &QDialog::reject);
-    // The leakage model is Python, evaluated through the embedded CPython
-    // interpreter on this (the GUI) thread, which owns it: only that step
-    // runs here, as M calls over the traces' data bytes. The correlation over
-    // the samples then runs as a background job like every other analysis.
-    auto* lbl_blocking = new QLabel(
-        "<i>The leakage model runs first, briefly, in the foreground (Python); "
-        "the correlation then runs in the background like other analyses.</i>");
-    lbl_blocking->setWordWrap(true);
-    lbl_blocking->setTextFormat(Qt::RichText);
-
-    vl_cfg->addWidget(grp_traces);
-    vl_cfg->addWidget(grp_samples);
-    vl_cfg->addWidget(grp_hyp);
-    vl_cfg->addWidget(grp_align);
-    vl_cfg->addWidget(lbl_blocking);
-    vl_cfg->addWidget(cfg_bb);
-    mem->restore();
-
-    connect(cfg_bb, &QDialogButtonBox::accepted, cfg, [=]() {
-        // The dialog is non-modal: make sure it still belongs to the open tab.
-        if (!hasActiveDs() || activeDs().is_result || activeDs().file != cfg_file) {
-            QMessageBox::information(cfg, "CPA", "Switch back to the file this dialog was opened for "
-                                                 "to run it.");
-            return;
-        }
-        mem->save();
-        CpaRun run;
-        run.file    = cfg_file;
-        for (const auto& t : activeDs().pipeline) run.pipeline.push_back(t->clone());
-        run.first   = static_cast<int32_t>(sp_first->value());
-        run.count   = static_cast<int32_t>(std::min(sp_count->value(), n_total - sp_first->value()));
-        run.s_first = sp_s_first->value();
-        run.s_count = sp_s_count->value();
-        if (cmb_model->currentIndex() > 0)
-            run.model_code = label_models[static_cast<size_t>(cmb_model->currentIndex() - 1)].code;
-        run.M       = static_cast<int32_t>(sp_m->value());
-        // Shifts for exactly these traces, by absolute index; traces the
-        // alignment doesn't cover are left out (as discarded ones are).
-        if (chk_shifts->isChecked()) {
-            run.shifts.resize(static_cast<size_t>(run.count));
-            for (int32_t i = 0; i < run.count; i++) {
-                const int64_t a = static_cast<int64_t>(run.first) + i - align_first;
-                const bool in = a >= 0 && a < static_cast<int64_t>(align_shifts.size());
-                run.shifts[static_cast<size_t>(i)] = in ? align_shifts[static_cast<size_t>(a)] : kAlignDiscardShift;
-                if (!in) run.outside_alignment++;
-            }
-        }
-        cfg->accept();
-        runCpa(run);
-    });
-    cfg->show();
-}
-
-// The CPA run itself, from the settings captured in onRunCpa(): the leakage
-// model editor, the model's leakages (here: Python), the correlation (a
-// background job) and the result window (showCpaResult).
-void MainWindow::runCpa(const CpaRun& run) {
-    const int32_t first_trace      = run.first;
-    const int32_t num_traces       = run.count;
-    const int64_t eff_first_sample = run.s_first;
-    const int64_t eff_n_samples    = run.s_count;
-    const int32_t n_hypotheses     = run.M;
-    // Result columns are raw samples from First sample on, if the pipeline
-    // keeps sample positions; otherwise pipeline output indices.
-    const int64_t col0 = keepsSamplePositions(run.pipeline) ? run.s_first : 0;
-    if (run.outside_alignment > 0)
-        statusBar()->showMessage(QString("CPA: %1 traces outside the alignment are left out.")
-                                     .arg(run.outside_alignment), 10000);
-
-    // ---- Step 2: Initialise Python (once) ----
-    {
-        std::string py_err;
-        if (!LeakageModel::isInitialized() && !LeakageModel::globalInit(py_err)) {
-            QMessageBox::critical(this, "CPA",
-                "Failed to initialise Python:\n" + QString::fromStdString(py_err));
-            return;
-        }
-    }
-
-    // ---- Step 3: Leakage model editor dialog ----
-    LeakageModelDialog model_dlg(run.file.get(), first_trace,
-                                 std::min(5, num_traces), this);
-    if (!run.model_code.isEmpty()) model_dlg.setCode(run.model_code);
-    if (model_dlg.exec() != QDialog::Accepted) return;
-
-    // Get the compiled model (re-compile if user didn't click Test first)
-    LeakageModel* raw_model = model_dlg.compiledModel();
-    std::unique_ptr<LeakageModel> owned_model;
-    if (!raw_model) {
-        owned_model = std::make_unique<LeakageModel>();
-        std::string err;
-        if (!owned_model->compile(model_dlg.code(), err)) {
-            QMessageBox::critical(this, "CPA",
-                "Failed to compile leakage model:\n" + QString::fromStdString(err));
-            return;
-        }
-        raw_model = owned_model.get();
-    }
-
-    // ---- Step 4: the model's leakage for every guess and trace ----
-    // On this thread: the model is Python, whose interpreter lives here.
-    const std::vector<int32_t> traces = cpaTraces(run.count, run.shifts);
-    if (traces.size() < 2) {
-        QMessageBox::critical(this, "CPA failed", "Need at least 2 traces after excluding discarded ones.");
-        return;
-    }
-    LeakageModel* model_ptr = raw_model;
-    LeakageFn leakage_fn = [model_ptr](
-        const std::vector<uint8_t>& data, int data_len,
-        int n_tr, int hypothesis,
-        std::vector<float>& out, std::string& err) -> bool
-    {
-        return model_ptr->evaluate(data, data_len, n_tr, hypothesis, out, err);
-    };
-    auto leakages = std::make_shared<std::vector<float>>();
-    {
-        QProgressDialog prog("Evaluating the leakage model…", "Cancel", 0, n_hypotheses, this);
-        prog.setWindowModality(Qt::WindowModal);
-        prog.setMinimumDuration(300);
-        std::string err;
-        const bool ok = evaluateCpaLeakages(run.file.get(), first_trace, traces, n_hypotheses,
-                                            leakage_fn, *leakages,
-                                            [&](int32_t done, int32_t total) {
-                                                prog.setMaximum(total);
-                                                prog.setValue(done);
-                                                QApplication::processEvents();
-                                                return !prog.wasCanceled();
-                                            },
-                                            err);
-        if (!ok) {
-            if (!err.empty()) QMessageBox::critical(this, "CPA failed", QString::fromStdString(err));
-            return;
-        }
-    }
-
-    // ---- Step 5: memory — every curve if it fits easily, else the strongest ----
-    const int64_t raw_ns = eff_n_samples == 0
-        ? run.file->header().num_samples - eff_first_sample
-        : std::min<int64_t>(eff_n_samples, run.file->header().num_samples - eff_first_sample);
-    const int64_t ns_out = processedLength(run.pipeline, raw_ns);
-    const int64_t n_tr   = static_cast<int64_t>(traces.size());
-    // All curves: CPA's own, plus the heatmap's copy and its display matrix.
-    const int64_t all_bytes = estimateCpaBytes(n_tr, n_hypotheses, ns_out, n_hypotheses)
-                            + 2 * static_cast<int64_t>(n_hypotheses) * ns_out * 4;
-    const int64_t avail = memoryAvailableBytes();
-    constexpr int32_t kTopCurves = 10;
-    int32_t max_curves = n_hypotheses;
-    if (n_hypotheses > kTopCurves && avail > 0 && all_bytes > avail / 2) {
-        max_curves = kTopCurves;
-        if (!confirmMemory(this, estimateCpaBytes(n_tr, n_hypotheses, ns_out, max_curves)
-                                     + static_cast<int64_t>(max_curves) * ns_out * 4,
-                           "CPA, keeping the 10 strongest curves"))
-            return;
-        statusBar()->showMessage(
-            QString("CPA: all %1 curves would need %2 — keeping the %3 strongest; the table ranks every guess.")
-                .arg(n_hypotheses).arg(gigabytes(all_bytes)).arg(max_curves), 15000);
-    } else if (!confirmMemory(this, all_bytes, "CPA")) {
-        return;
-    }
-
-    // ---- Step 6: the correlation, in the background ----
-    struct CpaOut { CpaResult result; std::string err; };
-    auto out = std::make_shared<CpaOut>();
-    const CpaRun job = run;
-    const QString title = QString("CPA — %1 guesses × %2 traces").arg(n_hypotheses).arg(n_tr);
-    jobs_->submit(title,
-        [job, traces, leakages, max_curves, out](JobContext& ctx) {
-            return correlateCpa(job.file.get(), job.first, traces, job.s_first, job.s_count, job.shifts,
-                                job.pipeline, *leakages, job.M, max_curves, out->result,
-                                [&ctx](int64_t done, int64_t total) {
-                                    ctx.setProgress(done, total);
-                                    return !ctx.cancelled();
-                                },
-                                out->err);
-        },
-        [this, out, col0](bool ok) {
-            if (!ok) {
-                if (!out->err.empty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "CPA failed", QString::fromStdString(out->err));
-                return;
-            }
-            showCpaResult(std::make_shared<CpaResult>(std::move(out->result)), col0);
-        });
-}
-
-// The CPA result window: every guess ranked by its peak |r|, and the curves
-// kept — as a guess × sample heatmap when there are all of them, as curves
-// when only the strongest are.
-void MainWindow::showBitScanResult(std::shared_ptr<BitScanResult> r, const QString& label,
-                                   int64_t col0, const QString& fname) {
-    const int32_t M = r->n_bits, NS = r->n_samples;
-    if (M <= 0 || NS <= 0) return;
-    // A row's byte, within the label if it has a name, and bit.
-    const int32_t byte_base = label.isEmpty() ? r->first_byte : 0;
-    const auto rowByte = [byte_base](int32_t row) { return byte_base + row / 8; };
-    const auto rowName = [=](int32_t row) {
-        return (label.isEmpty() ? QString("byte %1").arg(rowByte(row)) : QString("%1[%2]").arg(label).arg(rowByte(row)))
-             + QString(" bit %1").arg(row % 8);
-    };
-    int32_t best = 0;
-    for (int32_t k = 1; k < M; k++)
-        if (std::abs(r->peak_t[static_cast<size_t>(k)]) > std::abs(r->peak_t[static_cast<size_t>(best)])) best = k;
-
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(QString("T-test on every bit — %1 — %2 traces, strongest: %3, |t| = %4 at sample %5")
-        .arg(fname).arg(r->n_traces).arg(rowName(best))
-        .arg(std::abs(r->peak_t[static_cast<size_t>(best)]), 0, 'f', 2)
-        .arg(col0 + r->peak_sample[static_cast<size_t>(best)]));
-    dlg->resize(1250, 760);
-
-    auto* lbl_hover = new QLabel;
-    lbl_hover->setWordWrap(true);
-    auto* ctrl = new QHBoxLayout;
-    ctrl->addWidget(lbl_hover, 1);
-    QWidget* view = nullptr;
-    if (r->hasCurves()) {
-        auto* hm = new HeatmapWidget(dlg);
-        hm->setMatrix(r->t, M, NS);
-        hm->setColorScheme(ColorScheme::Viridis);
-        hm->setAbsValue(true);
-        float lim = 0.0f;
-        for (float p : r->peak_t) lim = std::max(lim, std::abs(p));
-        hm->setColorRange(0.0f, std::max(lim, 4.5f));
-        const QString idle = "|t| per bit (rows) and sample (columns). Hover to inspect.";
-        lbl_hover->setText(idle);
-        connect(hm, &HeatmapWidget::hoverInfo, dlg, [lbl_hover, col0, rowName, idle](int row, int col, float val) {
-            lbl_hover->setText(row >= 0 && col >= 0
-                ? QString("%1  sample %2  t = %3").arg(rowName(row)).arg(col0 + col).arg(val, 0, 'f', 2)
-                : idle);
-        });
-        auto* sp_max = new QDoubleSpinBox;
-        sp_max->setRange(0.1, 1e6);
-        sp_max->setDecimals(2);
-        sp_max->setValue(std::max(lim, 4.5f));
-        sp_max->setToolTip("|t| at the top of the colour scale. Lower it to see the weaker bits.");
-        connect(sp_max, QOverload<double>::of(&QDoubleSpinBox::valueChanged), hm,
-                [hm](double v) { hm->setColorRange(0.0f, static_cast<float>(v)); });
-        ctrl->addWidget(new QLabel("Colour max |t|:"));
-        ctrl->addWidget(sp_max);
-        view = hm;
-    } else {
-        lbl_hover->setText(QString("All %1 curves wouldn't fit in memory at %2 samples, so the table is what was "
-                                   "kept. For a curve, run the t-test on that one bit, or narrow the sample range.")
-                               .arg(M).arg(NS));
-    }
-
-    // Every bit, strongest first; click a header to sort by something else.
-    auto* tbl = new QTableWidget(M, 7, dlg);
-    tbl->setObjectName("bit_scan_table");
-    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
-    tbl->setSelectionMode(QAbstractItemView::SingleSelection);
-    tbl->verticalHeader()->hide();
-    tbl->setHorizontalHeaderLabels({"Byte", "Bit", "Max |t|", "Sample", "> 4.5", "G0", "G1"});
-    auto numberItem = [](const QVariant& v, int32_t row) {
-        auto* it = new QTableWidgetItem;
-        it->setData(Qt::DisplayRole, v);
-        it->setData(Qt::UserRole, row);
-        it->setTextAlignment(Qt::AlignCenter);
-        return it;
-    };
-    for (int32_t k = 0; k < M; k++) {
-        const size_t i = static_cast<size_t>(k);
-        tbl->setItem(k, 0, numberItem(rowByte(k), k));
-        tbl->setItem(k, 1, numberItem(k % 8, k));
-        tbl->setItem(k, 2, numberItem(std::round(std::abs(r->peak_t[i]) * 100.0) / 100.0, k));
-        tbl->setItem(k, 3, numberItem(static_cast<qlonglong>(col0 + r->peak_sample[i]), k));
-        tbl->setItem(k, 4, numberItem(static_cast<qlonglong>(r->n_over[i]), k));
-        tbl->setItem(k, 5, numberItem(static_cast<qlonglong>(r->n0[i]), k));
-        tbl->setItem(k, 6, numberItem(static_cast<qlonglong>(r->n1[i]), k));
-    }
-    tbl->setSortingEnabled(true);
-    tbl->sortByColumn(2, Qt::DescendingOrder);
-    tbl->resizeColumnsToContents();
-    tbl->selectRow(0);
-
-    auto* btn_curve = new QPushButton("Show curve");
-    btn_curve->setEnabled(r->hasCurves());
-    btn_curve->setToolTip(r->hasCurves() ? "The selected bit's t-curve in a result tab (or double-click its row)."
-                                         : "The curves weren't kept.");
-    auto* btn_npz = new QPushButton("Save all (.npz)…");
-    btn_npz->setToolTip(r->hasCurves()
-        ? QString("t (%1 bits × %2 samples, float32), plus byte, bit, peak_t, peak_sample, n_over, n0, n1 per bit "
-                  "and first_sample. Row = 8 × byte + bit.").arg(M).arg(NS)
-        : QString("byte, bit, peak_t, peak_sample, n_over, n0, n1 per bit, and first_sample."));
-    auto* btn_csv = new QPushButton("Save table (.csv)…");
-    auto* btn_close = new QPushButton("Close");
-    connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
-
-    auto showCurve = [this, r, tbl, rowName, col0, NS]() {
-        if (!r->hasCurves() || tbl->currentRow() < 0) return;
-        const int32_t k = tbl->item(tbl->currentRow(), 0)->data(Qt::UserRole).toInt();
-        const size_t i = static_cast<size_t>(k);
-        const float* p = r->t.data() + i * static_cast<size_t>(NS);
-        addResultTab(std::vector<float>(p, p + NS),
-                     QString("Welch t-test · %1 — %2 traces (G0:%3  G1:%4)")
-                         .arg(rowName(k)).arg(r->n_traces).arg(r->n0[i]).arg(r->n1[i]),
-                     themeTraceColor(0), "t-value");
-        PlotWidget* pw = plotWidget();
-        pw->setTraceFilled(0, true);
-        pw->setAxisLabels("Sample Index", "t-value");
-        pw->setThresholds(true, 4.5, -4.5);
-        pw->setXScale(1.0, static_cast<double>(col0));
-    };
-    connect(btn_curve, &QPushButton::clicked, dlg, showCurve);
-    connect(tbl, &QTableWidget::cellDoubleClicked, dlg, showCurve);
-
-    connect(btn_npz, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Save the t-test on every bit", recentDir("npy"), "NumPy archive (*.npz)");
-        if (path.isEmpty()) return;
-        if (!path.endsWith(".npz", Qt::CaseInsensitive)) path += ".npz";
-        updateRecentDir("npy", path);
-        std::vector<int32_t> bytes(static_cast<size_t>(M)), bits(static_cast<size_t>(M)), peak_at(static_cast<size_t>(M));
-        for (int32_t k = 0; k < M; k++) {
-            bytes[static_cast<size_t>(k)]   = rowByte(k);
-            bits[static_cast<size_t>(k)]    = k % 8;
-            peak_at[static_cast<size_t>(k)] = static_cast<int32_t>(col0 + r->peak_sample[static_cast<size_t>(k)]);
-        }
-        const int64_t first_sample = col0;
-        std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
-        if (r->hasCurves())
-            entries.push_back({"t.npy", buildNpyBytes("<f4", M, NS, r->t.data(), r->t.size() * sizeof(float))});
-        entries.push_back({"byte.npy", buildNpy1DBytes("<i4", bytes.data(), M, 4)});
-        entries.push_back({"bit.npy", buildNpy1DBytes("<i4", bits.data(), M, 4)});
-        entries.push_back({"peak_t.npy", buildNpy1DBytes("<f4", r->peak_t.data(), M, 4)});
-        entries.push_back({"peak_sample.npy", buildNpy1DBytes("<i4", peak_at.data(), M, 4)});
-        entries.push_back({"n_over.npy", buildNpy1DBytes("<i8", r->n_over.data(), M, 8)});
-        entries.push_back({"n0.npy", buildNpy1DBytes("<i8", r->n0.data(), M, 8)});
-        entries.push_back({"n1.npy", buildNpy1DBytes("<i8", r->n1.data(), M, 8)});
-        entries.push_back({"first_sample.npy", buildNpy1DBytes("<i8", &first_sample, 1, 8)});
-        QString err;
-        if (!saveNpz(path, entries, err)) QMessageBox::critical(dlg, "Save failed", err);
-        else statusBar()->showMessage("Saved " + path, 8000);
-    });
-    connect(btn_csv, &QPushButton::clicked, dlg, [=]() {
-        QString path = QFileDialog::getSaveFileName(dlg, "Save the table", recentDir("export"), "CSV (*.csv)");
-        if (path.isEmpty()) return;
-        if (!path.endsWith(".csv", Qt::CaseInsensitive)) path += ".csv";
-        updateRecentDir("export", path);
-        QFile f(path);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            QMessageBox::critical(dlg, "Save failed", "Cannot write " + path);
-            return;
-        }
-        QTextStream out(&f);
-        out << "label,byte,bit,peak_t,peak_sample,n_over_4.5,n0,n1\n";
-        for (int32_t k = 0; k < M; k++) {
-            const size_t i = static_cast<size_t>(k);
-            out << label << ',' << rowByte(k) << ',' << k % 8 << ',' << r->peak_t[i] << ','
-                << col0 + r->peak_sample[i] << ',' << r->n_over[i] << ',' << r->n0[i] << ',' << r->n1[i] << '\n';
-        }
-        statusBar()->showMessage("Saved " + path, 8000);
-    });
-
-    auto* btns = new QHBoxLayout;
-    btns->addStretch(1);
-    for (QPushButton* b : {btn_curve, btn_npz, btn_csv, btn_close}) btns->addWidget(b);
-    auto* body = new QHBoxLayout;
-    if (view) {
-        body->addWidget(view, 1);
-        tbl->setFixedWidth(430);
-    }
-    body->addWidget(tbl, view ? 0 : 1);
-    auto* vl = new QVBoxLayout(dlg);
-    vl->addLayout(ctrl);
-    vl->addLayout(body, 1);
-    vl->addLayout(btns);
-    dlg->show();
-}
-
-void MainWindow::showCpaResult(std::shared_ptr<CpaResult> result_ptr, int64_t col0) {
-    const int32_t NS = result_ptr->n_samples;
-    const int32_t n_hypotheses = result_ptr->n_hypotheses;
-    if (n_hypotheses <= 0 || NS <= 0) return;
-    const bool all_curves = result_ptr->allCurves();
-
-    // Rank all hypotheses by peak absolute correlation
-    struct HypPeak { int32_t hyp; float peak_r; int32_t peak_sample; };
-    std::vector<HypPeak> ranked(static_cast<size_t>(n_hypotheses));
-    for (int32_t k = 0; k < n_hypotheses; k++)
-        ranked[static_cast<size_t>(k)] = {k, std::abs(result_ptr->peak_r[static_cast<size_t>(k)]),
-                                          result_ptr->peak_sample[static_cast<size_t>(k)]};
-    std::sort(ranked.begin(), ranked.end(),
-              [](const HypPeak& a, const HypPeak& b){ return a.peak_r > b.peak_r; });
-
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(QString("CPA  n=%1  M=%2  samples %3–%4  best=h%5 (r=%6)")
-        .arg(result_ptr->n_traces).arg(n_hypotheses).arg(col0).arg(col0 + NS - 1)
-        .arg(ranked[0].hyp).arg(ranked[0].peak_r, 0, 'f', 4));
-    dlg->resize(1100, 720);
-
-    // The rows of result_ptr->corr: every guess in order, or the strongest few.
-    const int32_t n_rows = static_cast<int32_t>(result_ptr->curve_hyp.size());
-    auto curve = [result_ptr, NS](int32_t row) {
-        const float* p = result_ptr->corr.data() + static_cast<size_t>(row) * static_cast<size_t>(NS);
-        return std::make_shared<std::vector<float>>(p, p + NS);
-    };
-
-    auto* lbl_hover = new QLabel;
-    QWidget* view = nullptr;
-    HeatmapWidget* hm = nullptr;
-    if (all_curves) {
-        hm = new HeatmapWidget(dlg);
-        hm->setMatrix(result_ptr->corr, n_hypotheses, NS);
-        hm->setColorScheme(ColorScheme::RdBu);
-        lbl_hover->setText("Hover over heatmap to inspect");
-        connect(hm, &HeatmapWidget::hoverInfo, dlg, [lbl_hover, col0](int row, int col, float val) {
-            if (row >= 0 && col >= 0)
-                lbl_hover->setText(QString("hyp=%1  sample=%2  corr=%3")
-                    .arg(row).arg(col0 + col).arg(val, 0, 'g', 5));
-            else
-                lbl_hover->setText("Hover over heatmap to inspect");
-        });
-        view = hm;
-    } else {
-        // Too many samples to keep every guess's curve: the strongest ones,
-        // drawn as curves (a heatmap of a few rows that long would need
-        // several copies of them).
-        auto* pw = new PlotWidget(dlg);
-        for (int32_t j = 0; j < n_rows; j++) {
-            QColor c = themeTraceColor(j);
-            if (j > 0) c.setAlpha(170);
-            pw->addTrace(curve(j), c, QString("h%1").arg(result_ptr->curve_hyp[static_cast<size_t>(j)]));
-        }
-        pw->setAxisLabels("Sample", "Correlation r");
-        pw->setXScale(1.0, static_cast<double>(col0));
-        pw->resetView();
-        lbl_hover->setText(QString("The %1 strongest of %2 guesses (all %2 would need too much memory "
-                                   "at %3 samples); the table ranks every guess.")
-                               .arg(n_rows).arg(n_hypotheses).arg(NS));
-        lbl_hover->setWordWrap(true);
-        view = pw;
-    }
-
-    // Top candidates table
-    const int show_n = std::min<int>(static_cast<int>(ranked.size()), 16);
-    const bool show_hex = (n_hypotheses <= 256);
-    auto* tbl = new QTableWidget(show_n, show_hex ? 5 : 4, dlg);
-    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
-    tbl->horizontalHeader()->setStretchLastSection(false);
-    tbl->verticalHeader()->hide();
-    tbl->setHorizontalHeaderLabels(
-        show_hex ? QStringList{"#", "Hyp", "Hex", "Peak |r|", "Sample"}
-                 : QStringList{"#", "Hyp", "Peak |r|", "Sample"});
-    for (int r = 0; r < show_n; r++) {
-        const auto& p = ranked[static_cast<size_t>(r)];
-        int col = 0;
-        auto* rank_item = new QTableWidgetItem(QString::number(r + 1));
-        rank_item->setTextAlignment(Qt::AlignCenter);
-        tbl->setItem(r, col++, rank_item);
-        auto* hyp_item = new QTableWidgetItem(QString::number(p.hyp));
-        hyp_item->setTextAlignment(Qt::AlignCenter);
-        tbl->setItem(r, col++, hyp_item);
-        if (show_hex) {
-            auto* hex_item = new QTableWidgetItem(
-                QString("0x%1").arg(p.hyp, 2, 16, QLatin1Char('0')).toUpper());
-            hex_item->setTextAlignment(Qt::AlignCenter);
-            tbl->setItem(r, col++, hex_item);
-        }
-        auto* r_item = new QTableWidgetItem(QString::number(static_cast<double>(p.peak_r), 'f', 4));
-        r_item->setTextAlignment(Qt::AlignCenter);
-        if (r == 0) {
-            QFont f = r_item->font(); f.setBold(true); r_item->setFont(f);
-        }
-        tbl->setItem(r, col++, r_item);
-        auto* s_item = new QTableWidgetItem(QString::number(col0 + p.peak_sample));
-        s_item->setTextAlignment(Qt::AlignCenter);
-        tbl->setItem(r, col++, s_item);
-    }
-    tbl->resizeColumnsToContents();
-    tbl->setFixedWidth(show_hex ? 280 : 220);
-    tbl->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
-
-    // Buttons
-    auto* btn_show_key = new QPushButton("Show corr traces...");
-    auto* btn_exp_npy  = new QPushButton("Export .npy...");
-    auto* btn_close    = new QPushButton("Close");
-    btn_show_key->setVisible(all_curves);   // the plot already is these, otherwise
-    btn_exp_npy->setToolTip(all_curves
-        ? QString("The guess × sample matrix, float32 (%1, %2).").arg(n_hypotheses).arg(NS)
-        : QString("The %1 curves shown, float32 (%1, %2), strongest first (guesses %3).")
-              .arg(n_rows).arg(NS).arg([&]() {
-                  QStringList l;
-                  for (int32_t h : result_ptr->curve_hyp) l << QString::number(h);
-                  return l.join(", ");
-              }()));
-
-    // Control row (above the view)
-    auto* ctrl = new QHBoxLayout;
-    ctrl->addWidget(lbl_hover, 1);
-    if (hm) {
-        // Color range, scheme and |r| for the heatmap.
-        auto* sp_vmin = new QDoubleSpinBox; sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setValue(-1.0);
-        auto* sp_vmax = new QDoubleSpinBox; sp_vmax->setRange(-1e9, 1e9); sp_vmax->setDecimals(4); sp_vmax->setValue(1.0);
-        {
-            float lim = 0.0f;
-            for (float v : result_ptr->corr) lim = std::max(lim, std::abs(v));
-            sp_vmin->setValue(-lim); sp_vmax->setValue(lim);
-            hm->setColorRange(-lim, lim);
-        }
-        connect(sp_vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [hm, sp_vmax](double v) { hm->setColorRange(v, sp_vmax->value()); });
-        connect(sp_vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [hm, sp_vmin](double v) { hm->setColorRange(sp_vmin->value(), v); });
-
-        auto* combo_scheme = new QComboBox;
-        combo_scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma"});
-        connect(combo_scheme, QOverload<int>::of(&QComboBox::currentIndexChanged), [hm](int i) {
-            hm->setColorScheme(static_cast<ColorScheme>(i));
-        });
-        auto* chk_abs = new QCheckBox("Abs value");
-        // A magnitude map wants a sequential colormap, a signed one a diverging
-        // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
-        // picked something else.
-        connect(chk_abs, &QCheckBox::toggled, combo_scheme, [combo_scheme](bool on) {
-            if (on && combo_scheme->currentIndex() == 0)       combo_scheme->setCurrentIndex(3);
-            else if (!on && combo_scheme->currentIndex() == 3) combo_scheme->setCurrentIndex(0);
-        });
-        connect(chk_abs, &QCheckBox::toggled, [hm, sp_vmin](bool on) {
-            hm->setAbsValue(on);
-            if (on) { sp_vmin->setValue(0); }
-        });
-        ctrl->addWidget(new QLabel("Min:")); ctrl->addWidget(sp_vmin);
-        ctrl->addWidget(new QLabel("Max:")); ctrl->addWidget(sp_vmax);
-        ctrl->addWidget(combo_scheme);
-        ctrl->addWidget(chk_abs);
-    }
-    ctrl->addWidget(btn_show_key);
-    ctrl->addWidget(btn_exp_npy);
-    ctrl->addWidget(btn_close);
-
-    // Show correlation traces for each hypothesis
-    connect(btn_show_key, &QPushButton::clicked, dlg, [result_ptr, n_rows, curve, dlg]() {
-        auto* td = new QDialog(dlg);
-        td->setAttribute(Qt::WA_DeleteOnClose);
-        td->setWindowTitle("CPA — Correlation traces per hypothesis");
-        td->resize(900, 500);
-        auto* pw = new PlotWidget(td);
-        for (int32_t j = 0; j < n_rows; j++) {
-            QColor c = themeTraceColor(j);
-            c.setAlpha(180);
-            pw->addTrace(curve(j), c, QString("h%1").arg(result_ptr->curve_hyp[static_cast<size_t>(j)]));
-        }
-        pw->setAxisLabels("Sample index", "Hypothesis");
-        auto* vl = new QVBoxLayout(td);
-        vl->addWidget(pw);
-        td->show();
-    });
-
-    // Export .npy
-    connect(btn_exp_npy, &QPushButton::clicked, dlg, [this, result_ptr, n_rows, NS]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export CPA result", MainWindow::recentDir("npy"), "NumPy (*.npy)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("npy", path);
-        QFile f(path);
-        if (!f.open(QIODevice::WriteOnly)) return;
-        // Write NPY v1.0 header for float32 array shape (rows, NS)
-        QString desc = QString("{'descr': '<f4', 'fortran_order': False, 'shape': (%1, %2), }").arg(n_rows).arg(NS);
-        while ((10 + desc.size()) % 64 != 0) desc += ' ';
-        QByteArray hdr;
-        hdr.append("\x93NUMPY"); hdr.append('\x01'); hdr.append('\x00');
-        uint16_t hlen = static_cast<uint16_t>(desc.size());
-        hdr.append(static_cast<char>(hlen & 0xFF)); hdr.append(static_cast<char>(hlen >> 8));
-        hdr.append(desc.toLatin1());
-        f.write(hdr);
-        f.write(reinterpret_cast<const char*>(result_ptr->corr.data()),
-                static_cast<qint64>(result_ptr->corr.size() * sizeof(float)));
-    });
-
-    connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
-
-    // Left side: ctrl + view
-    auto* left_widget = new QWidget(dlg);
-    auto* left_vl = new QVBoxLayout(left_widget);
-    left_vl->setContentsMargins(0, 0, 0, 0);
-    left_vl->addLayout(ctrl);
-    left_vl->addWidget(view, 1);
-
-    // Right side: top candidates table
-    auto* right_widget = new QWidget(dlg);
-    auto* right_vl = new QVBoxLayout(right_widget);
-    right_vl->setContentsMargins(4, 0, 0, 0);
-    auto* lbl_top = new QLabel(
-        QString("<b>Top %1 candidates</b>").arg(show_n));
-    lbl_top->setTextFormat(Qt::RichText);
-    right_vl->addWidget(lbl_top);
-    right_vl->addWidget(tbl, 1);
-
-    auto* splitter = new QSplitter(Qt::Horizontal, dlg);
-    splitter->addWidget(left_widget);
-    splitter->addWidget(right_widget);
-    splitter->setStretchFactor(0, 1);
-    splitter->setStretchFactor(1, 0);
-
-    auto* vl_dlg = new QVBoxLayout(dlg);
-    vl_dlg->addWidget(splitter, 1);
-
-    dlg->show();
-}
-
-// ---------------------------------------------------------------------------
-// SNR
-// ---------------------------------------------------------------------------
-
-// Pure SNR accumulation: no widgets, no activeDs(), everything it reads is a
-// parameter — so it is safe to run on a worker thread. See job_manager.h.
-static bool computeSNRCore(TrsFile* file,
-                            const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                            int32_t first, int32_t count,
-                            int64_t eff_first_sample, int64_t raw_ns,
-                            int64_t effective_samples,
-                            int32_t byte_idx, bool use_hw, bool use_sbox,
-                            uint8_t key_byte, int32_t n_classes,
-                            const std::function<bool(int64_t, int64_t)>& progress,
-                            std::vector<float>& snr_out, int64_t& total_out,
-                            int32_t& skipped_out, QString& err)
-{
-    const TrsHeader& h = file->header();
-    SNRAccumulator acc(static_cast<int32_t>(effective_samples), n_classes);
-    std::vector<float> trace_buf(static_cast<size_t>(std::max(raw_ns, effective_samples)));
-    int32_t skipped = 0;
-
-    static const int32_t HW_TABLE[256] = {
-        0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4, 1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,
-        1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
-        1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
-        2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
-        1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
-        2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
-        2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
-        3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7, 4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8
-    };
-    static const uint8_t AES_SBOX[256] = {
-        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
-    };
-
-    for (int32_t ti = 0; ti < count; ti++) {
-        if (progress && !progress(ti, count)) { err = "Cancelled."; return false; }
-
-        int32_t src_idx  = first + ti;
-        auto data_bytes  = file->readData(src_idx);
-        if (byte_idx >= static_cast<int32_t>(data_bytes.size())) { skipped++; continue; }
-
-        uint8_t  bval    = data_bytes[byte_idx];
-        if (use_sbox) bval = AES_SBOX[bval ^ key_byte];
-        int32_t  label   = use_hw ? HW_TABLE[bval] : static_cast<int32_t>(bval);
-
-        const int64_t adj_start = eff_first_sample;
-        std::fill(trace_buf.begin(), trace_buf.end(), 0.0f);
-        if (adj_start < h.num_samples && adj_start + raw_ns > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, adj_start + raw_ns);
-            int64_t dst_off   = src_start - adj_start;
-            int64_t got = file->readSamples(src_idx, src_start, src_end - src_start,
-                                             trace_buf.data() + dst_off);
-            if (got <= 0) { skipped++; continue; }
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = raw_ns;
-        for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
-        acc.addTrace(label, trace_buf.data(), static_cast<int32_t>(n_out));
-    }
-
-    std::string cerr;
-    if (!acc.compute(snr_out, cerr)) { err = QString::fromStdString(cerr); return false; }
-    total_out   = acc.totalTraces();
-    skipped_out = skipped;
-    return true;
-}
-
-void MainWindow::onRunSNR() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "SNR", "No file loaded.");
-        return;
-    }
-    const TrsHeader& h = activeDs().file->header();
-    if (h.data_length <= 0) {
-        QMessageBox::critical(this, "SNR",
-            noDataBytesText(*activeDs().file) + "\n"
-            "SNR requires at least 1 data byte per trace for class labels.");
-        return;
-    }
-
-    // --- Configuration dialog ---
-    int n_total = h.num_traces;
-    QDialog cfg(this);
-    cfg.setWindowTitle("SNR — configuration");
-    auto* fl       = new QFormLayout(&cfg);
-
-    auto* sp_first  = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count  = new QSpinBox; sp_count->setRange(2, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",            sp_first);
-    fl->addRow("Count:",                  sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",           sp_s_first);
-    fl->addRow("Sample count (0=all):",   sp_s_count);
-
-    auto* picker = new GroupPicker(activeDs().file, false);
-    picker->setToolTip("Data byte used to derive the class label.");
-    fl->addRow("Data byte:", picker);
-
-    auto* cmb_mode = new QComboBox;
-    cmb_mode->addItem("Raw byte value  (256 classes, 0–255)");
-    cmb_mode->addItem("Hamming weight  (9 classes, 0–8)");
-    cmb_mode->addItem("AES S-box output  (256 classes)");
-    cmb_mode->addItem("AES S-box output — Hamming weight  (9 classes)");
-    fl->addRow("Class mode:", cmb_mode);
-
-    auto* sp_key = new QSpinBox;
-    sp_key->setRange(0, 255);
-    sp_key->setValue(0);
-    sp_key->setEnabled(false);
-    sp_key->setToolTip("Key byte hypothesis used as XOR input to the S-box.");
-    fl->addRow("Key byte hypothesis:", sp_key);
-
-    connect(cmb_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
-        sp_key->setEnabled(idx == 2 || idx == 3);
-    });
-
-    DialogMemory mem("snr");
-    picker->remember(mem, "data_byte");
-    mem.bind(cmb_mode, "class_mode");
-    mem.bind(sp_key, "key_byte");
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run SNR");
-    fl->addRow(cfg_bb);
-    connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    mem.restore();
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
-    mem.save();
-
-    const int32_t first    = sp_first->value();
-    const int32_t count    = sp_count->value();
-    const int32_t byte_idx = picker->byteIndex();
-    const int     mode     = cmb_mode->currentIndex();
-    const uint8_t key_byte = static_cast<uint8_t>(sp_key->value());
-    const bool    use_hw   = (mode == 1 || mode == 3);
-    const bool    use_sbox = (mode == 2 || mode == 3);
-    const int32_t n_classes = use_hw ? 9 : 256;
-
-    const int64_t eff_first_sample = sp_s_first->value();
-    const int64_t eff_n_samples    = sp_s_count->value();
-    const int64_t raw_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
-
-    int64_t effective_samples = raw_ns;
-    for (const auto& t : activeDs().pipeline)
-        effective_samples = t->transformedCount(effective_samples);
-
-    // Memory warning: n_classes * 2 * effective_samples * sizeof(double)
-    int64_t mem_bytes = static_cast<int64_t>(n_classes) * 2LL
-                      * effective_samples * static_cast<int64_t>(sizeof(double));
-    if (!confirmMemory(this, mem_bytes, "The SNR",
-                       "Fewer classes (Hamming weight instead of byte value), a narrower "
-                       "sample range or a Window Resample step in the pipeline need less."))
-        return;
-
-    // Captured now, on the GUI thread: the file by shared_ptr so closing this
-    // tab can't unmap it mid-run, and the pipeline as clones so later edits
-    // don't change what this run sees.
-    std::shared_ptr<TrsFile> job_file = activeDs().file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-
-    struct SNROut {
-        std::vector<float> snr;
-        int64_t total = 0;
-        int32_t skipped = 0;
-        QString err;
-    };
-    auto out = std::make_shared<SNROut>();
-    const QString job_title = QString("SNR — %1 (%2 traces)")
-                                  .arg(activeDs().display_name).arg(count);
-
-    jobs_->submit(job_title,
-        [=](JobContext& ctx) {
-            return computeSNRCore(job_file.get(), job_pipeline, first, count,
-                                   eff_first_sample, raw_ns, effective_samples,
-                                   byte_idx, use_hw, use_sbox, key_byte, n_classes,
-                                   [&ctx](int64_t done, int64_t total) {
-                                       ctx.setProgress(done, total);
-                                       return !ctx.cancelled();
-                                   },
-                                   out->snr, out->total, out->skipped, out->err);
-        },
-        [=](bool ok) {
-            if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "SNR failed", out->err);
-                return;
-            }
-            if (out->skipped > 0)
-                QMessageBox::warning(this, "SNR",
-                    QString("%1 traces skipped (data byte out of range).").arg(out->skipped));
-
-            // --- Result tab ---
-            auto snr_ptr = std::make_shared<std::vector<float>>(std::move(out->snr));
-
-            QString mode_str;
-            if      (mode == 0) mode_str = "raw byte";
-            else if (mode == 1) mode_str = "HW(byte)";
-            else if (mode == 2) mode_str = QString("SBox(byte⊕0x%1)").arg(key_byte, 2, 16, QChar('0'));
-            else                mode_str = QString("HW(SBox(byte⊕0x%1))").arg(key_byte, 2, 16, QChar('0'));
-            QString tab_title = QString("SNR — %1 traces, %2 (%3 classes)")
-                                    .arg(out->total)
-                                    .arg(mode_str)
-                                    .arg(n_classes);
-            addResultTab(*snr_ptr, tab_title, themeTraceColor(1), "SNR");
-            PlotWidget* pw = plotWidget();
-            pw->setTraceFilled(0, true);
-            pw->setAxisLabels("Sample Index", "SNR");
-            pw->setThresholds(false, 0.0, 0.0);
-            pw->resetView();
-
-            auto* btn_exp_npy = new QPushButton("Export .npy…");
-            connect(btn_exp_npy, &QPushButton::clicked, pw, [this, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(this, "Export SNR as NumPy",
-                                                            MainWindow::recentDir("npy"), "NumPy files (*.npy)");
-                if (path.isEmpty()) return;
-                MainWindow::updateRecentDir("npy", path);
-                QString e;
-                if (!saveNpy(path, snr_ptr->data(), static_cast<int64_t>(snr_ptr->size()), e))
-                    QMessageBox::critical(this, "Export failed", e);
-                else
-                    QMessageBox::information(this, "Export complete", "Saved: " + path);
-            });
-
-            auto* btn_exp_pdf = new QPushButton("Export Figure…");
-            connect(btn_exp_pdf, &QPushButton::clicked, pw, [this, pw]() { showFigureExportDialog(pw, this); });
-
-            auto* extra = new QWidget;
-            auto* hl = new QHBoxLayout(extra);
-            hl->setContentsMargins(4, 2, 4, 2);
-            hl->addWidget(btn_exp_npy);
-            hl->addWidget(btn_exp_pdf);
-            hl->addStretch();
-
-            activeDs().extra_toolbar = extra;
-            updateViewLayout();
-        });
-}
-
-// ---------------------------------------------------------------------------
-// Static SNR  |μ[s] / σ[s]|
-// Run the same operation N times; σ is purely electronic/thermal noise.
-// ---------------------------------------------------------------------------
-
-// Pure |mu/sigma| accumulation — same contract as computeSNRCore(): no
-// widgets, no activeDs(), safe on a worker thread.
-static bool computeStaticSNRCore(TrsFile* file,
-                                  const std::vector<std::shared_ptr<ITransform>>& pipeline,
-                                  int32_t first, int32_t count,
-                                  int64_t eff_first_sample, int64_t raw_ns,
-                                  int64_t effective_samples,
-                                  const std::function<bool(int64_t, int64_t)>& progress,
-                                  std::vector<float>& snr_out, int64_t& total_out,
-                                  QString& err)
-{
-    const TrsHeader& h = file->header();
-    std::vector<double> sum(static_cast<size_t>(effective_samples), 0.0);
-    std::vector<double> sum2(static_cast<size_t>(effective_samples), 0.0);
-    int64_t N = 0;
-
-    std::vector<float> trace_buf(static_cast<size_t>(std::max(raw_ns, effective_samples)));
-
-    for (int32_t ti = 0; ti < count; ti++) {
-        if (progress && !progress(ti, count)) { err = "Cancelled."; return false; }
-
-        int32_t src_idx = first + ti;
-        std::fill(trace_buf.begin(), trace_buf.end(), 0.0f);
-        const int64_t adj_start = eff_first_sample;
-        if (adj_start < h.num_samples && adj_start + raw_ns > 0) {
-            int64_t src_start = std::max<int64_t>(0, adj_start);
-            int64_t src_end   = std::min<int64_t>(h.num_samples, adj_start + raw_ns);
-            int64_t dst_off   = src_start - adj_start;
-            int64_t got = file->readSamples(src_idx, src_start, src_end - src_start,
-                                             trace_buf.data() + dst_off);
-            if (got <= 0) continue;
-        }
-        for (const auto& t : pipeline) t->reset();
-        int64_t n_out = raw_ns;
-        for (const auto& t : pipeline) n_out = t->apply(trace_buf.data(), n_out, 0);
-
-        for (int64_t s = 0; s < n_out; s++) {
-            double v = static_cast<double>(trace_buf[s]);
-            sum[s]  += v;
-            sum2[s] += v * v;
-        }
-        N++;
-    }
-
-    if (N < 2) { err = "Need at least 2 traces."; return false; }
-
-    snr_out.assign(static_cast<size_t>(effective_samples), 0.0f);
-    const double nd = static_cast<double>(N);
-    for (int64_t s = 0; s < effective_samples; s++) {
-        double mean = sum[s] / nd;
-        double var  = (sum2[s] - sum[s] * mean) / (nd - 1.0);
-        if (var < 0.0) var = 0.0;
-        double sigma = std::sqrt(var);
-        snr_out[s] = (sigma > 0.0) ? static_cast<float>(std::abs(mean) / sigma) : 0.0f;
-    }
-    total_out = N;
-    return true;
-}
-
-void MainWindow::onRunStaticSNR() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "Static SNR", "No file loaded.");
-        return;
-    }
-    const TrsHeader& h = activeDs().file->header();
-
-    // --- Configuration dialog ---
-    int n_total = h.num_traces;
-    QDialog cfg(this);
-    cfg.setWindowTitle("Static SNR |μ/σ| — configuration");
-    auto* fl = new QFormLayout(&cfg);
-
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(2, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",          sp_first);
-    fl->addRow("Count:",                sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",         sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run Static SNR");
-    fl->addRow(cfg_bb);
-    connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, &QDialog::accept);
-    connect(cfg_bb, &QDialogButtonBox::rejected, &cfg, &QDialog::reject);
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    const std::shared_ptr<TrsFile> run_file = activeDs().file;
-    if (cfg.exec() != QDialog::Accepted || !returnToFile(run_file, this)) return;
-
-    const int32_t first = sp_first->value();
-    const int32_t count = sp_count->value();
-    const int64_t eff_first_sample = sp_s_first->value();
-    const int64_t eff_n_samples    = sp_s_count->value();
-    const int64_t raw_ns = (eff_n_samples == 0)
-        ? (h.num_samples - eff_first_sample)
-        : std::min<int64_t>(eff_n_samples, h.num_samples - eff_first_sample);
-
-    int64_t effective_samples = raw_ns;
-    for (const auto& t : activeDs().pipeline)
-        effective_samples = t->transformedCount(effective_samples);
-
-    // Two sums per sample, the trace being read, and the curve shown.
-    if (!confirmMemory(this, effective_samples * (2 * 8 + 3 * 4) + raw_ns * 4, "The static SNR"))
-        return;
-
-    std::shared_ptr<TrsFile> job_file = activeDs().file;
-    std::vector<std::shared_ptr<ITransform>> job_pipeline;
-    for (const auto& t : activeDs().pipeline) job_pipeline.push_back(t->clone());
-
-    struct StaticSNROut { std::vector<float> snr; int64_t total = 0; QString err; };
-    auto out = std::make_shared<StaticSNROut>();
-    const QString job_title = QString("Static SNR — %1 (%2 traces)")
-                                  .arg(activeDs().display_name).arg(count);
-
-    jobs_->submit(job_title,
-        [=](JobContext& ctx) {
-            return computeStaticSNRCore(job_file.get(), job_pipeline, first, count,
-                                         eff_first_sample, raw_ns, effective_samples,
-                                         [&ctx](int64_t done, int64_t total) {
-                                             ctx.setProgress(done, total);
-                                             return !ctx.cancelled();
-                                         },
-                                         out->snr, out->total, out->err);
-        },
-        [=](bool ok) {
-            if (!ok) {
-                if (!out->err.isEmpty() && out->err != "Cancelled.")
-                    QMessageBox::critical(this, "Static SNR", out->err);
-                return;
-            }
-
-            // --- Result window ---
-            float snr_min = *std::min_element(out->snr.begin(), out->snr.end());
-            float snr_max = *std::max_element(out->snr.begin(), out->snr.end());
-            double snr_sum = std::accumulate(out->snr.begin(), out->snr.end(), 0.0);
-            float snr_avg = out->snr.empty() ? 0.f : static_cast<float>(snr_sum / out->snr.size());
-
-            auto snr_ptr = std::make_shared<std::vector<float>>(std::move(out->snr));
-
-            QString tab_title = QString("Static SNR |μ/σ| — %1 traces").arg(out->total);
-            addResultTab(*snr_ptr, tab_title, themeTraceColor(0), "|μ/σ|");
-            PlotWidget* pw = plotWidget();
-            pw->setTraceFilled(0, true);
-            pw->setAxisLabels("Sample Index", "|μ/σ|");
-            pw->setThresholds(false, 0.0, 0.0);
-            pw->resetView();
-
-            auto* lbl_stats = new QLabel(
-                QString("Min: <b>%1</b>  Max: <b>%2</b>  Avg: <b>%3</b>")
-                    .arg(static_cast<double>(snr_min), 0, 'f', 4)
-                    .arg(static_cast<double>(snr_max), 0, 'f', 4)
-                    .arg(static_cast<double>(snr_avg), 0, 'f', 4));
-            lbl_stats->setTextFormat(Qt::RichText);
-
-            auto* btn_exp_npy = new QPushButton("Export .npy…");
-            connect(btn_exp_npy, &QPushButton::clicked, pw, [this, snr_ptr]() {
-                QString path = QFileDialog::getSaveFileName(this, "Export static SNR as NumPy",
-                                                            MainWindow::recentDir("npy"), "NumPy files (*.npy)");
-                if (path.isEmpty()) return;
-                MainWindow::updateRecentDir("npy", path);
-                QString e;
-                if (!saveNpy(path, snr_ptr->data(), static_cast<int64_t>(snr_ptr->size()), e))
-                    QMessageBox::critical(this, "Export failed", e);
-                else
-                    QMessageBox::information(this, "Export complete", "Saved: " + path);
-            });
-
-            auto* btn_exp_pdf = new QPushButton("Export Figure…");
-            connect(btn_exp_pdf, &QPushButton::clicked, pw, [this, pw]() { showFigureExportDialog(pw, this); });
-
-            auto* extra = new QWidget;
-            auto* hl = new QHBoxLayout(extra);
-            hl->setContentsMargins(4, 2, 4, 2);
-            hl->addWidget(lbl_stats);
-            hl->addStretch();
-            hl->addWidget(btn_exp_npy);
-            hl->addWidget(btn_exp_pdf);
-
-            activeDs().extra_toolbar = extra;
-            updateViewLayout();
-        });
-}
-
-// ---------------------------------------------------------------------------
-// FFT Spectrum
-// ---------------------------------------------------------------------------
-
-// Smallest power of two >= n (n <= 1 -> 1).
-static int64_t nextPow2(int64_t n) {
-    if (n <= 1) return 1;
-    int64_t p = 1;
-    while (p < n) p <<= 1;
-    return p;
-}
-
-// Coefficients of the FFT dialog's window functions: 0 none, 1 Hann,
-// 2 Hamming, 3 Blackman.
-static std::vector<float> fftWindow(int mode, int64_t n) {
-    std::vector<float> w(static_cast<size_t>(n), 1.0f);
-    const double N1 = static_cast<double>(std::max<int64_t>(1, n - 1));
-    for (int64_t i = 0; i < n; ++i) {
-        const double phi = 2.0 * M_PI * static_cast<double>(i) / N1;
-        double v = 1.0;
-        if (mode == 1)      v = 0.5 * (1.0 - std::cos(phi));
-        else if (mode == 2) v = 0.54 - 0.46 * std::cos(phi);
-        else if (mode == 3) v = 0.42 - 0.5 * std::cos(phi) + 0.08 * std::cos(2.0 * phi);
-        w[static_cast<size_t>(i)] = static_cast<float>(v);
-    }
-    return w;
-}
-
-// The one-sided spectrum of x[0..n) as the FFT tab shows it: windowed, then
-// zero-padded to fft_in_n (padding after windowing never changes what the
-// window tapered), as amplitude (out_mode 0), dB (1) or phase (2). `fft` must
-// only ever see one length — Eigen's plan cache breaks on a size change.
-static void spectrumOf(const float* x, int64_t n, const std::vector<float>& window,
-                       int64_t fft_in_n, int out_mode, Eigen::FFT<float>& fft,
-                       std::vector<float>& out)
-{
-    std::vector<float> in(static_cast<size_t>(fft_in_n), 0.0f);
-    const int64_t m = std::min<int64_t>({n, fft_in_n, static_cast<int64_t>(window.size())});
-    for (int64_t s = 0; s < m; ++s) in[static_cast<size_t>(s)] = x[s] * window[static_cast<size_t>(s)];
-    std::vector<std::complex<float>> f;
-    fft.SetFlag(Eigen::FFT<float>::HalfSpectrum);
-    fft.fwd(f, in);
-    const int64_t bins = fft_in_n / 2 + 1;
-    out.assign(static_cast<size_t>(bins), 0.0f);
-    const float norm = 1.0f / static_cast<float>(std::max<int64_t>(1, n));
-    for (int64_t k = 0; k < bins && k < static_cast<int64_t>(f.size()); ++k) {
-        const std::complex<float> c = f[static_cast<size_t>(k)];
-        if (out_mode == 2) { out[static_cast<size_t>(k)] = std::arg(c); continue; }
-        float mag = std::abs(c) * norm;
-        if (k > 0 && k < bins - 1) mag *= 2.0f;   // one-sided: all but DC and Nyquist
-        out[static_cast<size_t>(k)] = out_mode == 1 ? (mag > 0.0f ? 20.0f * std::log10(mag) : -200.0f)
-                                                    : mag;
-    }
-}
-
-void MainWindow::onRunFFT() {
-    if (!hasActiveDs() || activeDs().is_result) {
-        QMessageBox::information(this, "FFT", "No file loaded.");
-        return;
-    }
-    // A non-modal dialog: by the time a button here is pressed another tab
-    // may be active. Its actions go back to this file first (returnToFile).
-    const std::shared_ptr<TrsFile> dlg_file = activeDs().file;
-    const TrsHeader& h = activeDs().file->header();
-
-    // --- Configuration dialog ---
-    // Non-modal (unlike most of this app's simple config dialogs) — same
-    // reason as showAlignDialog(): "Draw on plot" below needs to interact
-    // with the main plot while this dialog stays open, which a modal
-    // exec()-shown dialog blocks entirely (that's exactly why the button
-    // silently did nothing when this used to be modal). The Ok button's
-    // handler below runs the whole computation and only closes this dialog
-    // (cfg->accept()) once a result window is actually shown — a failed or
-    // cancelled run leaves it open so the user can adjust and retry.
-    const int n_total = h.num_traces;
-    auto* cfg = new QDialog(this);
-    cfg->setAttribute(Qt::WA_DeleteOnClose);
-    cfg->setWindowTitle("FFT Spectrum — configuration");
-    auto* fl = new QFormLayout(cfg);
-
-    auto* sp_first   = new QSpinBox; sp_first->setRange(0, std::max(0, n_total-1)); sp_first->setValue(0);
-    auto* sp_count   = new QSpinBox; sp_count->setRange(1, n_total);                sp_count->setValue(n_total);
-    auto* sp_s_first = new QSpinBox; sp_s_first->setRange(0, std::max(0,(int)h.num_samples-1)); sp_s_first->setValue(0);
-    auto* sp_s_count = new QSpinBox; sp_s_count->setRange(0, (int)h.num_samples);  sp_s_count->setValue(0);
-    sp_s_count->setSpecialValueText("All");
-
-    fl->addRow("First trace:",          sp_first);
-    fl->addRow("Count:",                sp_count);
-    addSelectAllTracesButton(fl, sp_first, sp_count, n_total);
-    fl->addRow("First sample:",         sp_s_first);
-    fl->addRow("Sample count (0=all):", sp_s_count);
-
-    // "Draw on plot" — same crop-select convenience Align Traces' reference
-    // region uses: drag a region on the main plot instead of typing sample
-    // indices by hand. Crop ranges are already in raw sample units (the
-    // plot's own coordinate system), same domain as sp_s_first/sp_s_count
-    // here, so no unit conversion is needed (unlike Align's reference
-    // region, which is in pipeline-processed units).
-    auto* btn_draw = new QPushButton("Draw on plot →");
-    btn_draw->setToolTip("Switch the main plot to crop-select mode.\n"
-                         "Drag to mark the region to run the FFT over — "
-                         "releasing the mouse confirms it immediately, no "
-                         "Enter needed.");
-    fl->addRow(btn_draw);
-    connect(btn_draw, &QPushButton::clicked, cfg, [=]() {
-        plotWidget()->clearCropRanges();
-        plotWidget()->setCropAutoConfirm(true);
-        plotWidget()->setMode(InteractionMode::CropSelect);
-        btn_draw->setText("Drawing… (drag on plot)");
-        btn_draw->setEnabled(false);
-    });
-    auto* crop_guard = new QObject(cfg);
-    connect(plotWidget(), &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        const auto& ranges = plotWidget()->cropRanges();
-        if (ranges.empty()) return;
-        auto [s, e] = ranges.back();
-        sp_s_first->setValue(static_cast<int>(s));
-        sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, e - s)));
-        plotWidget()->setCropAutoConfirm(false);
-        plotWidget()->setMode(InteractionMode::Pan);
-        btn_draw->setText("Draw on plot →");
-        btn_draw->setEnabled(true);
-    });
-    connect(cfg, &QDialog::finished, cfg, [=](int) {
-        plotWidget()->setCropAutoConfirm(false);
-        if (plotWidget()->mode() == InteractionMode::CropSelect)
-            plotWidget()->setMode(InteractionMode::Pan);
-    });
-
-    // What the spectrum is of. The average trace keeps only what repeats in
-    // every trace at the same place — the operation itself and lines locked
-    // to the trigger — and takes one FFT instead of one per trace. The
-    // average of the traces' spectra also shows what doesn't line up from
-    // trace to trace, such as a free-running radio carrier or converter.
-    auto* cmb_source = new QComboBox;
-    cmb_source->addItem("The average trace (one FFT)");
-    cmb_source->addItem("Each trace, spectra averaged");
-    cmb_source->setToolTip(
-        "The average trace: average the traces first, then one FFT. Fast, and "
-        "noise that differs from trace to trace averages out, so what is left "
-        "is what every trace has in common.\n\n"
-        "Each trace: one FFT per trace and the average of the spectra. Slower, "
-        "but it also shows lines that are not locked to the trigger, which "
-        "average out of the average trace.");
-    fl->addRow("Spectrum of:", cmb_source);
-
-    // Alignment: the stored shifts (one tile's, when tiled), as in Average
-    // Trace. Only the average trace needs them: a magnitude spectrum doesn't
-    // depend on where in the window a feature sits.
-    const bool has_alignment = activeDs().align_n_samples > 0;
-    const bool ds_tiled = has_alignment && activeDs().align_tile_size > 0;
-    const int32_t n_tiles = ds_tiled ? static_cast<int32_t>(h.num_samples / activeDs().align_tile_size) : 1;
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    fl->addRow("", chk_shifts);
-    QSpinBox* sp_tile = nullptr;
-    if (ds_tiled) {
-        sp_tile = new QSpinBox;
-        sp_tile->setRange(0, std::max(0, n_tiles - 1));
-        sp_tile->setValue(std::clamp(activeDs().align_baked_tile, 0, std::max(0, n_tiles - 1)));
-        fl->addRow("Tile:", sp_tile);
-    }
-
-    auto* cmb_window = new QComboBox;
-    cmb_window->addItem("None (rectangular)");
-    cmb_window->addItem("Hann");
-    cmb_window->addItem("Hamming");
-    cmb_window->addItem("Blackman");
-    cmb_window->setCurrentIndex(1);  // default: Hann
-    fl->addRow("Window function:", cmb_window);
-
-    auto* cmb_output = new QComboBox;
-    cmb_output->addItem("Magnitude");
-    cmb_output->addItem("Magnitude (dB)");
-    cmb_output->addItem("Phase (rad)");
-    cmb_output->setCurrentIndex(1);  // default: dB — lines and floor both readable
-    fl->addRow("Output:", cmb_output);
-
-    // Sample rate override — the frequency axis is normally derived from the
-    // file's own scale_x (seconds/sample) TLV field, but plenty of TRS files
-    // (and every openNpy()/openFromArray() dataset) simply don't carry it, in
-    // which case scale_x sits at its default of 1.0f and the axis falls back
-    // to plain bin indices with no way to know the real sample rate. This
-    // lets you supply one by hand instead of being stuck with bin indices.
-    const bool file_has_freq_axis = (h.scale_x > 0.0f && h.scale_x < 1.0f);
-    QString file_rate_hint = file_has_freq_axis
-        ? QString("File metadata implies %1 samples/sec.")
-              .arg(1.0 / static_cast<double>(h.scale_x), 0, 'g', 6)
-        : QString("This file has no usable sample-rate metadata — the "
-                   "frequency axis shows plain bin indices unless you set "
-                   "a rate below.");
-    auto* sp_rate = new QDoubleSpinBox;
-    sp_rate->setRange(0.0, 1e7);
-    sp_rate->setDecimals(3);
-    sp_rate->setValue(0.0);
-    sp_rate->setSpecialValueText("Use file metadata");
-    auto* cmb_rate_unit = new QComboBox;
-    cmb_rate_unit->addItem("Hz");
-    cmb_rate_unit->addItem("kHz");
-    cmb_rate_unit->addItem("MHz");
-    cmb_rate_unit->addItem("GHz");
-    cmb_rate_unit->setCurrentIndex(2);  // MHz — typical SCA capture range
-    sp_rate->setToolTip(
-        "Only needed when the file's own sample-rate metadata (below) is "
-        "missing or wrong — leave at 0 to keep using it. When set above 0, "
-        "this overrides it for the frequency axis only (doesn't change the "
-        "FFT itself).");
-    auto* rate_row = new QWidget;
-    auto* rate_hl  = new QHBoxLayout(rate_row);
-    rate_hl->setContentsMargins(0, 0, 0, 0);
-    rate_hl->addWidget(sp_rate);
-    rate_hl->addWidget(cmb_rate_unit);
-    fl->addRow("Sample rate override:", rate_row);
-    auto* lbl_rate_hint = new QLabel(file_rate_hint);
-    lbl_rate_hint->setWordWrap(true);
-    lbl_rate_hint->setStyleSheet(themeHintStyle());
-    fl->addRow("", lbl_rate_hint);
-
-    auto* chk_pad = new QCheckBox("Zero-pad to next power of 2");
-    chk_pad->setToolTip(
-        "Pad the selected region with zeros up to the next power-of-two "
-        "length before the FFT, instead of running it on the region's own "
-        "(usually non-power-of-two) length.\n\n"
-        "Zero-padding after windowing doesn't add information — it "
-        "interpolates a finer, smoother frequency axis (more bins) without "
-        "moving or changing the height of existing peaks, and radix-2 FFTs "
-        "of power-of-two lengths run faster than arbitrary-length ones.");
-    fl->addRow("", chk_pad);
-
-    auto* chk_envelope = new QCheckBox("Show min/max envelope");
-    chk_envelope->setChecked(false);
-    fl->addRow("", chk_envelope);
-
-    auto syncSource = [=]() {
-        const bool of_mean = cmb_source->currentIndex() == 0;
-        chk_shifts->setEnabled(of_mean && has_alignment);
-        if (sp_tile) sp_tile->setEnabled(of_mean && has_alignment);
-        chk_shifts->setToolTip(!has_alignment ? QString("No alignment has been applied yet.")
-                               : of_mean ? QString("Average the traces as aligned, so a jittered "
-                                                   "feature stays sharp instead of smearing out.")
-                                         : QString("Only used for the average trace: a magnitude "
-                                                   "spectrum doesn't depend on where in the window "
-                                                   "a feature sits."));
-        chk_envelope->setEnabled(!of_mean);
-        chk_envelope->setToolTip(of_mean ? QString("The average trace has one spectrum, so there "
-                                                   "is no per-trace minimum or maximum.")
-                                         : QString());
-    };
-    connect(cmb_source, QOverload<int>::of(&QComboBox::currentIndexChanged), cfg, syncSource);
-
-    auto mem = std::make_shared<DialogMemory>("fft");
-    mem->bind(cmb_source, "source");
-    mem->bind(cmb_window, "window_fn");
-    // Key renamed when dB became the default, so a "Magnitude" stored by
-    // earlier versions doesn't keep overriding it.
-    mem->bind(cmb_output, "output_v2");
-    mem->bind(chk_pad, "zero_pad");
-    mem->bind(chk_envelope, "envelope");
-    mem->restore();
-    syncSource();
-
-    auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    cfg_bb->button(QDialogButtonBox::Ok)->setText("Run FFT");
-    fl->addRow(cfg_bb);
-    connect(cfg_bb, &QDialogButtonBox::rejected, cfg, &QDialog::reject);
-    connect(cfg_bb, &QDialogButtonBox::accepted, cfg, [=]() {
-        if (!returnToFile(dlg_file, cfg)) return;
-        mem->save();
-        auto info = std::make_shared<FftResultInfo>();
-        info->file        = activeDs().file;
-        for (const auto& t : activeDs().pipeline) info->pipeline.push_back(t->clone());
-        info->first       = sp_first->value();
-        info->count       = std::min(sp_count->value(), n_total - info->first);
-        info->s_first     = sp_s_first->value();
-        info->of_mean     = cmb_source->currentIndex() == 0;
-        info->window_mode = cmb_window->currentIndex();
-        info->window_name = cmb_window->currentText();
-        info->out_mode    = cmb_output->currentIndex();
-        const int64_t eff_n_samples = sp_s_count->value();
-        const bool show_env = !info->of_mean && chk_envelope->isChecked();
-        const bool pad_pow2 = chk_pad->isChecked();
-
-        info->raw_ns = (eff_n_samples == 0)
-            ? (h.num_samples - info->s_first)
-            : std::min<int64_t>(eff_n_samples, h.num_samples - info->s_first);
-        int64_t effective_samples = info->raw_ns;
-        for (const auto& t : info->pipeline)
-            effective_samples = t->transformedCount(effective_samples);
-        if (effective_samples < 2) {
-            QMessageBox::critical(cfg, "FFT", "Too few samples after pipeline.");
-            return;
-        }
-
-        // win_n: the real (unpadded) number of samples the window/data
-        // actually covers. fft_in_n: what's actually handed to the FFT —
-        // the next power-of-two >= win_n when pad_pow2 is set, otherwise
-        // identical to win_n.
-        info->win_n    = effective_samples;
-        info->fft_in_n = pad_pow2 ? nextPow2(info->win_n) : info->win_n;
-        const int64_t fft_out_n = info->fft_in_n / 2 + 1;
-
-        // Sample rate: the override spinbox (if set > 0) wins over the
-        // file's own scale_x metadata — see the comment where sp_rate is
-        // built for why an override exists at all.
-        static const double kRateUnitMul[4] = {1.0, 1e3, 1e6, 1e9};
-        double rate_override_hz = 0.0;
-        if (sp_rate->value() > 0.0) {
-            int ui = cmb_rate_unit->currentIndex();
-            rate_override_hz = sp_rate->value() * kRateUnitMul[(ui >= 0 && ui < 4) ? ui : 0];
-        }
-        info->fs_hz = (rate_override_hz > 0.0)
-            ? rate_override_hz
-            : (file_has_freq_axis ? 1.0 / static_cast<double>(h.scale_x) : 0.0);
-        if (info->fs_hz > 0.0) {
-            const double df      = info->fs_hz / static_cast<double>(info->fft_in_n); // Hz per bin
-            const double nyquist = info->fs_hz / 2.0;
-            // Pick one consistent unit for the *whole* axis from the top of
-            // its range (Nyquist) instead of letting PlotWidget's generic
-            // per-tick k/M/G formatter pick a different prefix for every
-            // tick — a mix of "12.3k" and "450" on one axis reads as
-            // inconsistent units.
-            double unit_scale = 1.0;
-            info->x_unit = "Hz";
-            if      (nyquist >= 1e9) { unit_scale = 1e9; info->x_unit = "GHz"; }
-            else if (nyquist >= 1e6) { unit_scale = 1e6; info->x_unit = "MHz"; }
-            else if (nyquist >= 1e3) { unit_scale = 1e3; info->x_unit = "kHz"; }
-            info->x_per_bin = df / unit_scale;
-            info->x_label   = QString("Frequency (%1)").arg(info->x_unit);
-        } else {
-            info->x_label = "Frequency Bin";
-        }
-
-        {
-            // The FFT (input, output, plan scratch), the average trace kept for
-            // Remove frequencies, the spectrum and the plot's copy of it; plus
-            // the reading: as the t-test's for the average, or per trace.
-            const int64_t bins = fft_out_n;
-            int64_t bytes = info->fft_in_n * 4 + bins * 8 * 3 + info->win_n * 4 * 2 + bins * 4 * 2;
-            if (info->of_mean)
-                bytes += estimateTTestBytes(info->raw_ns, info->win_n, 1, jobs_->plannedThreadBudget());
-            else
-                bytes += info->win_n * (4 + 8 + 4) + bins * (8 + 4 * 4) + info->raw_ns * 4;
-            if (!confirmMemory(cfg, bytes, "The FFT")) return;
-        }
-
-        if (info->of_mean) {
-            // Average in the background like Average Trace, then one FFT —
-            // still on the worker, since a whole long trace is a big FFT.
-            const ResolvedAlignment resolved = resolveAlignmentTile(activeDs(), sp_tile ? sp_tile->value() : 0);
-            const bool use_shifts = has_alignment && chk_shifts->isChecked();
-            if (use_shifts) {
-                info->shifts       = resolved.shifts;
-                info->shifts_first = activeDs().align_first_trace;
-            }
-            info->read_lo = ds_tiled && use_shifts ? resolved.first_sample : 0;
-            info->read_hi = ds_tiled && use_shifts ? resolved.first_sample + resolved.n_samples : h.num_samples;
-            struct Out { QString warn, err; };
-            auto out = std::make_shared<Out>();
-            jobs_->submit(QString("FFT of the average — %1 traces of %2").arg(info->count).arg(activeDs().display_name),
-                [=](JobContext& ctx) {
-                    MeanTraceResult r;
-                    if (!computeMeanTraces(info->file.get(), info->pipeline, info->first, info->count,
-                                           info->s_first, info->raw_ns, -1, info->shifts, info->shifts_first,
-                                           info->read_lo, info->read_hi,
-                                           [&ctx](int64_t done, int64_t total) {
-                                               ctx.setProgress(done, total);
-                                               return !ctx.cancelled();
-                                           },
-                                           r, out->warn, out->err))
-                        return false;
-                    if (r.n[0] == 0 || static_cast<int64_t>(r.mean[0].size()) < 2) {
-                        out->err = "No traces could be read.";
-                        return false;
-                    }
-                    info->mean_trace = std::move(r.mean[0]);
-                    info->n_traces   = r.n[0];
-                    Eigen::FFT<float> fft;
-                    auto spec = std::make_shared<std::vector<float>>();
-                    spectrumOf(info->mean_trace.data(), static_cast<int64_t>(info->mean_trace.size()),
-                               fftWindow(info->window_mode, info->win_n), info->fft_in_n,
-                               info->out_mode, fft, *spec);
-                    info->spectrum = spec;
-                    return true;
-                },
-                [=](bool ok) {
-                    if (!ok) {
-                        if (!out->err.isEmpty() && out->err != "Cancelled.")
-                            QMessageBox::critical(this, "FFT failed", out->err);
-                        return;
-                    }
-                    if (!out->warn.isEmpty()) QMessageBox::warning(this, "FFT", out->warn);
-                    showFftResult(info);
-                });
-            cfg->accept();   // the result tab opens when the job is done
-            return;
-        }
-
-        // Each trace: one FFT per trace, averaged — and the average trace
-        // alongside, for the inverse-FFT tool. In the background: a long
-        // trace is a big FFT, and there may be thousands.
-        struct PerTraceOut { QString err; };
-        auto out = std::make_shared<PerTraceOut>();
-        jobs_->submit(QString("FFT of each trace — %1 traces of %2").arg(info->count).arg(activeDs().display_name),
-            [info, show_env, fft_out_n, out](JobContext& ctx) {
-                const std::vector<float> window = fftWindow(info->window_mode, info->win_n);
-                std::vector<double> acc_sum(static_cast<size_t>(fft_out_n), 0.0);
-                std::vector<float>  acc_min(static_cast<size_t>(fft_out_n),  std::numeric_limits<float>::max());
-                std::vector<float>  acc_max(static_cast<size_t>(fft_out_n), -std::numeric_limits<float>::max());
-                std::vector<double> mean_sum(static_cast<size_t>(info->win_n), 0.0);
-                int64_t n_ok = 0;
-
-                std::vector<float> trace_buf;
-                Eigen::FFT<float>  fft_engine;
-                std::vector<float> spec;
-                const int64_t num_samples = info->file->header().num_samples;
-                for (int32_t ti = 0; ti < info->count; ++ti) {
-                    if (ctx.cancelled()) return false;
-                    ctx.setProgress(ti, info->count);
-                    int64_t n_out = 0;
-                    if (loadProcessedTrace(info->file.get(), info->pipeline, info->first + ti, info->s_first,
-                                           info->raw_ns, {}, 0, 0, num_samples, trace_buf, n_out)
-                            != TraceLoad::Ok || n_out < 2)
-                        continue;
-                    for (int64_t s = 0; s < n_out && s < info->win_n; ++s)
-                        mean_sum[static_cast<size_t>(s)] += trace_buf[static_cast<size_t>(s)];
-                    spectrumOf(trace_buf.data(), n_out, window, info->fft_in_n, info->out_mode, fft_engine, spec);
-                    for (int64_t k = 0; k < fft_out_n; ++k) {
-                        const float val = spec[static_cast<size_t>(k)];
-                        acc_sum[static_cast<size_t>(k)] += static_cast<double>(val);
-                        acc_min[static_cast<size_t>(k)] = std::min(acc_min[static_cast<size_t>(k)], val);
-                        acc_max[static_cast<size_t>(k)] = std::max(acc_max[static_cast<size_t>(k)], val);
-                    }
-                    ++n_ok;
-                }
-                if (n_ok == 0) {
-                    out->err = "No traces could be processed.";
-                    return false;
-                }
-                info->n_traces = n_ok;
-                info->spectrum = std::make_shared<std::vector<float>>(static_cast<size_t>(fft_out_n));
-                for (int64_t k = 0; k < fft_out_n; ++k)
-                    (*info->spectrum)[static_cast<size_t>(k)] =
-                        static_cast<float>(acc_sum[static_cast<size_t>(k)] / static_cast<double>(n_ok));
-                info->mean_trace.resize(static_cast<size_t>(info->win_n));
-                for (int64_t s = 0; s < info->win_n; ++s)
-                    info->mean_trace[static_cast<size_t>(s)] =
-                        static_cast<float>(mean_sum[static_cast<size_t>(s)] / static_cast<double>(n_ok));
-                if (show_env && n_ok > 1) {
-                    info->spec_min = std::move(acc_min);
-                    info->spec_max = std::move(acc_max);
-                }
-                return true;
-            },
-            [this, info, out](bool ok) {
-                if (!ok) {
-                    if (!out->err.isEmpty()) QMessageBox::critical(this, "FFT failed", out->err);
-                    return;
-                }
-                showFftResult(info);
-            });
-        cfg->accept();   // the result tab opens when the job is done
-    });
-
-    cfg->show();
-}
-
-// The FFT Spectrum result tab, in the main window like every other result, so
-// the plot tools, Tile Tabs (next to a t-test, say) and figure export all
-// work on it.
-void MainWindow::showFftResult(std::shared_ptr<FftResultInfo> info) {
-    const QString title = QString("FFT Spectrum — %1 %2 traces, %3, N=%4%5")
-                              .arg(info->of_mean ? "average of" : "")
-                              .arg(info->n_traces)
-                              .arg(info->window_name)
-                              .arg(info->fft_in_n)
-                              .arg(info->fft_in_n != info->win_n
-                                       ? QString(" (padded from %1)").arg(info->win_n) : QString())
-                              .simplified();
-    if (!info->spec_min.empty()) {
-        // Envelope first, so the average is drawn on top of it.
-        addResultTab(info->spec_min, title, themeTraceColor(0), "Min");
-        plotWidget()->addTrace(std::make_shared<std::vector<float>>(info->spec_max), themeTraceColor(0), "Max");
-        plotWidget()->addTrace(info->spectrum, themeTraceColor(1), "Average");
-    } else {
-        addResultTab(*info->spectrum, title, themeTraceColor(1),
-                     info->of_mean ? "Spectrum of the average" : "Average");
-        plotWidget()->setTraceFilled(0, true);
-    }
-    PlotWidget* pw = plotWidget();
-    // Ticks in frequency (x_label's unit) instead of bin indices.
-    if (info->fs_hz > 0.0) pw->setXScale(info->x_per_bin, 0.0);
-    pw->setAxisLabels(info->x_label, info->out_mode == 0 ? "Amplitude"
-                                     : info->out_mode == 1 ? "Magnitude (dB)" : "Phase (rad)");
-    pw->resetView();
-
-    auto spec = info->spectrum;
-    auto* btn_exp_npy = new QPushButton("Export .npy…");
-    connect(btn_exp_npy, &QPushButton::clicked, pw, [this, spec]() {
-        QString path = QFileDialog::getSaveFileName(this, "Export FFT spectrum as NumPy",
-                                                    MainWindow::recentDir("npy"), "NumPy files (*.npy)");
-        if (path.isEmpty()) return;
-        MainWindow::updateRecentDir("npy", path);
-        QString e;
-        if (!saveNpy(path, spec->data(), static_cast<int64_t>(spec->size()), e))
-            QMessageBox::critical(this, "Export failed", e);
-        else
-            QMessageBox::information(this, "Export complete", "Saved: " + path);
-    });
-
-    auto* btn_exp_pdf = new QPushButton("Export Figure…");
-    connect(btn_exp_pdf, &QPushButton::clicked, pw, [this, pw]() { showFigureExportDialog(pw, this); });
-
-    // Phase output has no magnitude floor to stand a line against, so
-    // detection is only offered for the magnitude modes.
-    auto* btn_lines = new QPushButton("Detect spectral lines…");
-    btn_lines->setToolTip(
-        info->out_mode == 2
-            ? QString("Not available on a phase spectrum — re-run with a "
-                      "magnitude output.")
-            : QString("Find narrowband interference (radio carriers, "
-                      "switching-converter harmonics, reference clocks) "
-                      "standing above the local noise floor, and optionally "
-                      "excise it."));
-    btn_lines->setEnabled(info->out_mode != 2);
-    // The line dialog draws on this tab's plot, so it belongs to it and
-    // closes with the tab.
-    connect(btn_lines, &QPushButton::clicked, pw, [=]() {
-        showSpectralLineDialog(pw, pw, spec, /*spec_is_db=*/info->out_mode == 1,
-                                info->fft_in_n, info->fs_hz);
-    });
-
-    auto* btn_remove = new QPushButton("Remove frequencies…");
-    btn_remove->setToolTip("Pick bands on this spectrum — drag across them or type them — and see "
-                           "the inverse FFT without them, or remove them from every trace.");
-    connect(btn_remove, &QPushButton::clicked, pw, [=]() { showRemoveFrequenciesDialog(pw, info); });
-
-    auto* extra = new QWidget;
-    auto* hl = new QHBoxLayout(extra);
-    hl->setContentsMargins(4, 2, 4, 2);
-    hl->addWidget(btn_lines);
-    hl->addWidget(btn_remove);
-    hl->addWidget(btn_exp_npy);
-    hl->addWidget(btn_exp_pdf);
-    hl->addStretch();
-    activeDs().extra_toolbar = extra;
-    updateViewLayout();
-}
-
-void MainWindow::showRemoveFrequenciesDialog(PlotWidget* pw, std::shared_ptr<const FftResultInfo> info) {
-    const int64_t n_bins = info->spectrum ? static_cast<int64_t>(info->spectrum->size()) : 0;
-    if (n_bins < 8 || info->mean_trace.size() < 8) {
-        QMessageBox::information(pw, "Remove frequencies", "Spectrum too short to work on.");
-        return;
-    }
-    // Bands are kept as fractions of Nyquist, like the Spectral Excise step
-    // that does the removal; the last bin is Nyquist.
-    const double last_bin = static_cast<double>(n_bins - 1);
-    const double nyq_disp = last_bin * info->x_per_bin;   // Nyquist in axis units
-    const QString unit = info->x_unit.isEmpty() ? QString("bins") : info->x_unit;
-    auto toDisp = [=](double norm) { return norm * nyq_disp; };
-
-    auto* d = new QDialog(pw);
-    d->setAttribute(Qt::WA_DeleteOnClose);
-    d->setWindowTitle("Remove frequencies");
-    d->resize(560, 600);
-    auto* vl = new QVBoxLayout(d);
-
-    auto* blurb = new QLabel(
-        "Drag across a line on the spectrum, or type it below, to remove it; "
-        "<b>Show inverse FFT</b> then draws the signal without it. A removed "
-        "band is filled with the level of the spectrum either side of it (as "
-        "the <i>Spectral Excise</i> step does), so the noise floor stays and "
-        "nothing rings. <b>Add to pipeline</b> removes the bands from every trace.");
-    blurb->setWordWrap(true);
-    vl->addWidget(blurb);
-
-    auto bands = std::make_shared<std::vector<SpectralBand>>();
-
-    auto* btn_draw = new QPushButton("Draw on spectrum →");
-    btn_draw->setCheckable(true);
-    btn_draw->setToolTip("Each drag across the spectrum adds a band. Zoom in first to pick a "
-                         "narrow line. Click again to stop.");
-    vl->addWidget(btn_draw);
-
-    // Typed entry, in the axis's own unit.
-    auto* add_row = new QHBoxLayout;
-    auto* sp_c = new QDoubleSpinBox;
-    sp_c->setDecimals(6);
-    sp_c->setRange(0.0, nyq_disp);
-    sp_c->setSuffix(" " + unit);
-    auto* sp_w = new QDoubleSpinBox;
-    sp_w->setDecimals(6);
-    sp_w->setRange(info->x_per_bin, nyq_disp);
-    sp_w->setValue(3.0 * info->x_per_bin);
-    sp_w->setSuffix(" " + unit);
-    sp_w->setToolTip("Full width of the band. A line between two bins spreads over a few of them.");
-    auto* btn_add = new QPushButton("Add");
-    add_row->addWidget(new QLabel("Centre:"));
-    add_row->addWidget(sp_c, 1);
-    add_row->addWidget(new QLabel("Width:"));
-    add_row->addWidget(sp_w, 1);
-    add_row->addWidget(btn_add);
-    vl->addLayout(add_row);
-
-    auto* tbl = new QTableWidget(0, 2);
-    tbl->setHorizontalHeaderLabels({QString("From (%1)").arg(unit), QString("To (%1)").arg(unit)});
-    tbl->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    tbl->setSelectionBehavior(QAbstractItemView::SelectRows);
-    tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    vl->addWidget(tbl, 1);
-    auto* tbl_btns = new QHBoxLayout;
-    auto* btn_del   = new QPushButton("Remove selected");
-    auto* btn_clear = new QPushButton("Clear");
-    tbl_btns->addWidget(btn_del);
-    tbl_btns->addWidget(btn_clear);
-    tbl_btns->addStretch();
-    vl->addLayout(tbl_btns);
-
-    // Which signal to show without the bands.
-    auto* grp_sig = new QGroupBox("Inverse FFT of");
-    auto* gl = new QGridLayout(grp_sig);
-    auto* rb_mean  = new QRadioButton(QString("The average trace (%1 traces%2)")
-                                          .arg(info->n_traces)
-                                          .arg(info->shifts.empty() ? "" : ", aligned"));
-    auto* rb_trace = new QRadioButton("Trace");
-    auto* sp_trace = new QSpinBox;
-    sp_trace->setRange(info->first, info->first + std::max(0, info->count - 1));
-    rb_mean->setChecked(true);
-    sp_trace->setEnabled(false);
-    gl->addWidget(rb_mean, 0, 0, 1, 2);
-    gl->addWidget(rb_trace, 1, 0);
-    gl->addWidget(sp_trace, 1, 1);
-    gl->setColumnStretch(2, 1);
-    connect(rb_trace, &QRadioButton::toggled, sp_trace, &QWidget::setEnabled);
-    vl->addWidget(grp_sig);
-
-    auto* status = new QLabel;
-    status->setWordWrap(true);
-    vl->addWidget(status);
-
-    auto* hl = new QHBoxLayout;
-    auto* btn_show  = new QPushButton("Show inverse FFT");
-    auto* btn_pipe  = new QPushButton("Add to pipeline…");
-    auto* btn_close = new QPushButton("Close");
-    btn_show->setProperty("primary", true);
-    btn_pipe->setToolTip("Add a Spectral Excise step with these bands to the trace file's "
-                         "pipeline, so the main view and every analysis use the traces "
-                         "without them.");
-    hl->addWidget(btn_show);
-    hl->addWidget(btn_pipe);
-    hl->addStretch();
-    hl->addWidget(btn_close);
-    vl->addLayout(hl);
-
-    auto refresh = [=]() {
-        tbl->setRowCount(static_cast<int>(bands->size()));
-        std::vector<std::pair<int64_t, int64_t>> marks;
-        for (int i = 0; i < static_cast<int>(bands->size()); ++i) {
-            const SpectralBand& b = (*bands)[static_cast<size_t>(i)];
-            tbl->setItem(i, 0, new QTableWidgetItem(QString::number(toDisp(std::max(0.0, b.lo())), 'g', 8)));
-            tbl->setItem(i, 1, new QTableWidgetItem(QString::number(toDisp(std::min(1.0, b.hi())), 'g', 8)));
-            marks.emplace_back(static_cast<int64_t>(std::floor(b.lo() * last_bin)),
-                               static_cast<int64_t>(std::ceil(b.hi() * last_bin)) + 1);
-        }
-        pw->setMatchMarkers(marks);
-    };
-    // A band over spectrum bins [lo, hi], inclusive.
-    auto addBins = [=](double lo, double hi) {
-        lo = std::clamp(lo, 0.0, last_bin);
-        hi = std::clamp(hi, lo, last_bin);
-        bands->push_back(SpectralBand{(lo + hi) / 2.0 / last_bin, (hi - lo) / 2.0 / last_bin});
-        refresh();
-    };
-
-    connect(btn_add, &QPushButton::clicked, d, [=]() {
-        const double c = sp_c->value() / info->x_per_bin, half = sp_w->value() / info->x_per_bin / 2.0;
-        addBins(c - half, c + half);
-    });
-    connect(btn_del, &QPushButton::clicked, d, [=]() {
-        std::vector<int> rows;
-        for (const auto& r : tbl->selectionModel()->selectedRows()) rows.push_back(r.row());
-        std::sort(rows.rbegin(), rows.rend());
-        for (int r : rows)
-            if (r < static_cast<int>(bands->size())) bands->erase(bands->begin() + r);
-        refresh();
-    });
-    connect(btn_clear, &QPushButton::clicked, d, [=]() { bands->clear(); refresh(); });
-
-    // Drawing: every drag on the spectrum adds a band; the crop range it
-    // makes is only the carrier and is cleared straight away.
-    auto stopDrawing = [=]() {
-        pw->setCropAutoConfirm(false);
-        if (pw->mode() == InteractionMode::CropSelect) pw->setMode(InteractionMode::Pan);
-        btn_draw->setText("Draw on spectrum →");
-    };
-    connect(btn_draw, &QPushButton::toggled, d, [=](bool on) {
-        if (!on) { stopDrawing(); return; }
-        const int i = datasetIndexForWidget(pw);
-        if (i >= 0) tab_bar_->setCurrentIndex(i);
-        pw->clearCropRanges();
-        pw->setCropAutoConfirm(true);
-        pw->setMode(InteractionMode::CropSelect);
-        btn_draw->setText("Drawing… (drag across a line; click to stop)");
-    });
-    auto* crop_guard = new QObject(d);
-    connect(pw, &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        if (!btn_draw->isChecked()) return;
-        const auto ranges = pw->cropRanges();
-        if (ranges.empty()) return;
-        const auto [a, b] = ranges.back();
-        pw->clearCropRanges();
-        addBins(static_cast<double>(a), static_cast<double>(b - 1));
-    });
-
-    connect(btn_show, &QPushButton::clicked, d, [=]() {
-        const int32_t ti = rb_trace->isChecked() ? sp_trace->value() : -1;   // -1: the average trace
-        const QString what = ti >= 0 ? QString("trace %1").arg(ti)
-                                     : QString("average of %1 traces").arg(info->n_traces);
-        // The signal before and after, the FFT scratch, and the tab's copy.
-        if (!confirmMemory(d, info->win_n * 4 * 5, "The inverse FFT")) return;
-        const std::vector<SpectralBand> bs = *bands;
-        auto before = std::make_shared<std::vector<float>>();
-        auto after  = std::make_shared<std::vector<float>>();
-        auto err    = std::make_shared<QString>();
-        // On a worker: reading one long trace through the pipeline and two
-        // FFTs of it can take a while.
-        jobs_->submit(QString("Inverse FFT — %1").arg(what),
-            [info, ti, bs, before, after, err](JobContext& ctx) {
-                ctx.setProgress(0, 2);
-                if (ti >= 0) {
-                    // The trace, read the way the spectrum's traces were read.
-                    std::vector<std::shared_ptr<ITransform>> pl;
-                    for (const auto& t : info->pipeline) pl.push_back(t->clone());
-                    std::vector<float> buf;
-                    int64_t n_out = 0;
-                    const TraceLoad got = loadProcessedTrace(
-                        info->file.get(), pl, ti, info->s_first, info->raw_ns, info->shifts,
-                        info->shifts_first, info->read_lo,
-                        info->read_hi > 0 ? info->read_hi : info->file->header().num_samples, buf, n_out);
-                    if (got != TraceLoad::Ok || n_out < 8) {
-                        *err = got == TraceLoad::Discarded
-                                   ? QString("Trace %1 is outside the alignment or was discarded by it.").arg(ti)
-                                   : QString("Trace %1 could not be read.").arg(ti);
-                        return false;
-                    }
-                    before->assign(buf.begin(), buf.begin() + n_out);
-                } else {
-                    *before = info->mean_trace;
-                }
-                if (ctx.cancelled()) return false;
-                ctx.setProgress(1, 2);
-                *after = *before;
-                SpectralExciseTransform ex(bs, SpectralExciseTransform::PhaseMode::Preserve);
-                after->resize(static_cast<size_t>(
-                    ex.apply(after->data(), static_cast<int64_t>(after->size()), 0)));
-                ctx.setProgress(2, 2);
-                return true;
-            },
-            [=](bool ok) {
-                if (!ok) {
-                    if (!err->isEmpty()) QMessageBox::warning(this, "Inverse FFT", *err);
-                    return;
-                }
-                const int nb = static_cast<int>(bs.size());
-                addResultTab(*before, QString("Inverse FFT — %1, %2 band%3 removed")
-                                          .arg(what).arg(nb).arg(nb == 1 ? "" : "s"),
-                             currentTheme().muted, "Before");
-                plotWidget()->addTrace(after, themeTraceColor(0),
-                                       nb ? QString("Without the %1 band%2").arg(nb).arg(nb == 1 ? "" : "s")
-                                          : QString("Inverse FFT"));
-                plotWidget()->setAxisLabels("Sample Index", "Value");
-                if (keepsSamplePositions(info->pipeline))
-                    plotWidget()->setAxisMeta(fileSampleInterval(info->file->header()), info->s_first);
-                plotWidget()->resetView();
-            });
-        status->setText(QString("Inverse FFT of the %1 opens in a new tab.").arg(what));
-    });
-
-    connect(btn_pipe, &QPushButton::clicked, d, [=]() {
-        if (bands->empty()) {
-            status->setText("No bands yet — draw or type one first.");
-            return;
-        }
-        int src = -1;
-        for (size_t i = 0; i < datasets_.size(); ++i)
-            if (!datasets_[i].is_result && datasets_[i].file == info->file) { src = static_cast<int>(i); break; }
-        if (src < 0) {
-            QMessageBox::information(d, "Remove frequencies",
-                                     "The trace file this spectrum came from is no longer open.");
-            return;
-        }
-        btn_draw->setChecked(false);
-        tab_bar_->setCurrentIndex(src);
-        // The excision dialog shows the bands to check or adjust first. They
-        // are fractions of Nyquist of the processed traces, so the step goes
-        // at the end of the pipeline, which is where it is added.
-        if (auto tx = createSpectralExciseTransform(*bands)) {
-            const QString nm = QString::fromStdString(tx->name());
-            addTransformToPipeline(tx);
-            statusBar()->showMessage(QString("Added %1 to the pipeline.").arg(nm), 5000);
-        }
-    });
-
-    connect(btn_close, &QPushButton::clicked, d, &QDialog::close);
-    // The amber band markers mean nothing without the table.
-    connect(d, &QDialog::finished, d, [=](int) {
-        stopDrawing();
-        pw->clearMatchMarkers();
-    });
-
-    refresh();
-    d->show();
-}
 
 // ---------------------------------------------------------------------------
 // Dataset export
@@ -15097,6 +6373,7 @@ void MainWindow::onExportDataset() {
     // Held while the dialog is open: it isn't modal, so the tab can close meanwhile.
     const std::shared_ptr<TrsFile> run_file = activeDs().file;
     const TrsHeader& h = run_file->header();
+    const auto ds_pipeline = clonePipeline(activeDs().pipeline);
 
     // ── Configuration dialog ──────────────────────────────────────────────
     QDialog cfg(this);
@@ -15179,6 +6456,25 @@ void MainWindow::onExportDataset() {
         delete lw->takeItem(row);
     });
 
+    auto rawSampleCount = [&]() {
+        const int64_t remaining = h.num_samples - sp_s_first->value();
+        return sp_s_count->value() == 0 ? remaining : std::min<int64_t>(sp_s_count->value(), remaining);
+    };
+    auto* summary = new QLabel;
+    summary->setTextFormat(Qt::PlainText);
+    summary->setWordWrap(true);
+    vl_cfg->addWidget(summary);
+    const QString pipeline_text = exportPipelineText(ds_pipeline);
+    auto refreshSummary = [&]() {
+        const int count = std::min(sp_count->value(), h.num_traces - sp_first->value());
+        summary->setText(QString("%1\nAlignment: Off · Dataset export writes unshifted samples.\n"
+                                 "%L2 traces × %L3 samples per trace")
+            .arg(pipeline_text).arg(count).arg(processedCountForRaw(ds_pipeline, rawSampleCount())));
+    };
+    for (auto* input : {sp_first, sp_count, sp_s_first, sp_s_count})
+        connect(input, QOverload<int>::of(&QSpinBox::valueChanged), &cfg, refreshSummary);
+    refreshSummary();
+
     auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     cfg_bb->button(QDialogButtonBox::Ok)->setText("Export");
     connect(cfg_bb, &QDialogButtonBox::accepted, &cfg, [&]() {
@@ -15198,20 +6494,11 @@ void MainWindow::onExportDataset() {
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
     // ── Resolve parameters ────────────────────────────────────────────────
-    const int32_t first   = sp_first->value();
-    const int32_t count   = sp_count->value();
+    const int32_t first = sp_first->value();
+    const int32_t count = std::min(sp_count->value(), h.num_traces - first);
     const int64_t s_first = sp_s_first->value();
-    const int64_t s_count = sp_s_count->value();
-    const int64_t raw_ns  = (s_count == 0)
-        ? (h.num_samples - s_first)
-        : std::min<int64_t>(s_count, h.num_samples - s_first);
-
-    int64_t eff_ns = raw_ns;
-    // Copies: the progress loop below runs the event loop, where the tab can
-    // be closed or its pipeline edited.
-    const auto ds_pipeline = clonePipeline(activeDs().pipeline);
-    for (const auto& t : ds_pipeline)
-        eff_ns = t->transformedCount(eff_ns);
+    const int64_t raw_ns = rawSampleCount();
+    const int64_t eff_ns = processedCountForRaw(ds_pipeline, raw_ns);
 
     // Memory estimate
     // The trace matrix, and its .npy bytes written into the archive.
@@ -15220,7 +6507,7 @@ void MainWindow::onExportDataset() {
         return;
 
     // ── Pick output path ──────────────────────────────────────────────────
-    QString out_path = QFileDialog::getSaveFileName(
+    QString out_path = pickSaveFile(
         this, "Export Dataset", recentDir("npy"), "NumPy archive (*.npz)");
     if (out_path.isEmpty()) return;
     updateRecentDir("npy", out_path);
@@ -15353,4 +6640,19 @@ void MainWindow::refreshJobsDock() {
     }
 
     jobs_dock_->setVisible(!active.empty());
+}
+
+// ---------------------------------------------------------------------------
+// addAlignmentRows (gui_common.h): addAlignmentGroup() above, for an analysis
+// that has the tab's alignment as a TraceAlignment (workspace.h).
+// ---------------------------------------------------------------------------
+QCheckBox* addAlignmentRows(QFormLayout* fl, const TraceAlignment& al, int64_t num_samples,
+                            QSpinBox* sp_first, QSpinBox* sp_count,
+                            QSpinBox** sp_tile_out, QCheckBox** chk_crop_out)
+{
+    const int n_discarded = static_cast<int>(
+        std::count(al.shifts.begin(), al.shifts.end(), kAlignDiscardShift));
+    return addAlignmentGroup(fl, al.present(), al.first_trace, static_cast<int>(al.shifts.size()),
+                             n_discarded, al.tile_size, num_samples, al.baked_tile,
+                             sp_first, sp_count, sp_tile_out, chk_crop_out);
 }

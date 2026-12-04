@@ -166,3 +166,138 @@ TEST(SNRAccumulator, CountingMethods) {
     EXPECT_EQ(acc.countClass(2), 0);
     EXPECT_EQ(acc.totalTraces(), 3);
 }
+
+// ---------------------------------------------------------------------------
+// Whole runs over a trace file (computeSNR / computeStaticSNR): what
+// Analyze › SNR and Static SNR compute, without the GUI.
+// ---------------------------------------------------------------------------
+#include "processing.h"
+#include "trs_file.h"
+
+#include <algorithm>
+#include <random>
+
+namespace {
+
+// 400 traces of 64 samples of noise. Sample 20 carries the Hamming weight of
+// the trace's data byte 1; every sample has an offset of 5.
+struct SnrRunFixture {
+    static constexpr int32_t kN = 400, kNS = 64, kLeakAt = 20;
+    TrsFile file;
+    SnrRunFixture() {
+        std::mt19937 rng(7);
+        std::normal_distribution<float> noise(0.0f, 0.1f);
+        std::vector<float> x(static_cast<size_t>(kN) * kNS);
+        std::vector<uint8_t> d(static_cast<size_t>(kN) * 2);
+        for (int32_t t = 0; t < kN; t++) {
+            const uint8_t byte = static_cast<uint8_t>(rng() & 0xFF);
+            d[static_cast<size_t>(t) * 2 + 1] = byte;
+            for (int32_t s = 0; s < kNS; s++)
+                x[static_cast<size_t>(t) * kNS + s] = 5.0f + noise(rng);
+            x[static_cast<size_t>(t) * kNS + kLeakAt] += static_cast<float>(__builtin_popcount(byte));
+        }
+        file.openFromArray(x.data(), kN, kNS, "snr", d.data(), 2);
+    }
+};
+
+size_t peakOf(const std::vector<float>& c) {
+    return static_cast<size_t>(std::max_element(c.begin(), c.end()) - c.begin());
+}
+
+}  // namespace
+
+TEST(SnrRun, FindsTheSampleThatCarriesTheLabel) {
+    SnrRunFixture f;
+    std::vector<float> snr;
+    int64_t total = 0;
+    int32_t skipped = 0;
+    std::string err;
+    ASSERT_TRUE(computeSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, /*byte_idx=*/1,
+                           /*use_hw=*/true, /*use_sbox=*/false, 0, 9, nullptr,
+                           snr, total, skipped, err)) << err;
+    EXPECT_EQ(total, f.kN);
+    EXPECT_EQ(skipped, 0);
+    ASSERT_EQ(snr.size(), static_cast<size_t>(f.kNS));
+    EXPECT_EQ(peakOf(snr), static_cast<size_t>(f.kLeakAt));
+    EXPECT_GT(snr[f.kLeakAt], 20.0f);
+    EXPECT_LT(snr[0], 1.0f);
+}
+
+TEST(SnrRun, AppliesThePipelineAndTheSampleRange) {
+    SnrRunFixture f;
+    // Samples 16..47, then pairs averaged: the leak lands at (20 - 16) / 2.
+    std::vector<std::shared_ptr<ITransform>> pipeline = {
+        std::make_shared<WindowResampleTransform>(2, 0.0f)};
+    const int64_t raw_ns = 32, out_ns = processedCountForRaw(pipeline, raw_ns);
+    std::vector<float> snr;
+    int64_t total = 0;
+    int32_t skipped = 0;
+    std::string err;
+    ASSERT_TRUE(computeSNR(&f.file, pipeline, 0, f.kN, 16, raw_ns, out_ns, 1, true, false, 0, 9,
+                           nullptr, snr, total, skipped, err)) << err;
+    ASSERT_EQ(snr.size(), static_cast<size_t>(out_ns));
+    EXPECT_EQ(peakOf(snr), 2u);
+}
+
+TEST(SnrRun, FailsWithoutTheByteAndStopsWhenCancelled) {
+    SnrRunFixture f;
+    std::vector<float> snr;
+    int64_t total = 0;
+    int32_t skipped = 0;
+    std::string err;
+    // Data byte 5 doesn't exist: every trace is skipped, so no class has traces.
+    EXPECT_FALSE(computeSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, 5, true, false, 0, 9, nullptr,
+                            snr, total, skipped, err));
+    EXPECT_FALSE(err.empty());
+
+    err.clear();
+    EXPECT_FALSE(computeSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, 1, true, false, 0, 9,
+                            [](int64_t done, int64_t) { return done < 10; },
+                            snr, total, skipped, err));
+    EXPECT_EQ(err, "Cancelled.");
+}
+
+TEST(SnrRun, StaticSnrIsMeanOverDeviation) {
+    SnrRunFixture f;
+    std::vector<float> snr;
+    int64_t total = 0;
+    std::string err;
+    ASSERT_TRUE(computeStaticSNR(&f.file, {}, 0, f.kN, 0, f.kNS, f.kNS, nullptr, snr, total, err))
+        << err;
+    EXPECT_EQ(total, f.kN);
+    ASSERT_EQ(snr.size(), static_cast<size_t>(f.kNS));
+    // Offset 5 over noise 0.1: about 50. Where the label is added the
+    // deviation is far larger, so the ratio drops.
+    EXPECT_NEAR(snr[0], 50.0f, 8.0f);
+    EXPECT_LT(snr[f.kLeakAt], 10.0f);
+
+    EXPECT_FALSE(computeStaticSNR(&f.file, {}, 0, 1, 0, f.kNS, f.kNS, nullptr, snr, total, err));
+}
+
+// A pipeline that expands (STFT) and then shrinks (stride): the scratch
+// buffer must hold the largest stage, not only the final count (ASan would
+// see the overflow); a pipeline that leaves nothing is an error.
+TEST(SnrRun, PipelinesThatExpandThenShrinkOrLeaveNothing) {
+    SnrRunFixture f;
+    std::vector<std::shared_ptr<ITransform>> pipeline = {
+        std::make_shared<STFTMagnitudeTransform>(16, 4), std::make_shared<StrideResampleTransform>(4)};
+    const int64_t raw_ns = f.kNS, out_ns = processedCountForRaw(pipeline, raw_ns);
+    EXPECT_GT(peakCountForRaw(pipeline, raw_ns), std::max<int64_t>(raw_ns, out_ns));
+    std::vector<float> snr;
+    int64_t total = 0;
+    int32_t skipped = 0;
+    std::string err;
+    ASSERT_TRUE(computeSNR(&f.file, pipeline, 0, f.kN, 0, raw_ns, out_ns, 1, true, false, 0, 9,
+                           nullptr, snr, total, skipped, err)) << err;
+    EXPECT_EQ(snr.size(), static_cast<size_t>(out_ns));
+    ASSERT_TRUE(computeStaticSNR(&f.file, pipeline, 0, f.kN, 0, raw_ns, out_ns, nullptr, snr, total, err)) << err;
+    EXPECT_EQ(snr.size(), static_cast<size_t>(out_ns));
+
+    // One sample through a two-sample window: nothing comes out.
+    const std::vector<std::shared_ptr<ITransform>> shrink = {std::make_shared<WindowResampleTransform>(2, 0.0f)};
+    EXPECT_EQ(processedCountForRaw(shrink, 1), 0);
+    EXPECT_FALSE(computeStaticSNR(&f.file, shrink, 0, f.kN, 0, 1, 0, nullptr, snr, total, err));
+    EXPECT_NE(err.find("No samples"), std::string::npos) << err;
+    EXPECT_FALSE(computeSNR(&f.file, shrink, 0, f.kN, 0, 1, 0, 1, true, false, 0, 9, nullptr,
+                            snr, total, skipped, err));
+}

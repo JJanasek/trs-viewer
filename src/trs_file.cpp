@@ -141,6 +141,21 @@ bool TrsFile::openFromArray(const float* samples, int32_t n_traces, int32_t n_sa
     return true;
 }
 
+bool TrsFile::openFromArray(std::vector<float>&& samples, int32_t n_traces, int32_t n_samples,
+                             const std::string& display_name)
+{
+    if (samples.size() != static_cast<size_t>(n_traces) * static_cast<size_t>(n_samples)) return false;
+    close();
+    path_               = display_name;
+    header_.num_traces  = n_traces;
+    header_.num_samples = n_samples;
+    header_.sample_type = SampleType::FLOAT32;
+    header_.sample_size = 4;
+    header_.data_length = 0;
+    mem_samples_        = std::move(samples);
+    return true;
+}
+
 bool TrsFile::open(const std::string& path, std::string& error) {
     close();
     path_ = path;

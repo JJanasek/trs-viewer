@@ -1,4 +1,5 @@
 #include "pattern_align.h"
+#include "dsp.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -46,19 +47,6 @@ void readWindow(TrsFile* f, int32_t trace, int64_t start, int64_t len, float* ou
 void applyStages(std::vector<std::shared_ptr<ITransform>>& stages, float* buf, int64_t n) {
     for (auto& t : stages) t->reset();
     for (auto& t : stages) n = t->apply(buf, n, 0);
-}
-
-// NCC of template t (length L, zero-mean, unit L2 norm) against w[off..off+L).
-double ncc(const float* t, const float* w, int64_t L) {
-    double sw = 0, sww = 0, stw = 0;
-    for (int64_t i = 0; i < L; i++) {
-        const double x = w[i];
-        sw += x; sww += x * x; stw += t[i] * x;
-    }
-    const double var = sww - sw * sw / static_cast<double>(L);
-    if (var <= 1e-30) return 0.0;
-    // t is zero-mean, so Σ t·(w − mean w) == Σ t·w.
-    return stw / std::sqrt(var);
 }
 
 }  // namespace
@@ -165,16 +153,11 @@ bool alignPattern(TrsFile* file,
                     used++;
                 }
                 if (used == 0) { error = "The reference trace was discarded."; return false; }
-                double mean = 0;
-                for (float v : tmpl) mean += v;
-                mean /= static_cast<double>(Ld);
-                double norm = 0;
-                for (float& v : tmpl) { v = static_cast<float>(v - mean); norm += double(v) * v; }
-                norm = std::sqrt(norm);
-                if (norm <= 1e-30) { error = "The template trace is flat in this region (nothing to align on) — "
-                                             "choose another template trace or average several."; return false; }
-                for (float& v : tmpl) v = static_cast<float>(v / norm);
             }
+            // The same NCC as the coarse stage (dsp.h).
+            const NccTemplate ncc(tmpl.data(), Ld);
+            if (ncc.flat()) { error = "The template trace is flat in this region (nothing to align on) — "
+                                      "choose another template trace or average several."; return false; }
 
             const int64_t wlen = L + 2 * r * dec;
             std::vector<std::vector<std::shared_ptr<ITransform>>> stages(static_cast<size_t>(n_threads));
@@ -201,11 +184,13 @@ bool alignPattern(TrsFile* file,
                     applyStages(stages[tid], w, wlen);
                     const float* x = w;
                     if (dec > 1) { decimate(w, wlen, dec, smalls[tid].data()); x = smalls[tid].data(); }
+                    std::vector<float> rr(static_cast<size_t>(2 * r + 1));
+                    ncc.scan(x, 2 * r + 1, 1, rr.data());   // offset o is lag o − r
                     double best = -2.0;
                     int64_t best_lag = 0;
                     for (int64_t lag = -r; lag <= r; lag++) {
                         if (std::llabs(sh + lag * dec) > limit) continue;   // stay inside the search window
-                        const double c = ncc(tmpl.data(), x + r + lag, Ld);
+                        const double c = rr[static_cast<size_t>(lag + r)];
                         if (c > best) { best = c; best_lag = lag; }
                     }
                     out.shifts[static_cast<size_t>(ti)] = static_cast<int32_t>(sh + best_lag * dec);

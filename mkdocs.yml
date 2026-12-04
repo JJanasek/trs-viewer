@@ -56,3 +56,4 @@ nav:
   - Command line: cli.md
   - File formats: formats.md
   - Development: development.md
+  - Writing a module: modules.md

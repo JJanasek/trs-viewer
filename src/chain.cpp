@@ -1,4 +1,5 @@
 #include "chain.h"
+#include "transform_registry.h"
 #include <QStringList>
 
 #include <QFile>
@@ -7,59 +8,19 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 
-// Mirrors combo_transform_'s item list in mainwindow.cpp exactly (index ==
-// transform_type). Kept here rather than shared so chain.cpp/.h stay
-// independent of MainWindow's Qt widget setup.
-static constexpr int kNumTransformTypes = 15;
-static const char* kTransformNames[kNumTransformTypes] = {
-    "Absolute Value", "Negate", "Moving Average", "Window Resample (avg)",
-    "Stride Resample", "Offset", "Scale", "FFT Magnitude", "STFT Magnitude",
-    "Gaussian Noise", "Filter", "Harmonic Notch", "Spectral Excise",
-    "Periodic Subtract", "Demodulate",
-};
-
 // ---------------------------------------------------------------------------
 // ChainStep::summary()
 // ---------------------------------------------------------------------------
 QString ChainStep::summary() const {
     switch (kind) {
     case Kind::AddTransform: {
-        QString name = (transform_type >= 0 && transform_type < kNumTransformTypes)
-            ? QString(kTransformNames[transform_type]) : QString("Unknown transform");
-        switch (transform_type) {
-        case 2: return QString("Add Transform → %1 (window=%2)").arg(name).arg(i_window);
-        case 3: return QString("Add Transform → %1 (window=%2, overlap=%3)")
-                    .arg(name).arg(i_window).arg(d_overlap, 0, 'f', 2);
-        case 4: return QString("Add Transform → %1 (stride=%2)").arg(name).arg(i_stride);
-        case 5: return QString("Add Transform → %1 (+%2)").arg(name).arg(d_value);
-        case 6: return QString("Add Transform → %1 (×%2)").arg(name).arg(d_value);
-        case 7: return QString("Add Transform → %1 (window fn #%2)").arg(name).arg(i_choice);
-        case 8: return QString("Add Transform → %1 (window=%2, hop=%3)")
-                    .arg(name).arg(i_window).arg(i_hop);
-        case 9: return QString("Add Transform → %1 (σ=%2)").arg(name).arg(d_value);
-        case 10: return QString("Add Transform → %1 (type#%2, cutoff=%3, Q=%4%5)")
-                     .arg(name).arg(i_choice).arg(d_cutoff).arg(d_q)
-                     .arg(zero_phase ? ", zero-phase" : "");
-        case 11: return QString("Add Transform → %1 (f0=%2, %3%4, Q=%5, %6)")
-                     .arg(name).arg(d_cutoff).arg(n_harmonics)
-                     .arg(odd_only ? " odd" : "").arg(d_q)
-                     .arg(zero_phase ? "zero-phase" : "causal");
-        case 12: {
-            std::vector<SpectralBand> b;
-            decodeSpectralBands(bands.toStdString(), b);
-            return QString("Add Transform → %1 (%2 band%3, %4 phase)")
-                     .arg(name).arg(b.size()).arg(b.size() == 1 ? "" : "s")
-                     .arg(phase_mode == 1 ? "random" : "keep");
-        }
-        case 13: return d_period > 0.0
-                     ? QString("Add Transform → %1 (T=%2 samples)").arg(name).arg(d_period)
-                     : QString("Add Transform → %1 (auto T in [%2, %3])")
-                           .arg(name).arg(period_min).arg(period_max);
-        case 14: return QString("Add Transform → %1 (f=%2, BW=±%3, %4)")
-                     .arg(name).arg(d_cutoff).arg(d_bandwidth)
-                     .arg(i_choice == 1 ? "baseband" : "envelope");
-        default: return QString("Add Transform → %1").arg(name);
-        }
+        const TransformInfo* info = TransformRegistry::instance().find(transform_id);
+        if (!info) return QString("Add Transform → Unknown transform");
+        const QString detail = info->detail ? info->detail(transform_params)
+                                            : describeParams(info->params, transform_params);
+        return detail.isEmpty()
+            ? QString("Add Transform → %1").arg(info->shortName())
+            : QString("Add Transform → %1 (%2)").arg(info->shortName(), detail);
     }
     case Kind::ClearPipeline:
         return "Clear Pipeline";
@@ -124,6 +85,10 @@ QString ChainStep::summary() const {
             .arg(pattern_defs.size()).arg(names.join(", "))
             .arg(pattern_strip ? QString(", then clear pipeline") : QString());
     }
+    case Kind::Module:
+        // What the Chain Editor shows comes from the step's registry entry
+        // (chainStepLabel); this is the fallback without one.
+        return QString("Module step \"%1\"").arg(module_kind);
     }
     return QString("?");
 }
@@ -132,141 +97,24 @@ QString ChainStep::summary() const {
 // Transform build / describe
 // ---------------------------------------------------------------------------
 std::shared_ptr<ITransform> buildTransformFromStep(const ChainStep& step) {
-    switch (step.transform_type) {
-    case 0: return std::make_shared<AbsTransform>();
-    case 1: return std::make_shared<NegateTransform>();
-    case 2: return std::make_shared<MovingAverageTransform>(step.i_window);
-    case 3: return std::make_shared<WindowResampleTransform>(
-                 step.i_window, static_cast<float>(step.d_overlap));
-    case 4: return std::make_shared<StrideResampleTransform>(step.i_stride);
-    case 5: return std::make_shared<OffsetTransform>(static_cast<float>(step.d_value));
-    case 6: return std::make_shared<ScaleTransform>(static_cast<float>(step.d_value));
-    case 7: return std::make_shared<FFTMagnitudeTransform>(
-                 static_cast<FFTMagnitudeTransform::Window>(step.i_choice));
-    case 8: return std::make_shared<STFTMagnitudeTransform>(
-                 step.i_window, step.i_hop,
-                 static_cast<STFTMagnitudeTransform::Window>(step.i_choice));
-    case 9: return std::make_shared<GaussianNoiseTransform>(static_cast<float>(step.d_value));
-    case 10: {
-        auto f = std::make_shared<BiquadFilterTransform>(
-                     static_cast<BiquadFilterTransform::FilterType>(step.i_choice),
-                     static_cast<float>(step.d_cutoff), static_cast<float>(step.d_q));
-        f->setZeroPhase(step.zero_phase);
-        return f;
-    }
-    case 11: return std::make_shared<HarmonicNotchTransform>(
-                 static_cast<float>(step.d_cutoff), step.n_harmonics,
-                 static_cast<float>(step.d_q), step.odd_only, step.zero_phase);
-    case 12: {
-        std::vector<SpectralBand> b;
-        // A band list that fails to parse would silently become a no-op stage,
-        // which is the safe direction: an excision that does nothing is far
-        // better than one applied to bands nobody asked for.
-        decodeSpectralBands(step.bands.toStdString(), b);
-        return std::make_shared<SpectralExciseTransform>(
-                   std::move(b),
-                   step.phase_mode == 1 ? SpectralExciseTransform::PhaseMode::Randomize
-                                        : SpectralExciseTransform::PhaseMode::Preserve);
-    }
-    case 13: return std::make_shared<PeriodicSubtractTransform>(
-                 step.d_period, step.period_min, step.period_max, step.d_period_corr);
-    case 14: return std::make_shared<ComplexDemodulateTransform>(
-                 static_cast<float>(step.d_cutoff), static_cast<float>(step.d_bandwidth),
-                 step.i_choice == 1 ? ComplexDemodulateTransform::Output::Baseband
-                                    : ComplexDemodulateTransform::Output::Envelope);
-    // A chain written by a newer build can name a transform this one has never
-    // heard of. Returning nullptr lets the caller report that step as
-    // unavailable instead of replaying something arbitrary in its place.
-    default: return nullptr;
-    }
+    // A chain written by a newer build (or with another set of modules) can
+    // name a transform this one has never heard of. nullptr lets the caller
+    // report that step as unavailable instead of replaying something arbitrary
+    // in its place.
+    return TransformRegistry::instance().make(step.transform_id, step.transform_params);
 }
 
-ChainStep describeTransformStep(int transform_type, const ITransform& tx) {
+ChainStep makeTransformStep(const QString& id, const QJsonObject& params) {
     ChainStep s;
-    s.kind           = ChainStep::Kind::AddTransform;
-    s.transform_type = transform_type;
-    // Safe to static_cast rather than dynamic_cast: the caller passes the
-    // exact transform_type used to construct tx (see buildTransformFromStep
-    // / createTransform()'s matching switch), so the concrete type is known
-    // up front — no RTTI needed.
-    switch (transform_type) {
-    case 0: case 1:
-        break; // Abs, Negate — no parameters
-    case 2:
-        s.i_window = static_cast<const MovingAverageTransform&>(tx).windowSize();
-        break;
-    case 3: {
-        const auto& t = static_cast<const WindowResampleTransform&>(tx);
-        s.i_window  = t.windowSize();
-        s.d_overlap = t.overlap();
-        break;
-    }
-    case 4:
-        s.i_stride = static_cast<const StrideResampleTransform&>(tx).stride();
-        break;
-    case 5:
-        s.d_value = static_cast<const OffsetTransform&>(tx).offset();
-        break;
-    case 6:
-        s.d_value = static_cast<const ScaleTransform&>(tx).scale();
-        break;
-    case 7:
-        s.i_choice = static_cast<int>(static_cast<const FFTMagnitudeTransform&>(tx).window());
-        break;
-    case 8: {
-        const auto& t = static_cast<const STFTMagnitudeTransform&>(tx);
-        s.i_window = t.windowSize();
-        s.i_hop    = t.hopSize();
-        s.i_choice = static_cast<int>(t.window());
-        break;
-    }
-    case 9:
-        s.d_value = static_cast<const GaussianNoiseTransform&>(tx).noiseStd();
-        break;
-    case 10: {
-        const auto& t = static_cast<const BiquadFilterTransform&>(tx);
-        s.i_choice   = static_cast<int>(t.type());
-        s.d_cutoff   = t.cutoff();
-        s.d_q        = t.q();
-        s.zero_phase = t.zeroPhase();
-        break;
-    }
-    case 11: {
-        const auto& t = static_cast<const HarmonicNotchTransform&>(tx);
-        s.d_cutoff    = t.f0();
-        s.n_harmonics = t.harmonics();
-        s.d_q         = t.q();
-        s.odd_only    = t.oddOnly();
-        s.zero_phase  = t.zeroPhase();
-        break;
-    }
-    case 12: {
-        const auto& t = static_cast<const SpectralExciseTransform&>(tx);
-        s.bands      = QString::fromStdString(encodeSpectralBands(t.bands()));
-        s.phase_mode =
-            (t.phaseMode() == SpectralExciseTransform::PhaseMode::Randomize) ? 1 : 0;
-        break;
-    }
-    case 13: {
-        const auto& t = static_cast<const PeriodicSubtractTransform&>(tx);
-        s.d_period      = t.period();
-        s.period_min    = t.autoMin();
-        s.period_max    = t.autoMax();
-        s.d_period_corr = t.autoMinCorrelation();
-        break;
-    }
-    case 14: {
-        const auto& t = static_cast<const ComplexDemodulateTransform&>(tx);
-        s.d_cutoff    = t.center();
-        s.d_bandwidth = t.bandwidth();
-        s.i_choice    =
-            (t.output() == ComplexDemodulateTransform::Output::Baseband) ? 1 : 0;
-        break;
-    }
-    default:
-        break;
-    }
+    s.kind             = ChainStep::Kind::AddTransform;
+    s.transform_id     = id;
+    s.transform_params = params;
     return s;
+}
+
+ChainStep describeTransformStep(const QString& id, const ITransform& tx) {
+    const TransformInfo* info = TransformRegistry::instance().find(id);
+    return makeTransformStep(id, info && info->describe ? info->describe(tx) : QJsonObject());
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +131,7 @@ static QString kindToStr(ChainStep::Kind k) {
     case ChainStep::Kind::LoadShifts:    return "load_shifts";
     case ChainStep::Kind::RunTTest:      return "run_ttest";
     case ChainStep::Kind::AlignPatterns: return "align_patterns";
+    case ChainStep::Kind::Module:        return "module";
     }
     return QString();
 }
@@ -297,6 +146,7 @@ static bool kindFromStr(const QString& s, ChainStep::Kind& out) {
     if (s == "load_shifts")    { out = ChainStep::Kind::LoadShifts;    return true; }
     if (s == "run_ttest")      { out = ChainStep::Kind::RunTTest;      return true; }
     if (s == "align_patterns") { out = ChainStep::Kind::AlignPatterns; return true; }
+    if (s == "module")         { out = ChainStep::Kind::Module;        return true; }
     return false;
 }
 
@@ -305,25 +155,8 @@ QJsonObject chainStepToJson(const ChainStep& s) {
     o["kind"] = kindToStr(s.kind);
     switch (s.kind) {
     case ChainStep::Kind::AddTransform:
-        o["transform_type"] = s.transform_type;
-        o["i_window"]  = s.i_window;
-        o["i_stride"]  = s.i_stride;
-        o["i_hop"]     = s.i_hop;
-        o["d_overlap"] = s.d_overlap;
-        o["d_value"]   = s.d_value;
-        o["d_q"]       = s.d_q;
-        o["d_cutoff"]  = s.d_cutoff;
-        o["i_choice"]  = s.i_choice;
-        o["zero_phase"]  = s.zero_phase;
-        o["odd_only"]    = s.odd_only;
-        o["n_harmonics"] = s.n_harmonics;
-        o["phase_mode"]  = s.phase_mode;
-        o["bands"]       = s.bands;
-        o["d_period"]      = s.d_period;
-        o["period_min"]    = static_cast<double>(s.period_min);
-        o["period_max"]    = static_cast<double>(s.period_max);
-        o["d_period_corr"] = s.d_period_corr;
-        o["d_bandwidth"]   = s.d_bandwidth;
+        o["transform"] = s.transform_id;
+        o["params"]    = s.transform_params;
         break;
     case ChainStep::Kind::ClearPipeline:
     case ChainStep::Kind::Reload:
@@ -395,6 +228,10 @@ QJsonObject chainStepToJson(const ChainStep& s) {
         o["patterns"] = pa;
         break;
     }
+    case ChainStep::Kind::Module:
+        o["module"] = s.module_kind;
+        o["params"] = s.module_params;
+        break;
     }
     return o;
 }
@@ -404,7 +241,7 @@ bool saveChain(const QString& path, const std::vector<ChainStep>& steps, QString
     for (const auto& s : steps) arr.append(chainStepToJson(s));
 
     QJsonObject root;
-    root["version"] = 1;
+    root["version"] = 2;   // 2: stages by registry id ("transform"), not by number
     root["steps"]   = arr;
 
     QFile f(path);
@@ -424,25 +261,23 @@ bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err) {
     }
     switch (s.kind) {
     case ChainStep::Kind::AddTransform:
-        s.transform_type = o.value("transform_type").toInt();
-        s.i_window  = o.value("i_window").toInt();
-        s.i_stride  = o.value("i_stride").toInt();
-        s.i_hop     = o.value("i_hop").toInt();
-        s.d_overlap = o.value("d_overlap").toDouble();
-        s.d_value   = o.value("d_value").toDouble();
-        s.d_q       = o.value("d_q").toDouble();
-        s.d_cutoff  = o.value("d_cutoff").toDouble();
-        s.i_choice  = o.value("i_choice").toInt();
-        s.zero_phase  = o.value("zero_phase").toBool(false);
-        s.odd_only    = o.value("odd_only").toBool(false);
-        s.n_harmonics = o.value("n_harmonics").toInt(1);
-        s.phase_mode  = o.value("phase_mode").toInt(0);
-        s.bands       = o.value("bands").toString();
-        s.d_period      = o.value("d_period").toDouble(0.0);
-        s.period_min    = static_cast<int64_t>(o.value("period_min").toDouble(8));
-        s.period_max    = static_cast<int64_t>(o.value("period_max").toDouble(100000));
-        s.d_period_corr = o.value("d_period_corr").toDouble(0.3);
-        s.d_bandwidth   = o.value("d_bandwidth").toDouble(0.0);
+        if (o.value("transform").isString()) {
+            s.transform_id     = o.value("transform").toString();
+            s.transform_params = o.value("params").toObject();
+        } else {
+            // Before stages had ids: a number, and one fixed set of fields
+            // shared by every stage. The registry entry with that number
+            // knows which of the fields are its own.
+            const int legacy = o.value("transform_type").toInt();
+            const TransformInfo* info = TransformRegistry::instance().findLegacy(legacy);
+            if (info) {
+                s.transform_id     = info->id;
+                s.transform_params = info->from_legacy ? info->from_legacy(o) : QJsonObject();
+            } else {
+                s.transform_id     = QString("legacy_%1").arg(legacy);
+                s.transform_params = QJsonObject();
+            }
+        }
         break;
     case ChainStep::Kind::ClearPipeline:
     case ChainStep::Kind::Reload:
@@ -510,6 +345,14 @@ bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err) {
             d.ref_count   = po.value("ref_count").toInt(1);
             d.refine_raw  = po.value("refine_raw").toBool(true);
             s.pattern_defs.push_back(d);
+        }
+        break;
+    case ChainStep::Kind::Module:
+        s.module_kind   = o.value("module").toString();
+        s.module_params = o.value("params").toObject();
+        if (s.module_kind.isEmpty()) {
+            err = "A module step without its \"module\" id";
+            return false;
         }
         break;
     }

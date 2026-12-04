@@ -10,10 +10,14 @@
 // every field is a plain int/double/bool/QString, so JSON (de)serialization
 // in saveChain()/loadChain() is a mechanical field-by-field mapping (only
 // the fields relevant to a step's `kind` are read/written, via a switch).
+// A module's own step (Kind::Module) is the exception: an id and a JSON
+// object of parameters, described by the chain step registry
+// (chain_step_registry.h).
 // Execution (turning a step into an actual pipeline/align/export action)
 // lives in MainWindow, since it needs the live Dataset/plot state; this
 // header only owns the step data model, its JSON persistence, and the
-// AddTransform step's two-way mapping to/from a real ITransform instance.
+// AddTransform step's two-way mapping to/from a real ITransform instance
+// (through the transform registry, transform_registry.h).
 // ---------------------------------------------------------------------------
 
 #include "processing.h"
@@ -31,46 +35,25 @@ struct ChainStep {
         AddTransform, ClearPipeline, Align, Reload, Export,
         ExportShifts, LoadShifts, RunTTest,
         AlignPatterns,
+        Module,       // a module's step: chain_step_registry.h
     };
     Kind kind = Kind::AddTransform;
 
     // --- AddTransform --------------------------------------------------
-    // transform_type is the combo_transform_ index (0-14, see
-    // MainWindow::createTransform()) — reused directly as the type tag so
-    // building/describing a step never needs runtime type detection: the
-    // caller already knows which concrete ITransform subclass idx maps to.
-    int    transform_type = 0;
-    int    i_window  = 0;   // MovingAverage / WindowResample / STFT window size
-    int    i_stride  = 0;   // StrideResample stride
-    int    i_hop     = 0;   // STFT hop size (derived from overlap at author time)
-    double d_overlap = 0.0; // WindowResample / STFT overlap, 0-1
-    double d_value   = 0.0; // Offset value / Scale factor / GaussianNoise std
-    double d_q       = 0.0; // Biquad Q
-    double d_cutoff  = 0.0; // Biquad cutoff (fraction of Nyquist)
-    int    i_choice  = 0;   // FFT/STFT window-function index, or Biquad filter-type index
+    // Which stage, by its id in the transform registry (transform_registry.h),
+    // and its parameters as that entry's make() reads them. A chain file from
+    // before stages had ids (a number and fixed fields) is converted to this
+    // when it is loaded; a number this build doesn't know becomes an id no
+    // entry has, so buildTransformFromStep() returns nullptr for it.
+    QString     transform_id;
+    QJsonObject transform_params;
 
-    // --- Narrowband interference removal (transform_type 10/11/12) -------
-    // All default to the pre-existing behaviour, so a chain.json written
-    // before these existed loads unchanged: zero_phase off leaves Filter
-    // causal, and an absent band list leaves Spectral Excise a no-op.
-    bool   zero_phase  = false; // Filter / Harmonic Notch: forward-backward pass
-    bool   odd_only    = false; // Harmonic Notch: notch only odd multiples of f0
-    int    n_harmonics = 0;     // Harmonic Notch: how many multiples to notch
-    int    phase_mode  = 0;     // Spectral Excise: 0 = keep phase, 1 = randomise
-    // Spectral Excise band list, encoded by encodeSpectralBands() — a flat
-    // string because this struct has no list type (see the header comment).
-    QString bands;
-
-    // --- Periodic subtraction (13) / complex demodulation (14) -----------
-    double  d_period      = 0.0; // Periodic Subtract: period in samples; 0 = auto-estimate
-    int64_t period_min    = 8;   // ...and the auto-estimate search range,
-    int64_t period_max    = 100000; //   in samples
-    double  d_period_corr = 0.3; // ...and the correlation a candidate must reach
-    double  d_bandwidth   = 0.0; // Demodulate: half-bandwidth (fraction of Nyquist).
-                                  // Demodulate reuses d_cutoff for its centre
-                                  // frequency and i_choice for its output mode,
-                                  // both of which mean exactly what they do for
-                                  // the other frequency-domain stages.
+    // --- Module ---------------------------------------------------------
+    // Which step, by its id in the chain step registry, and its parameters as
+    // that entry reads them. Kept as they are for an id this build doesn't
+    // know, so such a chain still loads and saves.
+    QString     module_kind;
+    QJsonObject module_params;
 
     // --- Align (mirrors onAlignTraces()'s parameter set; region/search are
     //     in pipeline-processed sample units, exactly like that dialog) ---
@@ -149,16 +132,15 @@ bool chainStepFromJson(const QJsonObject& o, ChainStep& s, QString& err);
 bool saveChain(const QString& path, const std::vector<ChainStep>& steps, QString& err);
 bool loadChain(const QString& path, std::vector<ChainStep>& steps, QString& err);
 
-// Non-interactive counterpart of MainWindow::createTransform(): builds a
-// fresh ITransform directly from a step's stored fields, no dialogs.
-// Returns nullptr for an unrecognised transform_type.
+// Builds the stage of an AddTransform step from the transform registry, no
+// dialogs. Returns nullptr for an id this build doesn't know.
 std::shared_ptr<ITransform> buildTransformFromStep(const ChainStep& step);
 
-// The reverse direction — reads a just-constructed transform's own
-// parameters back out via its public getters into a ChainStep, given the
-// combo_transform_ index that was used to create it (so, like
-// buildTransformFromStep, no runtime type detection is needed: the caller
-// already knows tx's concrete type from idx). Used when authoring an
-// AddTransform step: call MainWindow::createTransform(idx) as normal, then
-// describeTransformStep(idx, *tx) to capture it into the chain.
-ChainStep describeTransformStep(int transform_type, const ITransform& tx);
+// An AddTransform step for the registry entry `id` with these parameters.
+ChainStep makeTransformStep(const QString& id, const QJsonObject& params);
+
+// The reverse of buildTransformFromStep: an AddTransform step that rebuilds
+// `tx`, read back out of it by the registry entry's describe(). `id` must be
+// the entry that built tx. Used when a stage comes from an editor that returns
+// the ITransform itself (MainWindow::createTransform).
+ChainStep describeTransformStep(const QString& id, const ITransform& tx);

@@ -17,6 +17,7 @@
 // inside that nested loop, and holds the next step until it returns.
 
 #include "mainwindow.h"
+#include "chain_step_registry.h"
 #include "plot_widget.h"
 #include "job_manager.h"
 #include "leakage_model.h"
@@ -361,7 +362,7 @@ struct GuiTestAccess {
             selectItem(d, order);
             return clickOk(d);
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
     }
 
@@ -375,7 +376,7 @@ struct GuiTestAccess {
     void scenarioAverage() {
         useFileTab();
         drv.onDialog("Average Trace", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         closeResultTabs();
     }
@@ -386,7 +387,7 @@ struct GuiTestAccess {
             selectItem(d, source);
             return clickOk(d);
         });
-        drv.then([this]() { w.onRunFFT(); });
+        drv.then([this]() { w.runAnalysis("fft"); });
         waitJobs();
         drv.step([this]() { return w.activeDs().is_result && w.activeDs().extra_toolbar; });
         if (!remove_and_ifft) return;
@@ -433,7 +434,7 @@ struct GuiTestAccess {
             QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
             return true;
         });
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         // Until the result window has come and gone.
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
@@ -469,7 +470,7 @@ struct GuiTestAccess {
             return true;
         });
         useFileTab();
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
             for (QWidget* t : QApplication::topLevelWidgets())
@@ -573,7 +574,7 @@ struct GuiTestAccess {
             selectItem(d, "1st order");
             return clickOk(d);
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.then([this]() {
             if (!w.activeDs().display_name.contains("lam[3] bit 1"))
@@ -587,7 +588,7 @@ struct GuiTestAccess {
         // a bit that doesn't: nothing stands out
         useCaptureTab();
         drv.onDialog("Welch t-test", [](QDialog* d) { return pickGroup(d, "lam", 3, "bit 2") && clickOk(d); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.then([this]() {
             float t = 0;
@@ -604,7 +605,7 @@ struct GuiTestAccess {
             return clickOk(d);
         });
         drv.onDialog("T-test", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
 
@@ -627,7 +628,7 @@ struct GuiTestAccess {
             return clickButton(d, "Save all");
         });
         drv.onDialog("Save the t-test on every bit", [=](QDialog* d) { return acceptFile(d, scan_out); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.step([this, scan_out]() { return drv.dialogsAnswered() && QFile::exists(scan_out); });
         drv.then([this, scan_out]() {
@@ -667,7 +668,7 @@ struct GuiTestAccess {
             selectItem(d, "Each t-test group separately");
             return pickGroup(d, "lam", 3, "bit 1") && clickOk(d);
         });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         drv.then([this]() {
             if (!w.activeDs().display_name.startsWith("Difference of means"))
@@ -682,7 +683,7 @@ struct GuiTestAccess {
             selectItem(d, "Hamming weight");
             return pickGroup(d, "lam", 3, {}) && clickOk(d);
         });
-        drv.then([this]() { w.onRunSNR(); });
+        drv.then([this]() { w.runAnalysis("snr"); });
         waitJobs();
         drv.then([this]() { if (peakOfActiveCurve() < 0) drv.fail("no SNR curve"); });
 
@@ -718,7 +719,7 @@ struct GuiTestAccess {
             QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
             return true;
         });
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
             for (QWidget* t : QApplication::topLevelWidgets())
@@ -764,7 +765,7 @@ struct GuiTestAccess {
         drv.then([this, bare]() {
             w.openAnyFile(bare);
             if (w.activeDs().file->header().data_length != 0) return drv.fail("labels out of nowhere");
-            w.showTTestDialog(nullptr);
+            w.runAnalysis("ttest");
         });
         drv.step([this]() { return drv.dialogsAnswered(); });
         drv.then([this]() { w.closeDatasetAt(w.active_idx_); });
@@ -841,7 +842,7 @@ struct GuiTestAccess {
             auto* c = d->findChild<QLabel*>("group_counts");
             return c && pickGroup(d, "lam", 3, "bit 1") && clickOk(d);
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.then([this]() {
             float t = 0;
@@ -858,14 +859,14 @@ struct GuiTestAccess {
                 drv.fail("every bit: " + d->windowTitle());
             return true;
         });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         closeWindows("T-test on every bit");
         // Leakage vs Frequency
         useSetTab();
         drv.onDialog("Leakage vs Frequency", [](QDialog* d) { return pickGroup(d, "lam", 3, "bit 1") && clickOk(d); });
-        drv.then([this]() { w.onRunSpectralLeakage(); });
+        drv.then([this]() { w.runAnalysis("spectral_leakage"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         // Average per group
@@ -874,7 +875,7 @@ struct GuiTestAccess {
             selectItem(d, "Each t-test group separately");
             return pickGroup(d, "lam", 3, "bit 1") && clickOk(d);
         });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         drv.then([this]() {
             if (peakOfActiveCurve() != kLabelLeakAt) drv.fail("the difference of means misses the leak");
@@ -885,13 +886,13 @@ struct GuiTestAccess {
             selectItem(d, "Hamming weight");
             return pickGroup(d, "lam", 3, {}) && clickOk(d);
         });
-        drv.then([this]() { w.onRunSNR(); });
+        drv.then([this]() { w.runAnalysis("snr"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         // Static SNR
         useSetTab();
         drv.onDialog("Static SNR", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunStaticSNR(); });
+        drv.then([this]() { w.runAnalysis("static_snr"); });
         waitJobs();
         drv.step([this]() { return drv.dialogsAnswered(); });
         // CPA, with the model made from the label
@@ -917,7 +918,7 @@ struct GuiTestAccess {
             QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
             return true;
         });
-        drv.then([this]() { w.onRunCpa(); });
+        drv.then([this]() { w.runAnalysis("cpa"); });
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
             for (QWidget* t : QApplication::topLevelWidgets())
@@ -927,13 +928,13 @@ struct GuiTestAccess {
         // Cross-correlation
         useSetTab();
         drv.onDialog("Cross-Correlation — configuration", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunXCorr(); });
+        drv.then([this]() { w.runAnalysis("xcorr"); });
         drv.step([this]() { return drv.dialogsAnswered() && jobsIdle(); });
         closeWindows("Cross-Correlation [");   // the result, once the run (queued after OK) has shown it
         // FFT
         useSetTab();
         drv.onDialog("FFT Spectrum — configuration", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunFFT(); });
+        drv.then([this]() { w.runAnalysis("fft"); });
         drv.step([this]() { return drv.dialogsAnswered() && jobsIdle(); });
 
         closeResultTabs();
@@ -983,6 +984,139 @@ struct GuiTestAccess {
         drv.step([]() { QApplication::processEvents(); return true; });
     }
 
+    // The calculations, stored shifts and exported samples must describe the
+    // same trace IDs even if the configuration is edited between actions.
+    void scenarioAlignmentExport() {
+        const QDir output = QFileInfo(file).dir();
+        const QString csv = output.filePath("alignment-offsets.csv");
+        drv.then([this, csv]() {
+            QFile shift_file(csv);
+            if (!shift_file.open(QIODevice::WriteOnly)) {
+                drv.fail("could not write fixture shifts");
+                return;
+            }
+            shift_file.write("0,3\n1,3\n3,3\n");
+            w.addTransformToPipeline(std::make_shared<ScaleTransform>(2.0f));
+        });
+
+        auto setFile = [](const QString& path) {
+            return [path](QDialog* dialog) {
+                auto* picker = qobject_cast<QFileDialog*>(dialog);
+                if (!picker) return false;
+                auto* name = picker->findChild<QLineEdit*>("fileNameEdit");
+                if (!name) return false;
+                name->setText(path);
+                QMetaObject::invokeMethod(picker, "accept", Qt::QueuedConnection);
+                return true;
+            };
+        };
+        auto hasText = [](QDialog* dialog, const QString& text) {
+            for (auto* label : dialog->findChildren<QLabel*>())
+                if (label->text().contains(text)) return true;
+            return false;
+        };
+
+        drv.onDialog("Align Traces", [](QDialog* d) { return clickButton(d, "Calculate Alignment"); });
+        drv.onDialog("Align Traces", [this, hasText](QDialog* d) {
+            auto* apply = button(d, "Use Alignment for This Dataset");
+            if (!apply || !apply->isVisible()) return false;
+            if (!hasText(d, "Shifts ready") || !w.activeDs().align_shifts.empty())
+                drv.fail("calculated shifts should initially be a draft");
+            QSpinBox* first = nullptr;
+            for (auto* form : d->findChildren<QFormLayout*>()) {
+                for (int row = 0; row < form->rowCount(); ++row) {
+                    auto* label = form->itemAt(row, QFormLayout::LabelRole);
+                    auto* text = label ? qobject_cast<QLabel*>(label->widget()) : nullptr;
+                    if (text && text->text() == "Traces:")
+                        first = form->itemAt(row, QFormLayout::FieldRole)->widget()->findChild<QSpinBox*>();
+                }
+            }
+            if (!first) {
+                drv.fail("missing first trace control");
+                return false;
+            }
+            first->setValue(5);
+            if (apply->isEnabled() || button(d, "Save Shift Table")->isEnabled() ||
+                !hasText(d, "Inputs changed"))
+                drv.fail("editing the trace range must invalidate the calculated shifts");
+            return clickButton(d, "Load Shifts from File");
+        });
+        drv.onDialog("Load alignment shifts", setFile(csv));
+        drv.onDialog("Align Traces", [this, hasText](QDialog* d) {
+            auto* apply = button(d, "Use Alignment for This Dataset");
+            if (!apply || !apply->isEnabled()) return false;
+            if (!hasText(d, "Shifts ready") || !w.activeDs().align_shifts.empty())
+                drv.fail("loaded shifts should initially be a draft");
+            clickLater(apply);
+            return true;
+        });
+        drv.then([this]() { w.onAlignTraces(); });
+        drv.step([this]() {
+            return drv.dialogsAnswered() && w.activeDs().align_shifts.size() == 4;
+        });
+        drv.then([this]() {
+            if (w.activeDs().align_first_trace != 0 || !w.lbl_align_state_->text().contains("active"))
+                drv.fail("applying the CSV should keep its original trace IDs");
+            w.onApplyTraces();
+            if (!w.lbl_view_state_->text().contains("Live") || w.activeDs().align_shifts.size() != 4)
+                drv.fail("returning to the live plot must retain the active shifts");
+        });
+
+        for (bool aligned : {true, false}) {
+            const QString out = output.filePath(aligned ? "aligned-export.npz" : "unshifted-export.npz");
+            drv.then([out]() { QFile::remove(out); });
+            drv.onDialog("Export as NPZ", [this, aligned, hasText](QDialog* d) {
+                auto* use_alignment = qobject_cast<QCheckBox*>(button(d, "Apply active trace alignment"));
+                if (!use_alignment || !use_alignment->isChecked()) {
+                    drv.fail("active shifts should default on");
+                    return clickOk(d);
+                }
+                if (!hasText(d, "Pipeline: Scale") || !hasText(d, "Alignment: On") || !hasText(d, "1 skipped"))
+                    drv.fail("export should summarize the processing and skipped trace before saving");
+                if (aligned) {
+                    auto* crop = qobject_cast<QCheckBox*>(button(d, "Crop to common range"));
+                    if (crop) crop->setChecked(true);
+                    else drv.fail("missing crop option");
+                    if (!hasText(d, "crop to common range")) drv.fail("crop choice missing from summary");
+                } else {
+                    use_alignment->setChecked(false);
+                    if (!hasText(d, "Alignment: Off") || hasText(d, "skipped"))
+                        drv.fail("export summary did not update after turning shifts off");
+                }
+                return clickOk(d);
+            });
+            drv.onDialog("Export traces as NPZ", setFile(out));
+            drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
+            drv.then([this]() { w.onExportNpz(); });
+            drv.step([this]() { return drv.dialogsAnswered(); });
+            drv.then([this, aligned, out]() {
+                const auto source = w.activeDs().file;
+                const int before = tabs();
+                w.openNpyTraces(out);
+                if (tabs() != before + 1) {
+                    drv.fail("could not reopen exported NPZ");
+                    return;
+                }
+                const auto exported = w.datasets_.back().file;
+                const auto& h = exported->header();
+                if (h.num_traces != (aligned ? 3 : 4) || h.num_samples != (aligned ? 3997 : 4000) ||
+                    exported->readSample(0, 100) != 2 * source->readSample(0, aligned ? 103 : 100))
+                    drv.fail("exported shape or samples differ from the selected processing");
+                w.closeDatasetAt(tabs() - 1);
+            });
+        }
+        drv.onDialog("Export Dataset — configuration", [this, hasText](QDialog* d) {
+            if (!hasText(d, "Pipeline: Scale") || !hasText(d, "Dataset export writes unshifted samples"))
+                drv.fail("Dataset export must disclose that it writes unshifted samples");
+            QMetaObject::invokeMethod(d, "reject", Qt::QueuedConnection);
+            return true;
+        });
+        drv.then([this]() { w.onExportDataset(); });
+        drv.step([this]() { return drv.dialogsAnswered(); });
+        closeAllTabs();
+        openTestFile();
+    }
+
     void scenarioSnapshots() {
         useFileTab();
         drv.then([this]() {
@@ -994,6 +1128,198 @@ struct GuiTestAccess {
             }
             for (int i = 0; i < 20; i++) w.onUndoAction();
         });
+    }
+
+    // A stage that comes from a module (modules/clip): chosen in the pipeline
+    // drop-down by its registry id, configured in the generic parameter
+    // dialog, applied, then removed again.
+    void scenarioModuleTransform() {
+        useFileTab();
+        drv.onDialog("Clip — parameters", [](QDialog* d) {
+            const auto spins = d->findChildren<QDoubleSpinBox*>();
+            if (spins.size() != 2) return false;
+            spins[0]->setValue(-0.25);
+            spins[1]->setValue(0.5);
+            return clickOk(d);
+        });
+        drv.then([this]() {
+            const int idx = w.combo_transform_->findData("clip");
+            if (idx < 0) { drv.fail("no Clip stage in the pipeline drop-down"); return; }
+            w.combo_transform_->setCurrentIndex(idx);
+            if (!w.lbl_tx_help_->text().contains("Limit every sample"))
+                drv.fail("Clip's help text is not shown: " + w.lbl_tx_help_->text());
+            w.onAddTransform();
+            const auto& pl = w.activeDs().pipeline;
+            if (pl.size() != 1 || pl[0]->name().rfind("Clip [-0.25", 0) != 0) {
+                drv.fail(QString("the pipeline is not one Clip stage (%1 stages)").arg(pl.size()));
+                return;
+            }
+            if (!w.list_transforms_->item(0)->toolTip().contains("Limit every sample"))
+                drv.fail("the Clip stage in the list has no help tooltip");
+            w.list_transforms_->setCurrentRow(0);
+            w.onRemoveTransform();
+            if (!w.activeDs().pipeline.empty()) drv.fail("the Clip stage was not removed");
+        });
+        drv.step([this]() { return drv.dialogsAnswered(); });
+    }
+
+    // The Pattern editor (modules/patterns) changes the tab through the
+    // workspace: Add Current View puts a pattern in the tab's own list, Align
+    // All stores its result there (a background job), Undo takes that back,
+    // Remove takes the pattern out of the list.
+    void scenarioPatterns() {
+        useFileTab();
+        drv.then([this]() {
+            w.activeDs().patterns.clear();
+            w.runAnalysis("patterns");
+        });
+        auto editor = []() -> QDialog* {
+            for (QWidget* t : QApplication::topLevelWidgets())
+                if (auto* d = qobject_cast<QDialog*>(t); d && d->isVisible() && d->windowTitle().startsWith("Patterns"))
+                    return d;
+            return nullptr;
+        };
+        drv.step([editor]() { return editor() != nullptr; });
+        drv.then([this, editor]() {
+            QDialog* d = editor();
+            button(d, "Add Current View")->click();
+            if (w.activeDs().patterns.size() != 1) return drv.fail("Add Current View added no pattern to the tab");
+            if (w.activeDs().patterns[0].res.aligned) return drv.fail("a new pattern is already aligned");
+            button(d, "Align All")->click();
+        });
+        waitJobs();
+        drv.step([]() { QApplication::processEvents(); return true; });
+        drv.then([this, editor]() {
+            if (w.activeDs().is_result) return drv.fail("a result tab is active after aligning patterns");
+            const auto& pats = w.activeDs().patterns;
+            if (pats.size() != 1 || !pats[0].res.aligned)
+                return drv.fail("Align All did not store an aligned pattern in the tab");
+            if (pats[0].res.shifts.empty()) return drv.fail("the aligned pattern has no shifts");
+            w.onUndoAction();
+            if (w.activeDs().patterns.size() != 1 || w.activeDs().patterns[0].res.aligned)
+                return drv.fail("Undo did not take the pattern alignment back");
+            QDialog* d = editor();
+            if (!d) return drv.fail("the Pattern editor is gone");
+            auto* tbl = d->findChild<QTableWidget*>();
+            if (!tbl || tbl->rowCount() != 1) return drv.fail("the editor's table does not show the one pattern");
+            tbl->setCurrentCell(0, 0);
+            button(d, "Remove")->click();
+        });
+        drv.step([]() { QApplication::processEvents(); return true; });
+        drv.then([this, editor]() {
+            if (!w.activeDs().patterns.empty()) drv.fail("Remove left the pattern in the tab");
+            if (QDialog* d = editor()) d->close();
+        });
+        drv.step([editor]() { return editor() == nullptr; });
+    }
+
+    // A module's file format (modules/csv, file_format.h): File › Export has
+    // its entry, the export goes through the usual dialogs, and the file
+    // opens again in a tab like any trace file, with the same samples.
+    void scenarioModuleFileFormat() {
+        const QString out = QDir::tempPath() + QString("/gui_soak_%1.csv").arg(QCoreApplication::applicationPid());
+        useFileTab();
+        drv.then([this, out]() {
+            QFile::remove(out);
+            bool in_menu = false;
+            for (QAction* a : w.findChildren<QAction*>()) in_menu = in_menu || a->text().startsWith("Traces as CSV");
+            if (!in_menu) drv.fail("File > Export has no CSV entry");
+        });
+        drv.onDialog("Export as CSV (one trace per row) — configuration", [](QDialog* d) {
+            const auto spins = d->findChildren<QSpinBox*>();
+            if (spins.size() < 2) return false;
+            spins[0]->setValue(2);     // first trace
+            spins[1]->setValue(5);     // count
+            return clickOk(d);
+        });
+        drv.onDialog("Export as CSV (one trace per row)", [out](QDialog* d) {
+            auto* fd = qobject_cast<QFileDialog*>(d);
+            if (!fd) return false;
+            if (auto* name = fd->findChild<QLineEdit*>("fileNameEdit")) name->setText(out);
+            QMetaObject::invokeMethod(fd, "accept", Qt::QueuedConnection);
+            return true;
+        });
+        drv.onDialog("Exported", [](QDialog* d) { return clickOk(d); });
+        drv.then([this]() { w.onExportFormat("csv"); });
+        drv.step([this]() { return drv.dialogsAnswered(); });
+        drv.then([this, out]() {
+            auto src = w.activeDs().file;
+            const int before = tabs();
+            w.openAnyFile(out);
+            QFile::remove(out);
+            if (tabs() != before + 1) return drv.fail("the exported CSV did not open in a tab");
+            auto copy = w.activeDs().file;
+            if (copy->header().num_traces != 5 || copy->header().num_samples != src->header().num_samples)
+                return drv.fail(QString("the CSV has %1 traces of %2 samples")
+                                    .arg(copy->header().num_traces).arg(copy->header().num_samples));
+            const int64_t at = src->header().num_samples / 2;
+            const float a = copy->readSample(0, at), b = src->readSample(2, at);
+            if (std::abs(a - b) > 1e-6f * std::max(1.0f, std::abs(b)))
+                return drv.fail(QString("a sample changed in the CSV: %1 for %2").arg(a).arg(b));
+            w.closeDatasetAt(w.active_idx_);
+        });
+        drv.step([]() { QApplication::processEvents(); return true; });
+    }
+
+    // A module's chain step (modules/average, chain_step_registry.h): it is
+    // registered, describes itself, runs through the chain's own dispatch,
+    // adds its result tab and leaves the trace tab active for the next step.
+    // An id no module has fails with a message instead.
+    void scenarioModuleChainStep() {
+        useFileTab();
+        drv.then([this]() {
+            const ChainStepInfo* info = ChainStepRegistry::instance().find("average");
+            if (!info) { drv.fail("no Average Trace chain step is registered"); return; }
+            const ChainStep step = makeModuleStep("average", QJsonObject{{"first", 0}, {"count", 20}});
+            if (!chainStepLabel(step).contains("20 traces"))
+                drv.fail("the step's label is not its summary: " + chainStepLabel(step));
+            const int before = tabs();
+            const auto file = w.activeDs().file;
+            QString err;
+            if (!w.runChainStep(step, &w, err)) { drv.fail("the Average Trace step failed: " + err); return; }
+            if (tabs() != before + 1) drv.fail("the Average Trace step added no result tab");
+            if (w.activeDs().is_result || w.activeDs().file != file)
+                drv.fail("the trace tab is not active again after the step");
+            if (w.runChainStep(makeModuleStep("no_such_step", {}), &w, err) || !err.contains("no_such_step"))
+                drv.fail("a step of an unknown module did not fail with its id: " + err);
+            // A chain is checked whole before its first step runs: the steps
+            // this build cannot run are named, the others are not.
+            const QStringList missing = unavailableChainSteps({
+                step, makeModuleStep("no_such_step", {}), makeTransformStep("abs", {}),
+                makeTransformStep("no_such_transform", {})});
+            if (missing.size() != 2 || !missing[0].startsWith("Step 2 ") || !missing[0].contains("no_such_step")
+                || !missing[1].startsWith("Step 4 ") || !missing[1].contains("no_such_transform"))
+                drv.fail("the chain's unavailable steps are not steps 2 and 4: " + missing.join(" | "));
+            if (!chainStepUnavailable(step).isEmpty())
+                drv.fail("an available step is reported as unavailable");
+        });
+    }
+
+    // The analyses that come from the analysis registry (modules/snr): run by
+    // id as their menu entries do, each must open a result tab with a curve
+    // and its own toolbar.
+    void scenarioSnr() {
+        for (const char* id : {"snr", "static_snr"}) {
+            useFileTab();
+            drv.onDialog(QString(id) == "snr" ? "SNR — configuration" : "Static SNR",
+                         [](QDialog* d) { return clickOk(d); });
+            const auto before = std::make_shared<int>(0);
+            drv.then([this, id, before]() {
+                *before = tabs();
+                w.runAnalysis(id);
+            });
+            waitJobs();
+            drv.step([this]() { return drv.dialogsAnswered(); });
+            drv.then([this, id, before]() {
+                if (tabs() != *before + 1 || !w.activeDs().is_result)
+                    drv.fail(QString("%1 opened no result tab").arg(id));
+                else if (peakOfActiveCurve() < 0)
+                    drv.fail(QString("%1: the result tab has no curve").arg(id));
+                else if (!w.activeDs().extra_toolbar)
+                    drv.fail(QString("%1: the result tab has no toolbar").arg(id));
+            });
+        }
+        closeResultTabs();
     }
 
     void scenarioCombined() {
@@ -1018,7 +1344,7 @@ struct GuiTestAccess {
             if (show) show->setChecked(true);
             return true;
         });
-        drv.then([this]() { w.onRunXCorr(); });
+        drv.then([this]() { w.runAnalysis("xcorr"); });
         drv.step([this]() { return drv.dialogsAnswered(); });
     }
 
@@ -1036,7 +1362,7 @@ struct GuiTestAccess {
             if (!jobsIdle()) return false;   // press Run only after the job's tab is there
             return clickOk(d);
         });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
     }
 
@@ -1050,7 +1376,7 @@ struct GuiTestAccess {
         });
         // The run then finds its file gone, and says so.
         drv.onDialog("Trace file closed", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.showTTestDialog(nullptr); });
+        drv.then([this]() { w.runAnalysis("ttest"); });
         waitJobs();
         openTestFile();   // for the next loop
     }
@@ -1059,7 +1385,7 @@ struct GuiTestAccess {
     void scenarioCrashNonModalOtherTab() {
         useFileTab();        // a result tab to switch to
         drv.onDialog("Average Trace", [](QDialog* d) { return clickOk(d); });
-        drv.then([this]() { w.onRunAverage(); });
+        drv.then([this]() { w.runAnalysis("average"); });
         waitJobs();
         useFileTab();
         drv.onDialog("FFT Spectrum — configuration", [this](QDialog* d) {
@@ -1068,7 +1394,7 @@ struct GuiTestAccess {
                 if (w.datasets_[static_cast<size_t>(i)].is_result) w.tab_bar_->setCurrentIndex(i);
             return clickOk(d);
         });
-        drv.then([this]() { w.onRunFFT(); });
+        drv.then([this]() { w.runAnalysis("fft"); });
         waitJobs();
         closeResultTabs();
     }
@@ -1082,7 +1408,7 @@ struct GuiTestAccess {
                 for (int i = 0; i < 3000 && !ctx.cancelled(); i++) QThread::msleep(10);   // up to 30 s
                 return !ctx.cancelled();
             }, [](bool) {});
-            w.onRunFFT();   // a non-modal dialog left open
+            w.runAnalysis("fft");   // a non-modal dialog left open
         });
         drv.then([]() { ::kill(::getpid(), SIGTERM); });
         drv.step([]() { return false; });   // until the signal ends the run
@@ -1091,11 +1417,11 @@ struct GuiTestAccess {
     // Non-modal dialogs left open at quit: the destructors must cope.
     void scenarioQuitDialogs() {
         drv.then([this]() {
-            w.onRunFFT();
-            w.onRunCpa();
+            w.runAnalysis("fft");
+            w.runAnalysis("cpa");
             w.onChainEditor();
-            w.onPatternEditor();
-            w.showAlignDialog();
+            w.runAnalysis("patterns");
+            w.onAlignTraces();
         });
     }
 };
@@ -1176,9 +1502,15 @@ int main(int argc, char** argv) {
             else if (scenario == "cpa_top_curves") t.scenarioCpaTopCurves();
             else if (scenario == "plot_whole_trace") t.scenarioPlotWholeTrace();
             else if (scenario == "export_npz")   t.scenarioExportNpz();
+            else if (scenario == "alignment_export") t.scenarioAlignmentExport();
             else if (scenario == "npy_labels")   t.scenarioNpyLabels();
             else if (scenario == "combined_npy") t.scenarioCombinedNpy();
             else if (scenario == "snapshots")    t.scenarioSnapshots();
+            else if (scenario == "module_transform") t.scenarioModuleTransform();
+            else if (scenario == "snr")          t.scenarioSnr();
+            else if (scenario == "module_chain_step") t.scenarioModuleChainStep();
+            else if (scenario == "module_file_format") t.scenarioModuleFileFormat();
+            else if (scenario == "patterns")     t.scenarioPatterns();
             else if (scenario == "combined")     t.scenarioCombined();
             else if (scenario == "quit_dialogs") { t.scenarioQuitDialogs(); loops = 1; break; }
             else if (scenario == "sigterm_during_job") { t.scenarioSigtermDuringJob(); loops = 1; break; }
