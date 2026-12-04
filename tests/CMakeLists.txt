@@ -82,6 +82,7 @@ trs_link_modules(test_transform_registry)   # the modules' stages are checked to
 add_module_test(test_ttest_threshold ttest)
 add_module_test(test_fft_spectrum fft)
 add_module_test(test_pattern_edit patterns)
+add_module_test(test_spectral_leakage spectral_leakage)
 add_trs_test(test_file_format)
 trs_link_modules(test_file_format)          # modules/csv is the format tested
 

@@ -133,21 +133,10 @@ void runSpectralLeakage(Workspace& ws) {
     src = ws.activeTraces();   // the pipeline and alignment as they are now
     mem.save();
 
-    const bool use_alignment = chk_align->isChecked();
-    std::vector<int32_t> use_shifts;
-    int64_t read_lo = 0, read_hi = 0;
-    if (use_alignment) {
-        ResolvedAlignment resolved =
-            src.alignment.tile(sp_tile ? sp_tile->value() : 0, h.num_samples);
-        use_shifts = resolved.shifts;
-        // Tiled alignment: clamp reads to win tile's own bounds so a shift
-        // cannot pull in a neighbouring tile's samples.
-        if (src.alignment.tile_size > 0) {
-            read_lo = resolved.first_sample;
-            read_hi = resolved.first_sample + resolved.n_samples;
-        }
-    }
-    const int32_t shifts_first_trace = src.alignment.first_trace;
+    // Tiled: reads stay inside the tile, so a shift cannot pull in a
+    // neighbouring tile's samples.
+    const ShiftedReads reads = src.alignment.reads(chk_align->isChecked(), sp_tile ? sp_tile->value() : 0,
+                                                   h.num_samples);
 
     const int32_t first  = sp_first->value();
     const int32_t count  = sp_count->value();
@@ -172,8 +161,7 @@ void runSpectralLeakage(Workspace& ws) {
         // a large overlap this is many times the trace length.
         int64_t eff = raw_ns;
         for (const auto& t : job_pipeline) eff = t->transformedCount(eff);
-        const int64_t n_windows = eff >= wlen ? (eff - wlen) / hop + 1 : 0;
-        const int64_t cells = n_windows * (wlen / 2 + 1);
+        const int64_t cells = STFTMagnitudeTransform(wlen, hop).transformedCount(eff);
         if (!confirmMemory(win, cells * (32 + 4 + 4 + 4) + raw_ns * 4, "Leakage vs Frequency",
                            "Less overlap, a narrower sample range or a Window Resample step in "
                            "the pipeline needs less."))
@@ -189,7 +177,7 @@ void runSpectralLeakage(Workspace& ws) {
             return computeSpectralLeakageCore(
                 job_file.get(), job_pipeline, first, count,
                 eff_first_sample, raw_ns, group_by, wlen, hop, win_fn,
-                use_shifts, shifts_first_trace, read_lo, read_hi,
+                reads.shifts, reads.shifts_first_trace, reads.read_lo, reads.read_hi,
                 [&ctx](int64_t done, int64_t total) {
                     ctx.setProgress(done, total);
                     return !ctx.cancelled();
@@ -207,29 +195,10 @@ void runSpectralLeakage(Workspace& ws) {
                         .arg(out->skipped).arg(out->discarded));
 
             // Say plainly whether the window was big enough for the residual
-            // jitter. Getting win wrong does not fail loudly — it just
-            // quietly lowers every t-statistic, which reads as "no leakage".
-            if (out->shift_stddev > 0.0) {
-                const double ratio = static_cast<double>(wlen) / out->shift_stddev;
-                if (ratio < 4.0) {
-                    QMessageBox::warning(win, "Leakage vs Frequency",
-                        QString("Residual misalignment is large for this window.\n\n"
-                                 "Shift spread: σ = %1 samples (full span %2), "
-                                 "STFT window: %3 samples — only %4× σ.\n\n"
-                                 "A leaking event will not stay inside the same window "
-                                 "across traces, so its energy is split between "
-                                 "neighbouring windows and every |t| here is diluted. "
-                                 "A flat result does not mean the device does not leak.\n\n"
-                                 "Try a window of at least %5 samples, raise the overlap "
-                                 "to 0.75, or align per tile so the alignment holds across "
-                                 "the whole region rather than only near one anchor.")
-                            .arg(out->shift_stddev, 0, 'f', 1)
-                            .arg(out->shift_span)
-                            .arg(wlen)
-                            .arg(ratio, 0, 'f', 1)
-                            .arg(static_cast<int64_t>(std::ceil(out->shift_stddev * 8.0))));
-                }
-            }
+            // jitter: getting it wrong does not fail loudly, it quietly lowers
+            // every t-statistic, which reads as "no leakage".
+            const QString jw = jitterWarning(*out, wlen);
+            if (!jw.isEmpty()) QMessageBox::warning(win, "Leakage vs Frequency", jw);
 
             auto curve = std::make_shared<std::vector<float>>(out->max_abs_t);
             PlotWidget* pw = ws.addResultTab(*curve,

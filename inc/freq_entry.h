@@ -43,6 +43,12 @@ inline FreqUnit freqUnitFor(double top_hz) {
     return {1.0, "Hz"};
 }
 
+// A frequency in its own unit: "12.5000 MHz".
+inline QString formatHz(double hz, int decimals = 4) {
+    const FreqUnit u = freqUnitFor(hz);
+    return QString("%1 %2").arg(hz / u.scale, 0, 'f', decimals).arg(u.name);
+}
+
 struct RateEntry {
     QDoubleSpinBox* spin = nullptr;
     QComboBox*      unit = nullptr;
@@ -136,13 +142,7 @@ inline void wireFreqEcho(FreqEntry& fe, const RateEntry& re) {
         }
         QString txt = QString("= %1 × Nyquist").arg(nrm, 0, 'f', 6);
         if (fs > 0.0) {
-            const double hz = nrm * fs / 2.0;
-            int u = 0;
-            if      (hz >= 1e9) u = 3;
-            else if (hz >= 1e6) u = 2;
-            else if (hz >= 1e3) u = 1;
-            txt += QString("  (= %1 %2)").arg(hz / kRateUnitMul[u], 0, 'f', 4)
-                                          .arg(kRateUnitName[u]);
+            txt += QString("  (= %1)").arg(formatHz(nrm * fs / 2.0));
         }
         if (nrm >= 1.0) txt += "  — at or past Nyquist, will be ignored";
         fe.echo->setText(txt);

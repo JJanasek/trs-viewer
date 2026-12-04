@@ -1,4 +1,4 @@
-#include "leakage_model_dialog.h"
+#include "leakage_model_dialog_gui.h"
 
 #include <QDir>
 #include <QFile>

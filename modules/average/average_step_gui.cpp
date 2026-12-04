@@ -55,12 +55,8 @@ bool runAverageStep(Workspace& ws, const QJsonObject& params, QWidget* parent, Q
 
     // The alignment as the Average Trace dialog uses it: the tile shown, when
     // it is tiled.
-    const bool aligned = paramBool(params, "use_alignment", true) && src.alignment.present();
-    const ResolvedAlignment resolved = src.alignment.tile(src.alignment.baked_tile, h.num_samples);
-    const std::vector<int32_t> shifts = aligned ? resolved.shifts : std::vector<int32_t>{};
-    const bool tiled = aligned && src.alignment.tiled();
-    const int64_t read_lo = tiled ? resolved.first_sample : 0;
-    const int64_t read_hi = tiled ? resolved.first_sample + resolved.n_samples : h.num_samples;
+    const ShiftedReads reads = src.alignment.reads(paramBool(params, "use_alignment", true),
+                                                   src.alignment.baked_tile, h.num_samples);
 
     {
         // The same memory check as the dialog, before anything is allocated,
@@ -80,7 +76,7 @@ bool runAverageStep(Workspace& ws, const QJsonObject& params, QWidget* parent, Q
     MeanTraceResult r;
     QString warn;
     const bool ok = computeMeanTraces(src.file.get(), src.pipeline, first, count, 0, 0, GroupBy(),
-                                      shifts, src.alignment.first_trace, read_lo, read_hi,
+                                      reads.shifts, reads.shifts_first_trace, reads.read_lo, reads.read_hi,
                                       prog.fn(), r, warn, err);
     if (!ok) {
         if (err.isEmpty()) err = "Cancelled.";

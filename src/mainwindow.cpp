@@ -3134,15 +3134,7 @@ std::shared_ptr<ITransform> MainWindow::createSpectralExciseTransform(
             tbl->setItem(i, 0, new QTableWidgetItem(QString::number(b.center, 'f', 6)));
             tbl->setItem(i, 1, new QTableWidgetItem(QString::number(b.halfwidth, 'f', 6)));
             QString hz = "—";
-            if (fs > 0.0) {
-                const double f = b.center * fs / 2.0;
-                int u = 0;
-                if      (f >= 1e9) u = 3;
-                else if (f >= 1e6) u = 2;
-                else if (f >= 1e3) u = 1;
-                hz = QString("%1 %2").arg(f / kRateUnitMul[u], 0, 'f', 4)
-                                      .arg(kRateUnitName[u]);
-            }
+            if (fs > 0.0) hz = formatHz(b.center * fs / 2.0);
             tbl->setItem(i, 2, new QTableWidgetItem(hz));
         }
     };

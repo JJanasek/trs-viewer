@@ -67,3 +67,8 @@ bool computeSpectralLeakageCore(
     int64_t read_lo, int64_t read_hi,
     const std::function<bool(int64_t, int64_t)>& progress,
     SpectralLeakageOut& out);
+
+// The window is too short for the residual shift spread when it is under 4 σ:
+// a leaking event then crosses window boundaries and every |t| is diluted. A
+// warning saying so (with a window of 8 σ to try), or empty when it is fine.
+QString jitterWarning(const SpectralLeakageOut& out, int stft_window);

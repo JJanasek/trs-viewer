@@ -12,7 +12,7 @@ trs-viewer/
 │   ├── align/                  # Align Traces dialog
 │   ├── average/                # Average Trace: the analysis and the chain step
 │   ├── csv/                    # CSV file format (open and export), the format example
-│   ├── cpa/                    # CPA dialog, run and result window
+│   ├── cpa/                    # CPA dialog, run, result window, leakage model editor
 │   ├── crop/                   # Crop & Merge dialog
 │   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies
 │   ├── ttest/                  # t-test dialog, every kind of run, result views, chain step
@@ -36,8 +36,7 @@ trs-viewer/
 │   ├── snr.h                   # Online SNR accumulator
 │   ├── xcorr.h                 # Cross-correlation methods
 │   ├── cpa.h                   # Correlation Power Analysis
-│   ├── leakage_model.h         # Python leakage model wrapper
-│   └── leakage_model_dialog.h  # CPA model editor dialog
+│   └── leakage_model.h         # Python leakage model wrapper
 └── src/
     ├── main.cpp
     ├── mainwindow.cpp          # Main window, dialogs, NPY I/O
@@ -61,7 +60,6 @@ trs-viewer/
     ├── xcorr.cpp               # Baseline · Dual · MP-Cleaned · Two-Window
     ├── cpa.cpp                 # Online-accumulator CPA engine
     ├── leakage_model.cpp       # Python C API wrapper
-    ├── leakage_model_dialog.cpp
     └── cli/                    # trs-cli: commands and option parsing
 ```
 

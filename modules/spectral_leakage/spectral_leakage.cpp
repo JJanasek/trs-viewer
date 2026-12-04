@@ -101,3 +101,24 @@ bool computeSpectralLeakageCore(
         }
     return true;
 }
+
+QString jitterWarning(const SpectralLeakageOut& out, int wlen) {
+    if (out.shift_stddev <= 0.0) return {};
+    const double ratio = static_cast<double>(wlen) / out.shift_stddev;
+    if (ratio >= 4.0) return {};
+    return QString("Residual misalignment is large for this window.\n\n"
+                   "Shift spread: σ = %1 samples (full span %2), "
+                   "STFT window: %3 samples — only %4× σ.\n\n"
+                   "A leaking event will not stay inside the same window "
+                   "across traces, so its energy is split between "
+                   "neighbouring windows and every |t| here is diluted. "
+                   "A flat result does not mean the device does not leak.\n\n"
+                   "Try a window of at least %5 samples, raise the overlap "
+                   "to 0.75, or align per tile so the alignment holds across "
+                   "the whole region rather than only near one anchor.")
+        .arg(out.shift_stddev, 0, 'f', 1)
+        .arg(out.shift_span)
+        .arg(wlen)
+        .arg(ratio, 0, 'f', 1)
+        .arg(static_cast<int64_t>(std::ceil(out.shift_stddev * 8.0)));
+}

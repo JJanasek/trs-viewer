@@ -579,14 +579,12 @@ void runFft(Workspace& ws) {
         if (info->of_mean) {
             // Average in the background like Average Trace, then one FFT —
             // still on the worker, since a whole long trace is a big FFT.
-            const ResolvedAlignment resolved = now.alignment.tile(sp_tile ? sp_tile->value() : 0, h.num_samples);
-            const bool use_shifts = has_alignment && chk_shifts->isChecked();
-            if (use_shifts) {
-                info->shifts       = resolved.shifts;
-                info->shifts_first = now.alignment.first_trace;
-            }
-            info->read_lo = ds_tiled && use_shifts ? resolved.first_sample : 0;
-            info->read_hi = ds_tiled && use_shifts ? resolved.first_sample + resolved.n_samples : h.num_samples;
+            ShiftedReads reads = now.alignment.reads(has_alignment && chk_shifts->isChecked(),
+                                                     sp_tile ? sp_tile->value() : 0, h.num_samples);
+            info->shifts       = std::move(reads.shifts);
+            info->shifts_first = reads.shifts_first_trace;
+            info->read_lo      = reads.read_lo;
+            info->read_hi      = reads.read_hi;
             struct Out { QString warn, err; };
             auto out = std::make_shared<Out>();
             wsp->submitJob(QString("FFT of the average — %1 traces of %2").arg(info->count).arg(now.name),

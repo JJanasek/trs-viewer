@@ -12,7 +12,7 @@
 #include "heatmap_window.h"
 #include "job_manager.h"
 #include "leakage_model.h"
-#include "leakage_model_dialog.h"
+#include "leakage_model_dialog_gui.h"
 #include "movable_dialog.h"
 #include "npz.h"
 #include "plot_widget.h"

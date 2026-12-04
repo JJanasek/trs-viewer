@@ -139,8 +139,6 @@ set(SOURCES
     inc/plot_widget.h
     inc/heatmap_widget.h
     inc/spectral.h
-    src/leakage_model_dialog.cpp
-    inc/leakage_model_dialog.h
     inc/cpa.h
     inc/snr.h
 )

@@ -112,12 +112,8 @@ void runAverage(Workspace& ws) {
     const GroupBy group_by = groups ? picker->groupBy() : GroupBy();
     const bool show_std  = chk_std->isChecked();
     const bool show_diff = groups && chk_diff->isChecked();
-    const ResolvedAlignment resolved = src.alignment.tile(sp_tile ? sp_tile->value() : 0, h.num_samples);
-    const bool use_shifts = chk_shifts->isChecked();
-    const std::vector<int32_t> shifts = use_shifts ? resolved.shifts : std::vector<int32_t>{};
-    const int32_t shifts_first = src.alignment.first_trace;
-    const int64_t read_lo = ds_tiled && use_shifts ? resolved.first_sample : 0;
-    const int64_t read_hi = ds_tiled && use_shifts ? resolved.first_sample + resolved.n_samples : h.num_samples;
+    const ShiftedReads reads = src.alignment.reads(chk_shifts->isChecked(), sp_tile ? sp_tile->value() : 0,
+                                                   h.num_samples);
 
     const std::shared_ptr<TrsFile> job_file = src.file;
     const std::vector<std::shared_ptr<ITransform>> job_pipeline = src.pipeline;
@@ -141,7 +137,8 @@ void runAverage(Workspace& ws) {
     ws.submitJob(QString("Average — %1 traces of %2").arg(count).arg(fname),
         [=](JobContext& ctx) {
             return computeMeanTraces(job_file.get(), job_pipeline, first, count, s_first, s_count,
-                                     group_by, shifts, shifts_first, read_lo, read_hi,
+                                     group_by, reads.shifts, reads.shifts_first_trace,
+                                     reads.read_lo, reads.read_hi,
                                      [&ctx](int64_t done, int64_t total) {
                                          ctx.setProgress(done, total);
                                          return !ctx.cancelled();
