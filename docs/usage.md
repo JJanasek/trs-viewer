@@ -75,7 +75,7 @@ the number of aligned patterns, and what the plot is displaying.
 | Crop Select | — | Drag to add a sample range to the crop list (enable from the Range Editor) |
 | Stack | — | Toggle — draw each trace in its own lane rather than overlaid. Combines with any mode above |
 
-Result windows (t-test, SNR, FFT, loaded NPY) carry their own smaller toolbar: **Pan · Measure · ⬚ Zoom · ✂ Cut · Reset**.
+Every result opens as a tab of its own, next to the trace tabs, so it tiles with them (**Tile Tabs**) and closes like them. Curve results (t-test, SNR, FFT, average, loaded NPY, the curves of a CPA or cross-correlation) are plots with the usual tools and figure export, and carry their own smaller toolbar: **Pan · Measure · ⬚ Zoom · ✂ Cut · Reset**. Matrix results (cross-correlation, the bivariate t-test, CPA's guesses, the t-test on every bit, the Leakage t-plane) are heatmap tabs with their colour and navigation panel.
 
 
 ## Processing pipeline

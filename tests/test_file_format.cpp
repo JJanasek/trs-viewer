@@ -12,8 +12,9 @@
 #include <cmath>
 #include <vector>
 
-// The file format registry, the generic export loop, and a module's format
-// (modules/csv) written and read back.
+// The file format registry, the generic export loop (through a module's
+// format, modules/csv), and the built-in formats as writers. The CSV format's
+// own parsing is tested in modules/csv/tests/test_csv.cpp.
 
 namespace {
 
@@ -50,18 +51,6 @@ TEST(FileFormat, RegistryRefusesWhatItCannotUse) {
     f.extensions = {"refused"};
     EXPECT_FALSE(reg.add(f)) << "an id that is taken";
     EXPECT_EQ(reg.find("test_refused"), nullptr);
-}
-
-TEST(FileFormat, CsvIsRegisteredAndFoundByExtension) {
-    const auto& reg = FileFormatRegistry::instance();
-    const FileFormatInfo* csv = reg.find("csv");
-    ASSERT_NE(csv, nullptr);
-    EXPECT_TRUE(csv->open);
-    EXPECT_TRUE(csv->create);
-    EXPECT_EQ(reg.forPath("/some/where/Traces.CSV"), csv);
-    EXPECT_EQ(reg.forPath("/some/where/traces.trs"), nullptr);
-    EXPECT_EQ(reg.forPath("/some/where/traces"), nullptr);
-    EXPECT_TRUE(reg.openPatterns().contains("*.csv"));
 }
 
 TEST(FileFormat, ExportAndOpenAgain) {
@@ -159,41 +148,6 @@ TEST(FileFormat, ExportStopsWhenCancelledOrEmpty) {
     err.clear();
     EXPECT_FALSE(exportTracesWith(csv, dir.filePath("b.csv"), &src, range, {}, nullptr, err));
     EXPECT_FALSE(err.isEmpty());
-}
-
-TEST(FileFormat, CsvReadsOtherSeparatorsAndAHeaderAndRejectsRaggedRows) {
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    auto write = [&](const QString& name, const char* text) {
-        QFile f(dir.filePath(name));
-        EXPECT_TRUE(f.open(QIODevice::WriteOnly));
-        f.write(text);
-        return dir.filePath(name).toStdString();
-    };
-    TrsFile ok;
-    std::string err;
-    ASSERT_TRUE(openTraceFile(ok, write("ok.csv", "a;b;c\n# a comment\n1;2;3\n\n4.5\t-6e1 7\n"), err)) << err;
-    EXPECT_EQ(ok.header().num_traces, 2);
-    EXPECT_EQ(row(ok, 1), (std::vector<float>{4.5f, -60.0f, 7.0f}));
-
-    TrsFile ragged;
-    EXPECT_FALSE(openTraceFile(ragged, write("ragged.csv", "1,2,3\n4,5\n"), err));
-    EXPECT_NE(err.find("line 2"), std::string::npos) << err;
-
-    // An empty field between separators would shift every sample after it.
-    TrsFile gap;
-    EXPECT_FALSE(openTraceFile(gap, write("gap.csv", "1,2,3\n4,,5\n"), err));
-    EXPECT_NE(err.find("line 2"), std::string::npos) << err;
-    EXPECT_FALSE(openTraceFile(gap, write("gap2.csv", "1; ;3\n"), err));
-    TrsFile trailing;   // one trailing comma, as some exporters write
-    ASSERT_TRUE(openTraceFile(trailing, write("trailing.csv", "1,2,3,\n4,5,6,\n"), err)) << err;
-    EXPECT_EQ(trailing.header().num_samples, 3);
-    EXPECT_EQ(row(trailing, 1), (std::vector<float>{4, 5, 6}));
-
-    TrsFile words;
-    EXPECT_FALSE(openTraceFile(words, write("words.csv", "1,2\n3,x\n"), err));
-    TrsFile empty;
-    EXPECT_FALSE(openTraceFile(empty, write("empty.csv", "\n"), err));
 }
 
 // ---------------------------------------------------------------------------

@@ -96,6 +96,12 @@ public:
     virtual PlotWidget* addResultTab(const std::vector<float>& curve, const QString& title,
                                      const QColor& color, const QString& trace_label) = 0;
 
+    // Opens a new tab showing `view` (a matrix, a table of results: anything
+    // that isn't curves) and makes it the active tab. Takes ownership; the
+    // view goes when its tab is closed. Use showResultView() (result_view.h)
+    // where there is no Workspace at hand.
+    virtual void addResultView(QWidget* view, const QString& title) = 0;
+
     // The plot of the active tab: a trace file's, for selecting a range on
     // it, or a result's. Never null (an empty placeholder when no tab is open).
     virtual PlotWidget* activePlot() = 0;

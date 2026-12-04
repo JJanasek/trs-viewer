@@ -800,13 +800,12 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
     for (int32_t k = 1; k < M; k++)
         if (std::abs(r->peak_t[static_cast<size_t>(k)]) > std::abs(r->peak_t[static_cast<size_t>(best)])) best = k;
 
-    auto* dlg = new QDialog(win);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(QString("T-test on every bit — %1 — %2 traces, strongest: %3, |t| = %4 at sample %5")
+    // The result's own tab (Workspace::addResultView).
+    auto* dlg = new QWidget;
+    const QString view_title = QString("T-test on every bit — %1 — %2 traces, strongest: %3, |t| = %4 at sample %5")
         .arg(fname).arg(r->n_traces).arg(rowName(best))
         .arg(std::abs(r->peak_t[static_cast<size_t>(best)]), 0, 'f', 2)
-        .arg(col0 + r->peak_sample[static_cast<size_t>(best)]));
-    dlg->resize(1250, 760);
+        .arg(col0 + r->peak_sample[static_cast<size_t>(best)]);
 
     auto* lbl_hover = new QLabel;
     lbl_hover->setWordWrap(true);
@@ -884,8 +883,6 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
                   "and first_sample. Row = 8 × byte + bit.").arg(M).arg(NS)
         : QString("byte, bit, peak_t, peak_sample, n_over, n0, n1 per bit, and first_sample."));
     auto* btn_csv = new QPushButton("Save table (.csv)…");
-    auto* btn_close = new QPushButton("Close");
-    QObject::connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
 
     auto showCurve = [wsp, win, r, tbl, rowName, col0, NS]() {
         if (!r->hasCurves() || tbl->currentRow() < 0) return;
@@ -954,7 +951,7 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
 
     auto* btns = new QHBoxLayout;
     btns->addStretch(1);
-    for (QPushButton* b : {btn_curve, btn_npz, btn_csv, btn_close}) btns->addWidget(b);
+    for (QPushButton* b : {btn_curve, btn_npz, btn_csv}) btns->addWidget(b);
     auto* body = new QHBoxLayout;
     if (view) {
         body->addWidget(view, 1);
@@ -965,7 +962,7 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
     vl->addLayout(ctrl);
     vl->addLayout(body, 1);
     vl->addLayout(btns);
-    dlg->show();
+    wsp->addResultView(dlg, view_title);
 }
 
 // ---------------------------------------------------------------------------

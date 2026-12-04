@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "result_view.h"
 #include "movable_dialog.h"
 #include "crash_handler.h"
 #include "spectral.h"
@@ -571,6 +572,9 @@ MainWindow::MainWindow(QWidget* parent)
         connect(a, &QAction::triggered, this, [a]() {
             crumb("menu: %s", qPrintable(a->text().remove('&')));
         });
+
+    // Results that are more than curves open as tabs here (result_view.h).
+    setResultViewHost([this](QWidget* view, const QString& title) { addResultView(view, title); });
 }
 
 MainWindow::~MainWindow() {
@@ -579,6 +583,7 @@ MainWindow::~MainWindow() {
     // destroyed — and its signal handlers run — against a half-destroyed
     // window (the exit crashes of Oct 19). Delete them first, while every
     // tab and member is still there, and don't start jobs not yet running.
+    setResultViewHost({});
     jobs_->cancelAll();
     QList<QPointer<QDialog>> dialogs;
     for (QDialog* d : findChildren<QDialog*>()) dialogs << d;
@@ -665,6 +670,11 @@ void MainWindow::closeDatasetAt(int idx) {
     Dataset& ds = datasets_[static_cast<size_t>(idx)];
     PlotWidget* pw = ds.plot_widget;
     QWidget*    tb = ds.extra_toolbar;
+    if (ds.view) {
+        view_layout_->removeWidget(ds.view);
+        ds.view->hide();
+        ds.view->deleteLater();
+    }
     if (pw) {
         disconnect(pw, nullptr, this, nullptr);   // e.g. a pending debounced viewChanged
         view_layout_->removeWidget(pw);
@@ -766,8 +776,9 @@ void MainWindow::updateViewLayout() {
             view_layout_->addWidget(ds.extra_toolbar, 0);
             ds.extra_toolbar->setVisible(true);
         }
-        view_layout_->addWidget(ds.plot_widget, 1);
-        ds.plot_widget->setVisible(true);
+        QWidget* shown = ds.view ? ds.view : ds.plot_widget;
+        view_layout_->addWidget(shown, 1);
+        shown->setVisible(true);
     };
 
     if (tiled_) {
@@ -897,6 +908,26 @@ int MainWindow::plannedThreadBudget() const { return jobs_->plannedThreadBudget(
 int MainWindow::submitJob(const QString& title, std::function<bool(JobContext&)> work,
                           std::function<void(bool)> on_done) {
     return jobs_->submit(title, std::move(work), std::move(on_done));
+}
+
+void MainWindow::addResultView(QWidget* view, const QString& title) {
+    Dataset ds;
+    ds.is_result    = true;
+    ds.display_name = title;
+    ds.plot_widget  = createPlotWidgetForTab();
+    ds.plot_widget->setVisible(false);
+    view->setParent(view_container_);
+    view->setWindowFlags(Qt::Widget);
+    view->setWindowTitle(title);
+    view->setProperty("trs_result_view", true);   // tests find views by it
+    ds.view = view;
+    datasets_.push_back(std::move(ds));
+    active_idx_ = static_cast<int>(datasets_.size()) - 1;
+    tab_bar_->addTab(title);
+    tab_bar_->setCurrentIndex(active_idx_);
+    rebuildTransformList();
+    updateFileInfo();
+    updateViewLayout();
 }
 
 void MainWindow::setResultToolbar(QWidget* toolbar) {
@@ -2870,16 +2901,14 @@ void MainWindow::onLoadSpectrumNpz() {
     const bool suggest_db = !has_nonpositive && min_pos < std::numeric_limits<double>::max()
                              && max_abs > 0.0 && (max_abs / min_pos) > 1e4;
 
-    // --- Result window ---
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(QString("Spectrum — %1%2")
-                             .arg(QFileInfo(path).fileName())
-                             .arg(meta.isEmpty() ? QString() : " — " + meta.join(", ")));
-    dlg->resize(1200, 560);
-
-    auto* pw = new PlotWidget(dlg);
+    // --- A result tab, its options in the tab's toolbar ---
+    PlotWidget* pw = addResultTab(y_curves.front().data,
+                                  QString("Spectrum — %1%2")
+                                      .arg(QFileInfo(path).fileName())
+                                      .arg(meta.isEmpty() ? QString() : " — " + meta.join(", ")),
+                                  themeTraceColor(0), y_curves.front().name);
     if (x_idx >= 0) pw->setXScale(x_scale, x_offset);
+    auto* bar = new QWidget;
 
     auto* chk_norm = new QCheckBox("Normalize (divide by sum)");
     chk_norm->setToolTip(
@@ -2926,23 +2955,15 @@ void MainWindow::onLoadSpectrumNpz() {
     };
     rebuild();
 
-    connect(chk_db,   &QCheckBox::toggled, dlg, [=](bool) { rebuild(); });
-    connect(chk_norm, &QCheckBox::toggled, dlg, [=](bool) { rebuild(); });
+    connect(chk_db,   &QCheckBox::toggled, pw, [=](bool) { rebuild(); });
+    connect(chk_norm, &QCheckBox::toggled, pw, [=](bool) { rebuild(); });
 
-    auto* btn_exp_pdf = new QPushButton("Export Figure…");
-    connect(btn_exp_pdf, &QPushButton::clicked, dlg, [this, pw]() { showFigureExportDialog(pw, this); });
-
-    auto* hl = new QHBoxLayout;
+    auto* hl = new QHBoxLayout(bar);
+    hl->setContentsMargins(4, 2, 4, 2);
     hl->addWidget(chk_norm);
     hl->addWidget(chk_db);
     hl->addStretch();
-    hl->addWidget(btn_exp_pdf);
-
-    auto* vl2 = new QVBoxLayout(dlg);
-    vl2->addWidget(pw, 1);
-    vl2->addLayout(hl);
-
-    dlg->show();
+    setResultToolbar(bar);
 }
 
 // ---------------------------------------------------------------------------

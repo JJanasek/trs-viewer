@@ -81,6 +81,11 @@ struct Dataset {
     // above plot_widget when this tab holds a derived result.
     QWidget*             extra_toolbar      = nullptr;
 
+    // A result that is more than curves (a matrix, CPA's guesses): its own
+    // widget, shown instead of plot_widget (which stays, hidden, so the
+    // plot actions always have a target). Owned by the tab.
+    QWidget*             view               = nullptr;
+
     // Alignment state (populated by "Use Alignment for This Dataset" or drag-align)
     std::vector<int32_t> align_shifts;
     int32_t              align_first_trace  = 0;
@@ -151,6 +156,7 @@ public:
                   std::function<void(bool)> on_done) override;
     PlotWidget* addResultTab(const std::vector<float>& result, const QString& title,
                              const QColor& color, const QString& trace_label) override;
+    void addResultView(QWidget* view, const QString& title) override;
     void setResultToolbar(QWidget* toolbar) override;
     PlotWidget* activePlot() override { return plotWidget(); }
     int shownFirstTrace() const override { return spin_first_->value(); }

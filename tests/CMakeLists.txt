@@ -29,20 +29,36 @@ include(GoogleTest)
 # ---------------------------------------------------------------------------
 # Helper: register a test executable and auto-discover its tests via ctest
 # ---------------------------------------------------------------------------
+# add_trs_test(name [source]): source defaults to <name>.cpp here.
 function(add_trs_test name)
-    add_executable(${name} ${name}.cpp)
+    set(src ${name}.cpp)
+    if(ARGC GREATER 1)
+        set(src ${ARGV1})
+    endif()
+    add_executable(${name} ${src})
     target_link_libraries(${name} PRIVATE trs-core GTest::gtest_main)
-    target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/inc)
+    target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/inc ${CMAKE_CURRENT_SOURCE_DIR}/support)
     gtest_discover_tests(${name})
 endfunction()
 
-# A module's core (modules/<module>/, the files not named *_gui): linked with
-# every module's core objects, its headers on the include path.
+# A test of a module's core (modules/<module>/, the files not named *_gui):
+# linked with every module's core objects, the module's headers on the path.
 function(add_module_test name module)
-    add_trs_test(${name})
+    add_trs_test(${name} ${ARGN})
     trs_link_modules(${name})
     target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/modules/${module})
 endfunction()
+
+# Every module's own tests: modules/<module>/tests/test_*.cpp, each its own
+# executable, found here without a line per test (docs/modules.md, Testing).
+file(GLOB TRS_MODULE_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/modules/*/tests/test_*.cpp)
+foreach(src ${TRS_MODULE_TESTS})
+    get_filename_component(name ${src} NAME_WE)
+    get_filename_component(dir ${src} DIRECTORY)
+    get_filename_component(dir ${dir} DIRECTORY)
+    get_filename_component(module ${dir} NAME)
+    add_module_test(${name} ${module} ${src})
+endforeach()
 
 add_trs_test(test_processing)
 add_trs_test(test_snr)
@@ -79,10 +95,8 @@ add_trs_test(test_chain)
 add_trs_test(test_label_def)
 add_trs_test(test_transform_registry)
 trs_link_modules(test_transform_registry)   # the modules' stages are checked too
-add_module_test(test_ttest_threshold ttest)
-add_module_test(test_fft_spectrum fft)
-add_module_test(test_pattern_edit patterns)
-add_module_test(test_spectral_leakage spectral_leakage)
+add_trs_test(test_module_contract)          # every registered stage and format
+trs_link_modules(test_module_contract)
 add_trs_test(test_file_format)
 trs_link_modules(test_file_format)          # modules/csv is the format tested
 
@@ -103,6 +117,13 @@ set_target_properties(test_heatmap PROPERTIES AUTOMOC ON)
 target_link_libraries(test_heatmap PRIVATE GTest::gtest ${QT_LIBS})
 target_include_directories(test_heatmap PRIVATE ${CMAKE_SOURCE_DIR}/inc)
 gtest_discover_tests(test_heatmap)
+
+# The GUI registries' contract (every analysis and chain step): links the
+# app's objects like the soak test, but only reads the entries.
+add_executable(test_gui_contract test_gui_contract.cpp)
+target_link_libraries(test_gui_contract PRIVATE trs-viewer-objs GTest::gtest_main)
+trs_link_gui_modules(test_gui_contract)
+gtest_discover_tests(test_gui_contract)
 
 # The whole app driven offscreen through its menus and dialogs, one scenario
 # per test (tests/gui_soak.cpp): the only test that runs MainWindow, the plots

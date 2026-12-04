@@ -307,7 +307,7 @@ public:
     std::string name() const override;
     int64_t apply(float* buf, int64_t count, int64_t sample_offset) override;
     int64_t transformedCount(int64_t input_count) const override {
-        return input_count / 2 + 1;
+        return input_count > 0 ? input_count / 2 + 1 : 0;   // no samples, no spectrum
     }
     void reset() override {}
     bool requiresSequential() const override { return true; }

@@ -247,12 +247,11 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
     std::sort(ranked.begin(), ranked.end(),
               [](const HypPeak& a, const HypPeak& b){ return a.peak_r > b.peak_r; });
 
-    auto* dlg = new QDialog(win);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(QString("CPA  n=%1  M=%2  samples %3–%4  best=h%5 (r=%6)")
+    // The result's own tab (Workspace::addResultView).
+    auto* dlg = new QWidget;
+    const QString view_title = QString("CPA  n=%1  M=%2  samples %3–%4  best=h%5 (r=%6)")
         .arg(result_ptr->n_traces).arg(n_hypotheses).arg(col0).arg(col0 + NS - 1)
-        .arg(ranked[0].hyp).arg(ranked[0].peak_r, 0, 'f', 4));
-    dlg->resize(1100, 720);
+        .arg(ranked[0].hyp).arg(ranked[0].peak_r, 0, 'f', 4);
 
     // The rows of result_ptr->corr: every guess in order, or the strongest few.
     const int32_t n_rows = static_cast<int32_t>(result_ptr->curve_hyp.size());
@@ -340,7 +339,6 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
     // Buttons
     auto* btn_show_key = new QPushButton("Show corr traces...");
     auto* btn_exp_npy  = new QPushButton("Export .npy…");
-    auto* btn_close    = new QPushButton("Close");
     btn_show_key->setVisible(all_curves);   // the plot already is these, otherwise
     btn_exp_npy->setToolTip(all_curves
         ? QString("The guess × sample matrix, float32 (%1, %2).").arg(n_hypotheses).arg(NS)
@@ -391,24 +389,20 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
     }
     ctrl->addWidget(btn_show_key);
     ctrl->addWidget(btn_exp_npy);
-    ctrl->addWidget(btn_close);
 
     // Show correlation traces for each hypothesis
-    QObject::connect(btn_show_key, &QPushButton::clicked, dlg, [result_ptr, n_rows, curve, dlg]() {
-        auto* td = new QDialog(dlg);
-        td->setAttribute(Qt::WA_DeleteOnClose);
-        td->setWindowTitle("CPA — Correlation traces per hypothesis");
-        td->resize(900, 500);
-        auto* pw = new PlotWidget(td);
-        for (int32_t j = 0; j < n_rows; j++) {
+    // ... as curves in a result tab of their own, for the plot tools.
+    QObject::connect(btn_show_key, &QPushButton::clicked, dlg, [wsp, result_ptr, n_rows, curve, col0]() {
+        auto label = [&](int32_t j) { return QString("h%1").arg(result_ptr->curve_hyp[static_cast<size_t>(j)]); };
+        PlotWidget* pw = wsp->addResultTab(*curve(0), "CPA — correlation per guess", themeTraceColor(0), label(0));
+        for (int32_t j = 1; j < n_rows; j++) {
             QColor c = themeTraceColor(j);
             c.setAlpha(180);
-            pw->addTrace(curve(j), c, QString("h%1").arg(result_ptr->curve_hyp[static_cast<size_t>(j)]));
+            pw->addTrace(curve(j), c, label(j));
         }
-        pw->setAxisLabels("Sample index", "Hypothesis");
-        auto* vl = new QVBoxLayout(td);
-        vl->addWidget(pw);
-        td->show();
+        pw->setAxisLabels("Sample", "Correlation r");
+        pw->setXScale(1.0, static_cast<double>(col0));
+        pw->resetView();
     });
 
     // Export .npy
@@ -417,7 +411,6 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
                       {n_rows, NS}, result_ptr->corr.data());
     });
 
-    QObject::connect(btn_close, &QPushButton::clicked, dlg, &QDialog::close);
 
     // Left side: ctrl + view
     auto* left_widget = new QWidget(dlg);
@@ -443,9 +436,10 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
     splitter->setStretchFactor(1, 0);
 
     auto* vl_dlg = new QVBoxLayout(dlg);
+    vl_dlg->setContentsMargins(4, 4, 4, 4);
     vl_dlg->addWidget(splitter, 1);
 
-    dlg->show();
+    ws.addResultView(dlg, view_title);
 }
 
 // The configuration dialog.
@@ -661,6 +655,7 @@ const RegisterAnalysis reg([] {
     AnalysisInfo a;
     a.id        = "cpa";
     a.menu_text = "C&PA…";
+    a.tooltip   = "Correlation Power Analysis: correlates a Python leakage model, per key guess, with every sample.";
     a.order     = 150;
     a.run       = runCpaDialog;
     return a;

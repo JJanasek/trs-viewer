@@ -1,14 +1,13 @@
 #include <gtest/gtest.h>
-#include "chain.h"
 #include "transform_registry.h"
 
 #include <QSet>
 
 #include <vector>
 
-// The transform registry: what every stage's entry must provide, the Params
-// helpers, and a module's stage (modules/clip) going the whole way from its
-// entry to a chain step and back.
+// The transform registry: what every stage's entry must provide and the
+// Params helpers. A module's own stage is tested in its folder
+// (modules/clip/tests/test_clip.cpp).
 
 TEST(TransformRegistry, BuiltinsComeFirstInTheirOriginalOrder) {
     // The first fifteen entries are the drop-down as it always was. The
@@ -172,40 +171,4 @@ TEST(Params, NormalizedFillsDefaultsAndClamps) {
     EXPECT_EQ(paramInt(c, "extra"), 1);   // not ours: kept as it is
 
     EXPECT_EQ(describeParams(specs, d), "n=64, x=0.5, on=yes, mode=b, s=dflt");
-}
-
-// ---------------------------------------------------------------------------
-// A module's stage: modules/clip
-// ---------------------------------------------------------------------------
-
-TEST(ClipModule, IsRegisteredAfterTheBuiltins) {
-    const TransformInfo* t = TransformRegistry::instance().find("clip");
-    ASSERT_NE(t, nullptr) << "modules/ is not linked into this test";
-    EXPECT_EQ(t->editor_index, -1);
-    EXPECT_GE(t - TransformRegistry::instance().all().data(), 15);
-}
-
-TEST(ClipModule, ClipsToTheRange) {
-    auto tx = TransformRegistry::instance().make("clip", {{"low", -0.5}, {"high", 2.0}});
-    ASSERT_NE(tx, nullptr);
-    std::vector<float> x = {-3.0f, -0.5f, 0.0f, 1.5f, 2.0f, 7.0f};
-    EXPECT_EQ(tx->apply(x.data(), static_cast<int64_t>(x.size()), 0), 6);
-    EXPECT_EQ(x, (std::vector<float>{-0.5f, -0.5f, 0.0f, 1.5f, 2.0f, 2.0f}));
-}
-
-TEST(ClipModule, GoesThroughAChainFile) {
-    const ChainStep step = makeTransformStep("clip", {{"low", -2.0}, {"high", 0.25}});
-    EXPECT_EQ(step.summary(), "Add Transform → Clip (low=-2, high=0.25)");
-
-    QJsonObject json = chainStepToJson(step);
-    EXPECT_EQ(json.value("transform").toString(), "clip");
-    ChainStep back;
-    QString err;
-    ASSERT_TRUE(chainStepFromJson(json, back, err)) << err.toStdString();
-
-    auto tx = buildTransformFromStep(back);
-    ASSERT_NE(tx, nullptr);
-    std::vector<float> x = {-5.0f, 0.0f, 5.0f};
-    tx->apply(x.data(), 3, 0);
-    EXPECT_EQ(x, (std::vector<float>{-2.0f, 0.0f, 0.25f}));
 }

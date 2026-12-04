@@ -12,11 +12,11 @@ trs-viewer/
 │   ├── align/                  # Align Traces dialog
 │   ├── average/                # Average Trace: the analysis and the chain step
 │   ├── csv/                    # CSV file format (open and export), the format example
-│   ├── cpa/                    # CPA dialog, run, result window, leakage model editor
+│   ├── cpa/                    # CPA dialog, run, result tab, leakage model editor
 │   ├── crop/                   # Crop & Merge dialog
 │   ├── fft/                    # FFT Spectrum, line detection, Remove frequencies
 │   ├── ttest/                  # t-test dialog, every kind of run, result views, chain step
-│   ├── xcorr/                  # Cross-Correlation dialog and result window
+│   ├── xcorr/                  # Cross-Correlation dialog and result tab
 │   └── spectral_leakage/       # Leakage vs Frequency: core + GUI
 ├── inc/
 │   ├── mainwindow.h
@@ -89,9 +89,17 @@ GoogleTest at configure time:
 
 ```bash
 cmake -B build-tests -DBUILD_TESTS=ON
-cmake --build build-tests -j$(nproc)
+cmake --build build-tests -j2   # more jobs need much more RAM
 cd build-tests && ctest --output-on-failure
 ```
+
+A module's own tests live in `modules/<name>/tests/test_*.cpp` and are found
+by CMake without a line anywhere; shared fixtures are in
+`tests/support/trs_test.h`. `test_module_contract` and `test_gui_contract`
+check every registered transform, file format, analysis and chain step, so a
+new module is covered the moment it registers (see
+[Writing a module](modules.md#testing)). `tools/coverage.sh` builds an
+instrumented copy in `build-cov/` and writes a gcovr HTML report.
 
 ### GUI soak test
 

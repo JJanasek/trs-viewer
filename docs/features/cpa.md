@@ -60,7 +60,7 @@ def get_leakages(plaintexts, ciphertexts, key_guess):
 ```
 Each row of the result is then one bit (row = 8 × byte + bit), and the table ranks the bits by how strongly they leak.
 
-**Result window:**
+**Result tab** (a tab of its own, like every result; **Show corr traces** opens the curves as a plot tab):
 - Heatmap of the M × N_samples correlation matrix, when every guess's curve
   fits in memory.
 - On a long range they may not fit: 256 guesses × 62.5M samples would be

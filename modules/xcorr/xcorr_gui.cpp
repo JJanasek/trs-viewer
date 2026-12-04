@@ -578,7 +578,7 @@ void runXCorr(Workspace& ws) {
         }
         return QString("C[%1, %2] = %3").arg(s1).arg(s2).arg(static_cast<double>(val), 0, 'g', 6);
     };
-    opt.extend = [=](QDialog* dlg, HeatmapWidget*, MatrixWindowOptions::Extras& extras) {
+    opt.extend = [=](QWidget* dlg, HeatmapWidget*, MatrixWindowOptions::Extras& extras) {
     auto* btn_show_traces  = new QPushButton("Show corr traces…");
     auto* btn_exp_corr_trs = new QPushButton("Export corr traces .trs…");
 
@@ -620,30 +620,23 @@ void runXCorr(Workspace& ws) {
         int32_t sel_first = static_cast<int32_t>(sp_pick_first->value());
         int32_t sel_count = std::min(static_cast<int32_t>(sp_pick_count->value()), rows - sel_first);
 
-        auto* tdlg = new QDialog(dlg);
-        tdlg->setWindowTitle(is_tm
+        // A result tab of their own, so every plot tool works on the curves.
+        const QString title = is_tm
             ? QString("Match curves — %1 of %2 traces × %3 lags").arg(sel_count).arg(rows).arg(cols)
-            : QString("Correlation traces — %1 of %2 rows × %3 samples").arg(sel_count).arg(rows).arg(cols));
-        tdlg->setAttribute(Qt::WA_DeleteOnClose);
-        auto* tvl = new QVBoxLayout(tdlg);
-        auto* pw  = new PlotWidget(tdlg);
-        if (is_tm)
-            pw->setAxisLabels("Lag (samples)", "NCC");
-        tvl->addWidget(pw);
-
+            : QString("Correlation traces — %1 of %2 rows × %3 samples").arg(sel_count).arg(rows).arg(cols);
         const float* mat = result_ptr->matrix.data();
-        for (int32_t i = sel_first; i < sel_first + sel_count; i++) {
-            auto trace = std::make_shared<std::vector<float>>(
-                mat + static_cast<ptrdiff_t>(i) * cols,
-                mat + static_cast<ptrdiff_t>(i) * cols + cols);
-            pw->addTrace(std::move(trace),
-                         themeTraceColor(i - sel_first),
-                         is_tm ? QString("Trace %1").arg(tmRowTrace(*result_ptr, i))
-                               : QString("C[%1,:]").arg(i));
-        }
+        auto rowOf = [&](int32_t i) {
+            return std::vector<float>(mat + static_cast<ptrdiff_t>(i) * cols,
+                                      mat + static_cast<ptrdiff_t>(i) * cols + cols);
+        };
+        auto labelOf = [&](int32_t i) {
+            return is_tm ? QString("Trace %1").arg(tmRowTrace(*result_ptr, i)) : QString("C[%1,:]").arg(i);
+        };
+        PlotWidget* pw = wsp->addResultTab(rowOf(sel_first), title, themeTraceColor(0), labelOf(sel_first));
+        for (int32_t i = sel_first + 1; i < sel_first + sel_count; i++)
+            pw->addTrace(std::make_shared<std::vector<float>>(rowOf(i)), themeTraceColor(i - sel_first), labelOf(i));
+        pw->setAxisLabels(is_tm ? "Lag (samples)" : "Sample", is_tm ? "NCC" : "Correlation");
         pw->resetView();
-        tdlg->resize(1100, 500);
-        tdlg->show();
     });
 
     // ── Export correlation traces as TRS ─────────────────────────────────
@@ -736,12 +729,14 @@ void runXCorr(Workspace& ws) {
         QObject::connect(sp_peak_thr,   QOverload<double>::of(&QDoubleSpinBox::valueChanged), dlg, [=](double) { updatePeaks(); });
         QObject::connect(chk_peak_show, &QCheckBox::toggled,                            dlg, [=](bool)   { updatePeaks(); });
 
-        // Clear this window's markers when it is closed, but only if it was
-        // the one showing them — avoids stomping on another still-open result
-        // window. finished, not destroyed: destroyed also fires while the
-        // main window is being torn down, when no plot is safe to touch.
-        QObject::connect(dlg, &QDialog::finished, dlg, [chk_peak_show, marked_plot](int) {
-            if (marked_plot && chk_peak_show->isChecked()) marked_plot->clearMatchMarkers();
+        // Clear this result's markers when its tab is closed, but only if it
+        // was the one showing them (another result may be showing its own).
+        // The checkbox is gone by then, so its state is kept here; the plot
+        // is a QPointer, null if it went first (the main window closing).
+        auto showing = std::make_shared<bool>(chk_peak_show->isChecked());
+        QObject::connect(chk_peak_show, &QCheckBox::toggled, [showing](bool on) { *showing = on; });
+        QObject::connect(dlg, &QObject::destroyed, [showing, marked_plot]() {
+            if (marked_plot && *showing) marked_plot->clearMatchMarkers();
         });
 
         pl->addWidget(new QLabel("Trace:"));
@@ -861,6 +856,7 @@ const RegisterAnalysis reg([] {
     AnalysisInfo a;
     a.id        = "xcorr";
     a.menu_text = "&Cross-Correlation…";
+    a.tooltip   = "Sample × sample correlation matrices across traces, or a template matched along every trace.";
     a.order     = 190;
     a.run       = runXCorr;
     return a;

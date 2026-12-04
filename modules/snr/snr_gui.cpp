@@ -303,6 +303,7 @@ const RegisterAnalysis reg_snr([] {
     AnalysisInfo a;
     a.id        = "snr";
     a.menu_text = "&SNR…";
+    a.tooltip   = "Signal-to-noise ratio per sample, with classes from a label (byte value, Hamming weight, AES S-box out).";
     a.order     = 100;
     a.run       = runSnr;
     return a;
@@ -312,6 +313,7 @@ const RegisterAnalysis reg_static_snr([] {
     AnalysisInfo a;
     a.id        = "static_snr";
     a.menu_text = "Static SN&R |μ/σ|…";
+    a.tooltip   = "|mean / standard deviation| per sample: where the traces are stable, without labels.";
     a.order     = 110;
     a.run       = runStaticSnr;
     return a;

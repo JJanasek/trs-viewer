@@ -1362,6 +1362,7 @@ const RegisterAnalysis reg([] {
     AnalysisInfo a;
     a.id        = "ttest";
     a.menu_text = "Welch &t-test (TVLA)…";
+    a.tooltip   = "Fixed-vs-random Welch t-test per sample (TVLA), first or higher order, bivariate, or on every bit of a label.";
     a.order     = 10;
     a.run       = [](Workspace& ws) { showTTestDialog(ws, nullptr); };
     return a;

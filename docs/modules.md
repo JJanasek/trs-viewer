@@ -16,6 +16,34 @@ A module can add:
 |---|---|---|
 | `*_gui.cpp`, `*_gui.h` | `trs-viewer` only | Qt Widgets, the GUI headers in `inc/` |
 | any other `.cpp`, `.h` | `trs-viewer`, `trs-cli`, tests | the core only (no widgets) |
+| `tests/test_*.cpp` | one test executable each | GoogleTest, the module's core, `tests/support/trs_test.h` |
+
+## Checklist for a new module
+
+1. **A folder** `modules/<name>/`. Nothing outside it changes: the build finds
+   its sources and its tests.
+2. **The computation in a core file** (not `*_gui`): a plain function that
+   takes the file, the pipeline, the range and a `progress` callback and
+   fills a result struct (`computeSpectralLeakageCore` in
+   `modules/spectral_leakage/` is the pattern). No widgets, no `Workspace`:
+   that is what makes it testable, and usable from `trs-cli`.
+3. **The GUI in a `*_gui.cpp`**: the dialog, the job (`Workspace::submitJob`)
+   and the result. Keep decisions (ranges, memory estimates, warnings) in
+   the core file and only ask and show here.
+4. **Results go in tabs**, never in a window of their own:
+   `Workspace::addResultTab` for curves (every plot tool, figure export and
+   Tile Tabs work on them), `Workspace::addResultView` (or `showResultView()`,
+   `inc/result_view.h`) for anything else: a matrix (`showMatrixWindow`), a
+   table, a ranking. Dialogs are for asking.
+5. **Register** it: `RegisterTransform`, `RegisterAnalysis`,
+   `RegisterChainStep` or `RegisterFileFormat`, from a file-level static.
+6. **Tests in `modules/<name>/tests/test_<what>.cpp`**: the core function on
+   a small synthetic set (`trs_test::TraceSet`), its edge cases (empty range,
+   one trace, discarded shifts, a pipeline that changes the length). The
+   contract tests cover the registration itself.
+7. **A GUI soak scenario** for an analysis (`tests/gui_soak.cpp`), so the whole
+   path from the menu to the result tab runs under the memory tools.
+8. **Docs**: a page in `docs/features/`.
 
 ## A pipeline stage in one file
 
@@ -233,10 +261,10 @@ and control rows of a heatmap window).
 
 The analyses already built this way are the reference: `modules/snr/`
 (simplest), `modules/average/` (uses the alignment, several result tabs),
-`modules/spectral_leakage/` (its own core files, a heatmap window) and
+`modules/spectral_leakage/` (its own core files, a heatmap result view) and
 `modules/fft/` (a dialog that stays open, tools on the result's toolbar,
 adding a pipeline stage). `modules/xcorr/` is the largest: a dialog that
-stays open while a range is drawn on the plot, and its own result window.
+stays open while a range is drawn on the plot, and a matrix result view.
 `modules/cpa/` runs Python on the GUI thread and then a background job.
 `modules/align/` changes the tab (it stores an alignment).
 `modules/patterns/` edits a tab's state in place (its pattern list), with
@@ -412,17 +440,37 @@ files, processing, the analyses). It must not include GUI headers.
 
 ## Testing
 
-For an analysis, test the computation in the core as `SnrRun` in
-`tests/test_snr.cpp` does, and add a scenario to `tests/gui_soak.cpp` that
-runs it by id (`scenarioSnr`).
+A module's tests live in the module: every `modules/<name>/tests/test_*.cpp`
+is built as its own test executable, linked with the core of every module
+and with the module's folder on the include path. No CMake line is needed.
+`modules/clip/tests/test_clip.cpp` (a stage) and
+`modules/spectral_leakage/tests/test_spectral_leakage.cpp` (an analysis core)
+are the examples.
 
+`tests/support/trs_test.h` has what most tests need: `TraceSet`, a set of
+traces in memory with data bytes that opens as a `TrsFile`; `noProgress`;
+`rowOf`.
 
-`tests/test_transform_registry.cpp` checks every registered entry (unique id,
-complete, builds from its defaults) and so covers a new module automatically.
-Add tests for the stage's own arithmetic next to it, as `ClipModule` does:
+Two tests cover every registered entry, so a new module is checked the
+moment it registers:
+
+- `tests/test_module_contract.cpp`: every transform returns exactly
+  `transformedCount()` samples, repeats its output after `reset()` and as a
+  `clone()`, and gives the same output fed in pieces as in one call (unless
+  it says `requiresWholeTrace()`); every file format can open or write, by
+  extensions of its own; no registry refused an entry at startup.
+- `tests/test_transform_registry.cpp`: every stage's entry is complete and
+  builds from its defaults.
+
+For an analysis, also add a scenario to `tests/gui_soak.cpp` that runs it by
+id (`scenarioSnr`); `drv.onDialog()` answers its dialog and `drv.onView()`
+finds its result view in a tab.
 
 ```bash
 cmake -B build-tests -DBUILD_TESTS=ON
-cmake --build build-tests -j$(nproc)
-cd build-tests && ctest -R 'TransformRegistry|ClipModule' --output-on-failure
+cmake --build build-tests -j2
+cd build-tests && ctest -R 'ModuleContract|ClipModule' --output-on-failure
 ```
+
+Coverage: configure with `-DTRS_COVERAGE=ON` and run `tools/coverage.sh`
+(it runs the tests and writes an HTML report with `gcovr`).

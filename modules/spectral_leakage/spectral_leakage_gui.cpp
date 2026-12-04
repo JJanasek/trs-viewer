@@ -10,6 +10,7 @@
 #include "heatmap_window.h"
 #include "movable_dialog.h"
 #include "plot_widget.h"
+#include "result_view.h"
 #include "theme.h"
 
 #include <QCheckBox>
@@ -236,11 +237,7 @@ void runSpectralLeakage(Workspace& ws) {
             const int32_t nw = out->n_windows, nb = out->n_bins;
             auto plane = std::make_shared<std::vector<float>>(out->t_plane);
             QObject::connect(btn_map, &QPushButton::clicked, pw, [win, plane, nw, nb, wlen]() {
-                auto* dlg = new QDialog(win);
-                dlg->setAttribute(Qt::WA_DeleteOnClose);
-                dlg->setWindowTitle(QString("Leakage t-plane — %1 windows × %2 bins")
-                                        .arg(nw).arg(nb));
-                dlg->resize(1100, 620);
+                auto* dlg = new QWidget;   // a result tab (result_view.h)
                 auto* hm = new HeatmapWidget(dlg);
                 hm->setMatrix(*plane, nw, nb);
                 hm->setAbsValue(true);        // sign is not informative here
@@ -257,7 +254,8 @@ void runSpectralLeakage(Workspace& ws) {
                 layoutHeatmapWindow(dlg, hm, {bar}, bar_l, {
                     panelSection("Annotate", makeHeatmapAnnotateRow(hm, nw, nb, dlg)),
                 });
-                dlg->show();
+                showResultView(win, dlg, QString("Leakage t-plane — %1 windows × %2 bins").arg(nw).arg(nb),
+                               QSize(1100, 620));
             });
             // In the plot's corner: this result has no toolbar of its own.
             btn_map->setParent(pw);

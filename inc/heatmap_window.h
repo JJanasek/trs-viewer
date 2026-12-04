@@ -44,7 +44,7 @@ QWidget* makeHeatmapColourSection(QComboBox* scheme, QDoubleSpinBox* vmin,
 QToolButton* makeMenuButton(const QString& text, QWidget* parent,
                             const std::vector<std::pair<QString, QPushButton*>>& items);
 
-void layoutHeatmapWindow(QDialog* dlg, HeatmapWidget* heatmap,
+void layoutHeatmapWindow(QWidget* dlg, HeatmapWidget* heatmap,
                                 const std::vector<QWidget*>& top_rows,
                                 QBoxLayout* toolbar_l,
                                 const std::vector<QWidget*>& sections);
@@ -66,7 +66,7 @@ QWidget* makeHeatmapAnnotateRow(HeatmapWidget* heatmap,
 QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
                                   QWidget* dlg);
 
-// A matrix in the heatmap window (colour, tone, navigate, annotate panel,
+// A matrix in a result tab (result_view.h) with the heatmap panel (colour, tone, navigate, annotate,
 // PNG / .npy export). Used by Load heatmap NPY, the bivariate t-test and
 // cross-correlation.
 struct MatrixWindowOptions {
@@ -86,7 +86,7 @@ struct MatrixWindowOptions {
         std::vector<QWidget*> buttons;
         std::vector<std::pair<QString, QPushButton*>> exports;
     };
-    std::function<void(QDialog* dlg, HeatmapWidget* heatmap, Extras& extras)> extend;
+    std::function<void(QWidget* view, HeatmapWidget* heatmap, Extras& extras)> extend;
 };
 void showMatrixWindow(QWidget* parent, std::shared_ptr<const std::vector<float>> data, int32_t rows,
                       int32_t cols, const MatrixWindowOptions& opt);

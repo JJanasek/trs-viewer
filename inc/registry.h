@@ -8,6 +8,7 @@
 // Registry<Info> and add their own checks in add().
 
 #include <QString>
+#include <QStringList>
 
 #include <algorithm>
 #include <cstdio>
@@ -20,6 +21,10 @@ public:
 
     // In registration order.
     const std::vector<Info>& all() const { return infos_; }
+
+    // "id: why" of every entry refused since startup (also on stderr): the
+    // contract test fails on any, so a module that doesn't register is seen.
+    const QStringList& refused() const { return refused_; }
 
     const Info* find(const QString& id) const {
         for (const Info& i : infos_)
@@ -46,6 +51,7 @@ protected:
         if (!problem) problem = info.id.isEmpty() ? "no id" : find(info.id) ? "id already taken" : nullptr;
         if (problem) {
             std::fprintf(stderr, "%s registry: \"%s\" not registered (%s)\n", what, qPrintable(info.id), problem);
+            refused_ << QString("%1: %2").arg(info.id, QString::fromUtf8(problem));
             return false;
         }
         infos_.push_back(std::move(info));
@@ -53,6 +59,7 @@ protected:
     }
 
     std::vector<Info> infos_;
+    QStringList refused_;
 };
 
 // Adds an entry to registry R from a file-level static.

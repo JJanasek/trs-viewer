@@ -1015,6 +1015,7 @@ const RegisterAnalysis reg([] {
     AnalysisInfo a;
     a.id        = "fft";
     a.menu_text = "&FFT Spectrum…";
+    a.tooltip   = "The spectrum of a trace, of every trace averaged, or of the mean trace; finds spectral lines to remove.";
     a.order     = 200;
     a.run       = runFft;
     return a;

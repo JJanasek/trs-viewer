@@ -1,4 +1,5 @@
 #include "heatmap_window.h"
+#include "result_view.h"
 #include "movable_dialog.h"
 #include "crash_handler.h"
 #include "spectral.h"
@@ -136,7 +137,7 @@ QToolButton* makeMenuButton(const QString& text, QWidget* parent,
     return tb;
 }
 
-void layoutHeatmapWindow(QDialog* dlg, HeatmapWidget* heatmap,
+void layoutHeatmapWindow(QWidget* dlg, HeatmapWidget* heatmap,
                                 const std::vector<QWidget*>& top_rows,
                                 QBoxLayout* toolbar_l,
                                 const std::vector<QWidget*>& sections)
@@ -544,10 +545,7 @@ void showMatrixWindow(QWidget* parent, std::shared_ptr<const std::vector<float>>
 {
     const std::vector<float>& data = *data_ptr;
     const auto pick_save = opt.pick_save ? opt.pick_save : movableSaveFileName;
-    auto* dlg = new QDialog(parent);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(opt.title);
-    dlg->resize(820, 760);
+    auto* dlg = new QWidget;   // the result's view: a tab (result_view.h)
 
     auto* heatmap = new HeatmapWidget(dlg);
     heatmap->setMatrix(data, rows, cols);
@@ -691,5 +689,5 @@ void showMatrixWindow(QWidget* parent, std::shared_ptr<const std::vector<float>>
         panelSection("Navigate", makeHeatmapNavRow(heatmap, rows, cols, dlg)),
         panelSection("Annotate", makeHeatmapAnnotateRow(heatmap, rows, cols, dlg)),
     });
-    dlg->show();
+    showResultView(parent, dlg, opt.title, QSize(820, 760));
 }

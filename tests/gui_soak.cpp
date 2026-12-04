@@ -98,6 +98,7 @@ class Driver {
 public:
     using Step    = std::function<bool()>;          // true = done
     using Handler = std::function<bool(QDialog*)>;  // true = done with this dialog
+    using ViewHandler = std::function<bool(QWidget*)>;   // a result view in a tab
 
     void step(Step s) { steps_.push_back(std::move(s)); }
     void then(std::function<void()> f) { step([f]() { f(); return true; }); }
@@ -105,7 +106,11 @@ public:
     // with `title` goes to h (registered when the steps get here, so
     // dialogsAnswered() only counts dialogs the current steps expect).
     void onDialog(const QString& title, Handler h) {
-        then([this, title, h]() { handlers_.push_back({title, h}); });
+        then([this, title, h]() { handlers_.push_back({title, h, {}}); });
+    }
+    // The same for a result view (result_view.h), shown in a tab of its own.
+    void onView(const QString& title, ViewHandler h) {
+        then([this, title, h]() { handlers_.push_back({title, {}, h}); });
     }
 
     int run(int timeout_ms) {
@@ -133,7 +138,7 @@ public:
     bool dialogsAnswered() const { return handlers_.empty(); }
 
 private:
-    struct Pending { QString title; Handler h; };
+    struct Pending { QString title; Handler h; ViewHandler vh; };
 
     void pump() {
         answerDialogs();
@@ -168,6 +173,17 @@ private:
     }
 
     void answerDialogs() {
+        if (!handlers_.empty() && handlers_.front().vh) {
+            for (QWidget* v : QApplication::allWidgets()) {
+                if (!v->property("trs_result_view").toBool() || !v->isVisible()) continue;
+                if (!v->windowTitle().startsWith(handlers_.front().title)) continue;
+                if (handlers_.front().vh(v)) {
+                    std::fprintf(stderr, "  answered view '%s'\n", qPrintable(v->windowTitle()));
+                    handlers_.pop_front();
+                }
+                return;
+            }
+        }
         for (QWidget* w : QApplication::topLevelWidgets()) {
             auto* d = qobject_cast<QDialog*>(w);
             if (!d || !d->isVisible()) continue;
@@ -441,8 +457,8 @@ struct GuiTestAccess {
             clickLater(run);
             return true;
         });
-        drv.onDialog("CPA  n=", [](QDialog* d) {
-            QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
+        drv.onView("CPA  n=", [this](QWidget* d) {
+            closeView(d);
             return true;
         });
         drv.then([this]() { w.runAnalysis("cpa"); });
@@ -473,11 +489,11 @@ struct GuiTestAccess {
             clickLater(run);
             return true;
         });
-        drv.onDialog("CPA  n=", [this](QDialog* d) {
+        drv.onView("CPA  n=", [this](QWidget* d) {
             const auto plots = d->findChildren<PlotWidget*>();
             if (plots.isEmpty() || plots[0]->traceCount() != 10)
                 drv.fail(QString("expected the 10 strongest curves, got %1 plot(s)").arg(plots.size()));
-            QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
+            closeView(d);
             return true;
         });
         useFileTab();
@@ -528,13 +544,25 @@ struct GuiTestAccess {
     // Waits for a window whose title starts with `prefix` to be shown, then
     // closes it: result windows open some time after their job or dialog ends.
     void closeWindows(const QString& prefix) {
-        drv.step([prefix]() {
+        drv.step([this, prefix]() {
             bool found = false;
             for (QWidget* t : QApplication::topLevelWidgets())
                 if (t->isVisible() && t->windowTitle().startsWith(prefix)) { t->close(); found = true; }
+            for (int i = tabs() - 1; i >= 0; --i) {
+                QWidget* v = w.datasets_[static_cast<size_t>(i)].view;
+                if (v && v->windowTitle().startsWith(prefix)) { w.closeDatasetAt(i); found = true; }
+            }
             return found;
         });
         drv.step([]() { QApplication::processEvents(); return true; });
+    }
+
+    // Closes the tab holding result view v, once the handler that got it returns.
+    void closeView(QWidget* v) {
+        QTimer::singleShot(0, &w, [this, v]() {
+            for (int i = tabs() - 1; i >= 0; --i)
+                if (w.datasets_[static_cast<size_t>(i)].view == v) w.closeDatasetAt(i);
+        });
     }
 
     // The active result tab's curve and where its largest magnitude is.
@@ -632,7 +660,7 @@ struct GuiTestAccess {
         useCaptureTab();
         drv.then([scan_out, scan_csv]() { QFile::remove(scan_out); QFile::remove(scan_csv); });
         drv.onDialog("Welch t-test", [](QDialog* d) { return pickGroup(d, "lam", 0, "every bit") && clickOk(d); });
-        drv.onDialog("T-test on every bit", [this](QDialog* d) {
+        drv.onView("T-test on every bit", [this](QWidget* d) {
             if (!d->windowTitle().contains("lam[3] bit 1")) drv.fail("wrong strongest bit: " + d->windowTitle());
             auto* tbl = d->findChild<QTableWidget*>("bit_scan_table");
             if (!tbl || tbl->rowCount() != 256) { drv.fail("the table doesn't have 256 bits"); return false; }
@@ -653,22 +681,23 @@ struct GuiTestAccess {
             std::memcpy(&at_leak, t.payload.data() + (8u * 3u + 1u) * 2000u * 4u + kLabelLeakAt * 4u, 4);
             if (std::fabs(at_leak) < 10.0f) drv.fail(QString("saved t at the leak: %1").arg(at_leak));
         });
-        drv.onDialog("T-test on every bit", [](QDialog* d) { return clickButton(d, "Save table"); });
+        drv.onView("T-test on every bit", [](QWidget* d) { return clickButton(d, "Save table"); });
         drv.onDialog("Save the table", [=](QDialog* d) { return acceptFile(d, scan_csv); });
         drv.step([this, scan_csv]() { return drv.dialogsAnswered() && QFile::exists(scan_csv); });
         drv.then([this, scan_csv]() {
             QFile f(scan_csv);
             if (!f.open(QIODevice::ReadOnly) || f.readAll().count('\n') != 257) drv.fail("the table has the wrong number of lines");
         });
-        drv.onDialog("T-test on every bit", [](QDialog* d) { return clickButton(d, "Show curve"); });
+        drv.onView("T-test on every bit", [](QWidget* d) { return clickButton(d, "Show curve"); });
         drv.step([this]() {
             if (!drv.dialogsAnswered()) return false;
             // The strongest row is selected: its curve becomes the active tab.
             if (!w.activeDs().display_name.contains("lam[3] bit 1")) return false;
             const int at = peakOfActiveCurve();
             if (at != kLabelLeakAt) drv.fail(QString("the bit's curve peaks at %1").arg(at));
-            for (QWidget* t : QApplication::topLevelWidgets())
-                if (t->windowTitle().startsWith("T-test on every bit")) t->close();
+            for (int i = tabs() - 1; i >= 0; --i)
+                if (w.datasets_[static_cast<size_t>(i)].display_name.startsWith("T-test on every bit"))
+                    w.closeDatasetAt(i);
             return true;
         });
         drv.step([]() { QApplication::processEvents(); return true; });
@@ -735,10 +764,10 @@ struct GuiTestAccess {
             clickLater(run);
             return true;
         });
-        drv.onDialog("CPA  n=", [this](QDialog* d) {
+        drv.onView("CPA  n=", [this](QWidget* d) {
             if (!d->windowTitle().contains("best=h1"))
                 drv.fail("CPA picked the wrong bit: " + d->windowTitle());
-            QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
+            closeView(d);
             return true;
         });
         drv.then([this]() { w.runAnalysis("cpa"); });
@@ -876,7 +905,7 @@ struct GuiTestAccess {
         // ... and on every bit
         useSetTab();
         drv.onDialog("Welch t-test", [](QDialog* d) { return pickGroup(d, "lam", 0, "every bit") && clickOk(d); });
-        drv.onDialog("T-test on every bit", [this](QDialog* d) {
+        drv.onView("T-test on every bit", [this](QWidget* d) {
             if (!d->windowTitle().contains("800 traces") || !d->windowTitle().contains("lam[3] bit 1"))
                 drv.fail("every bit: " + d->windowTitle());
             return true;
@@ -934,10 +963,10 @@ struct GuiTestAccess {
             clickLater(run);
             return true;
         });
-        drv.onDialog("CPA  n=", [this](QDialog* d) {
+        drv.onView("CPA  n=", [this](QWidget* d) {
             if (!d->windowTitle().contains("n=800") || !d->windowTitle().contains("best=h25"))
                 drv.fail("CPA: " + d->windowTitle());
-            QMetaObject::invokeMethod(d, "close", Qt::QueuedConnection);
+            closeView(d);
             return true;
         });
         drv.then([this]() { w.runAnalysis("cpa"); });
@@ -1425,7 +1454,7 @@ struct GuiTestAccess {
                 if (rb->text().startsWith("Template Match")) rb->setChecked(true);
             return clickOk(d);
         });
-        drv.onDialog("Template Match", [](QDialog* d) {
+        drv.onView("Template Match", [](QWidget* d) {
             auto* show = qobject_cast<QCheckBox*>(button(d, "Show on main plot"));
             if (show) show->setChecked(true);
             return true;

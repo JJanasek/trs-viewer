@@ -20,10 +20,20 @@ else()
     set(TRS_OPT_FLAGS -O2 -march=native)
 endif()
 
+# Line coverage of the tests (tools/coverage.sh):
+#   cmake -B build-cov -DBUILD_TESTS=ON -DTRS_COVERAGE=ON
+option(TRS_COVERAGE "Build with gcov instrumentation for test coverage" OFF)
+if(TRS_COVERAGE)
+    message(STATUS "Coverage instrumentation on")
+    add_compile_options(--coverage -fno-inline)
+    add_link_options(--coverage)
+    set(TRS_OPT_FLAGS -O0)
+endif()
+
 # No build type given: Release, so NDEBUG turns off Eigen's internal asserts
 # (on in every hot matrix loop otherwise). Sanitizer builds keep them, and
 # -DCMAKE_BUILD_TYPE=Debug (the test build) does too.
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES AND NOT TRS_SANITIZE)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES AND NOT TRS_SANITIZE AND NOT TRS_COVERAGE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
     message(STATUS "No CMAKE_BUILD_TYPE given: Release")
 endif()
@@ -125,6 +135,8 @@ set(SOURCES
     inc/freq_entry.h
     src/heatmap_window.cpp
     inc/heatmap_window.h
+    src/result_view.cpp
+    inc/result_view.h
     inc/workspace.h
     src/analysis_registry.cpp
     inc/analysis_registry.h
@@ -212,6 +224,8 @@ target_compile_options(trs-core PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
 # Everything else is core: no widgets, linked into trs-cli too.
 file(GLOB_RECURSE TRS_MODULE_SOURCES CONFIGURE_DEPENDS
      ${CMAKE_SOURCE_DIR}/modules/*.cpp ${CMAKE_SOURCE_DIR}/modules/*.h)
+# A module's own tests (modules/<m>/tests/) are built by tests/CMakeLists.txt.
+list(FILTER TRS_MODULE_SOURCES EXCLUDE REGEX "/modules/[^/]+/tests/")
 set(TRS_MODULE_GUI_SOURCES ${TRS_MODULE_SOURCES})
 list(FILTER TRS_MODULE_GUI_SOURCES INCLUDE REGEX "_gui\\.(cpp|h)$")
 list(FILTER TRS_MODULE_SOURCES EXCLUDE REGEX "_gui\\.(cpp|h)$")
