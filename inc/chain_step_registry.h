@@ -23,6 +23,7 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 #include <functional>
 #include <vector>
@@ -74,3 +75,13 @@ ChainStep makeModuleStep(const QString& id, const QJsonObject& params);
 // The line the Chain Editor shows for a step: ChainStep::summary(), or for a
 // module's step what its registry entry says.
 QString chainStepLabel(const ChainStep& step);
+
+// Why this build cannot run `step`: its transform or its module's step is not
+// in the registries (a chain saved by a build with other modules). Empty when
+// it can.
+QString chainStepUnavailable(const ChainStep& step);
+
+// One line for every step of `steps` this build cannot run, "Step 2 (label):
+// reason". A chain is checked with this before its first step runs, so it is
+// not left half applied at such a step.
+QStringList unavailableChainSteps(const std::vector<ChainStep>& steps);

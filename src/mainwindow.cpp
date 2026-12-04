@@ -5469,7 +5469,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
     switch (step.kind) {
     case ChainStep::Kind::AddTransform: {
         auto tx = buildTransformFromStep(step);
-        if (!tx) { err = "Unknown transform type in step."; return false; }
+        if (!tx) { err = chainStepUnavailable(step); return false; }
         // Same tail as onAddTransform(), minus the interactive createTransform() call.
         saveSnapshot();
         activeDs().pipeline.push_back(tx);
@@ -5716,10 +5716,7 @@ bool MainWindow::runChainStep(const ChainStep& step, QWidget* msg_parent, QStrin
 
     case ChainStep::Kind::Module: {
         const ChainStepInfo* info = ChainStepRegistry::instance().find(step.module_kind);
-        if (!info) {
-            err = QString("This build has no step \"%1\" (a module that is not built in).").arg(step.module_kind);
-            return false;
-        }
+        if (!info) { err = chainStepUnavailable(step); return false; }
         // A step may leave one of its result tabs active: back to the traces
         // for the steps after it.
         const std::shared_ptr<TrsFile> file = activeDs().file;
@@ -5762,7 +5759,16 @@ void MainWindow::onChainEditor() {
     auto refreshList = [=]() {
         if (!list_guard) return;
         list_guard->clear();
-        for (const auto& s : *steps) list_guard->addItem(chainStepLabel(s));
+        for (const auto& s : *steps) {
+            auto* item = new QListWidgetItem(chainStepLabel(s), list_guard);
+            // A step of a module this build doesn't have: kept, so the chain
+            // still saves as it was loaded, but Run refuses the chain.
+            if (const QString why = chainStepUnavailable(s); !why.isEmpty()) {
+                item->setText(item->text() + "  (not available)");
+                item->setForeground(currentTheme().danger);
+                item->setToolTip(why);
+            }
+        }
     };
 
     // ── Add Transform sub-dialog: reuses combo_transform_'s item list and
@@ -6094,6 +6100,15 @@ void MainWindow::onChainEditor() {
         if (steps->empty()) return;
         if (!hasActiveDs() || activeDs().is_result) {
             QMessageBox::information(dlg, "Chain Editor", "No file loaded.");
+            return;
+        }
+        // Every step must be one this build can run before the first one
+        // changes anything: stopping halfway at a missing module would leave
+        // the steps before it applied, and a second Run would apply them again.
+        if (const QStringList missing = unavailableChainSteps(*steps); !missing.isEmpty()) {
+            QMessageBox::critical(dlg, "Chain not run",
+                "This build cannot run every step of the chain, so none was run:\n\n"
+                    + missing.join("\n"));
             return;
         }
         int n = static_cast<int>(steps->size());

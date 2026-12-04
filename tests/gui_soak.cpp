@@ -1282,6 +1282,16 @@ struct GuiTestAccess {
                 drv.fail("the trace tab is not active again after the step");
             if (w.runChainStep(makeModuleStep("no_such_step", {}), &w, err) || !err.contains("no_such_step"))
                 drv.fail("a step of an unknown module did not fail with its id: " + err);
+            // A chain is checked whole before its first step runs: the steps
+            // this build cannot run are named, the others are not.
+            const QStringList missing = unavailableChainSteps({
+                step, makeModuleStep("no_such_step", {}), makeTransformStep("abs", {}),
+                makeTransformStep("no_such_transform", {})});
+            if (missing.size() != 2 || !missing[0].startsWith("Step 2 ") || !missing[0].contains("no_such_step")
+                || !missing[1].startsWith("Step 4 ") || !missing[1].contains("no_such_transform"))
+                drv.fail("the chain's unavailable steps are not steps 2 and 4: " + missing.join(" | "));
+            if (!chainStepUnavailable(step).isEmpty())
+                drv.fail("an available step is reported as unavailable");
         });
     }
 

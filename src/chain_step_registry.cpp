@@ -51,3 +51,30 @@ QString chainStepLabel(const ChainStep& step) {
     if (text.endsWith(QChar(0x2026))) text.chop(1);
     return text;
 }
+
+QString chainStepUnavailable(const ChainStep& step) {
+    switch (step.kind) {
+    case ChainStep::Kind::AddTransform:
+        if (!buildTransformFromStep(step))
+            return step.transform_id.isEmpty()
+                ? QString("The step names no transform.")
+                : QString("This build has no transform \"%1\" (a module that is not built in).")
+                      .arg(step.transform_id);
+        return {};
+    case ChainStep::Kind::Module:
+        if (!ChainStepRegistry::instance().find(step.module_kind))
+            return QString("This build has no step \"%1\" (a module that is not built in).")
+                .arg(step.module_kind);
+        return {};
+    default:
+        return {};
+    }
+}
+
+QStringList unavailableChainSteps(const std::vector<ChainStep>& steps) {
+    QStringList out;
+    for (size_t i = 0; i < steps.size(); i++)
+        if (const QString why = chainStepUnavailable(steps[i]); !why.isEmpty())
+            out += QString("Step %1 (%2): %3").arg(i + 1).arg(chainStepLabel(steps[i]), why);
+    return out;
+}
