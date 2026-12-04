@@ -220,8 +220,37 @@ TEST(FileFormat, CsvLargerThanFreeMemoryIsRefused) {
     qputenv("TRS_MEMORY_AVAILABLE_MB", "64");
     err.clear();
     ASSERT_TRUE(openTraceFile(f, path.toStdString(), err)) << err;
-    qunsetenv("TRS_MEMORY_AVAILABLE_MB");
     EXPECT_EQ(f.header().num_traces, 600);
     EXPECT_EQ(f.header().num_samples, 1000);
     EXPECT_EQ(row(f, 599), std::vector<float>(1000, 1.0f));
+
+    // One row that is too wide is refused as well, before it is held whole.
+    const QString wide = dir.filePath("wide.csv");
+    {
+        QFile out(wide);
+        ASSERT_TRUE(out.open(QIODevice::WriteOnly));
+        QByteArray line("1");
+        for (int i = 1; i < 600000; i++) line += ",1";
+        out.write(line + "\n" + line + "\n");
+    }
+    qputenv("TRS_MEMORY_AVAILABLE_MB", "1");
+    TrsFile w;
+    err.clear();
+    EXPECT_FALSE(openTraceFile(w, wide.toStdString(), err));
+    EXPECT_NE(err.find("more memory than is free"), std::string::npos) << err;
+
+    // A short first row makes the guess for the whole file too large; a set
+    // that fits (100 001 samples, 0.4 MB) is still read.
+    const QString uneven = dir.filePath("uneven.csv");
+    {
+        QFile out(uneven);
+        ASSERT_TRUE(out.open(QIODevice::WriteOnly));
+        out.write("0\n");
+        for (int t = 0; t < 100000; t++) out.write("0.123456789\n");
+    }
+    TrsFile u;
+    err.clear();
+    EXPECT_TRUE(openTraceFile(u, uneven.toStdString(), err)) << err;
+    EXPECT_EQ(u.header().num_traces, 100001);
+    qunsetenv("TRS_MEMORY_AVAILABLE_MB");
 }

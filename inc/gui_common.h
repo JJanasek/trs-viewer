@@ -296,11 +296,11 @@ inline int64_t memoryAvailableBytes() {
         return static_cast<int64_t>(mb) << 20;
     QFile f("/proc/meminfo");
     if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
-    while (!f.atEnd()) {
-        const QByteArray line = f.readLine();
+    // Not "until atEnd()": a /proc file reports size 0, so it is at its end
+    // before anything is read.
+    for (QByteArray line = f.readLine(); !line.isEmpty(); line = f.readLine())
         if (line.startsWith("MemAvailable:"))
             return line.mid(13).trimmed().split(' ').value(0).toLongLong() * 1024;
-    }
     return 0;
 }
 

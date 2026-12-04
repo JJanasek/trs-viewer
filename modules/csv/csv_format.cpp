@@ -16,6 +16,7 @@
 #include <QTextStream>
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <new>
 #include <vector>
@@ -29,30 +30,45 @@ int64_t memoryFree() {
         return static_cast<int64_t>(mb) << 20;
     QFile f("/proc/meminfo");
     if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
-    while (!f.atEnd()) {
-        const QByteArray line = f.readLine();
+    // Not "until atEnd()": a /proc file reports size 0, so it is at its end
+    // before anything is read.
+    for (QByteArray line = f.readLine(); !line.isEmpty(); line = f.readLine())
         if (line.startsWith("MemAvailable:"))
             return line.mid(13).trimmed().split(' ').value(0).toLongLong() * 1024;
-    }
     return 0;
 }
 
-// Makes room in `samples` for `more` values. The first time, for the whole
-// file as its first row predicts it (rows_left more rows like this one), so
-// the vector is not grown by doubling; later only if that fell short. False
-// if the room needed is more than the memory that is free.
-bool reserveSamples(std::vector<float>& samples, int64_t more, int64_t rows_left) {
-    const size_t need = samples.size() + static_cast<size_t>(more);
+// Makes room in `samples` for `more` values, growing by half when it has to.
+// False if what is needed is more than the memory that is free. (Growing
+// keeps the old block until the values are moved over, so the new block is
+// what has to fit.)
+bool reserveSamples(std::vector<float>& samples, size_t more) {
+    const size_t need = samples.size() + more;
     if (need <= samples.capacity()) return true;
-    const size_t want = samples.capacity() == 0
-        ? need + static_cast<size_t>(more) * static_cast<size_t>(std::max<int64_t>(rows_left, 0))
-        : std::max(need, samples.capacity() + samples.capacity() / 2);
-    // Growing keeps the old block until the values are moved over.
-    const int64_t extra = static_cast<int64_t>(want * sizeof(float));
-    if (const int64_t free_now = memoryFree(); free_now > 0 && extra > free_now) return false;
+    const int64_t free_now = memoryFree();
+    const size_t room = free_now > 0 ? static_cast<size_t>(free_now) / sizeof(float)
+                                     : std::numeric_limits<size_t>::max();
+    if (need > room) return false;
+    size_t want = std::max(need, samples.capacity() + samples.capacity() / 2);
+    if (want > room) want = need + (room - need) / 2;   // close to the limit: smaller steps
     samples.reserve(want);
     return true;
 }
+
+// Room for `rows_left` more rows of `n` values, if that fits: a guess from
+// the first row, so nothing is refused because of it.
+void reserveAhead(std::vector<float>& samples, int64_t n, int64_t rows_left) {
+    if (rows_left <= 0) return;
+    const size_t want = samples.size() + static_cast<size_t>(n) * static_cast<size_t>(rows_left);
+    if (want <= samples.capacity()) return;
+    const int64_t free_now = memoryFree();
+    if (free_now > 0 && want > static_cast<size_t>(free_now) / sizeof(float)) return;
+    samples.reserve(want);
+}
+
+inline bool isBlank(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+const char kNoMemory[] = ": the traces need more memory than is free (a CSV is read whole into memory)";
 
 bool parseCsv(QFile& in, const std::string& path, std::vector<float>& samples,
               int32_t& n_traces, int64_t& n_samples, std::string& err);
@@ -75,51 +91,84 @@ bool openCsv(TrsFile& f, const std::string& path, std::string& err) {
     return f.openFromArray(std::move(samples), n_traces, static_cast<int32_t>(n_samples), path);
 }
 
+// The values of a line go straight into `samples`, each after a check that
+// there is room for it, and the line is scanned in place: nothing is built
+// per row whose size the file decides, except the line itself, which is
+// bounded below.
 bool parseCsv(QFile& in, const std::string& path, std::vector<float>& samples,
               int32_t& n_traces, int64_t& n_samples, std::string& err) {
     int line_no = 0;
-    std::vector<float> row;   // the values of one line
+    qint64 max_line = 0;   // 0: no limit (free memory unknown)
     bool seen_row = false;
     while (!in.atEnd()) {
-        const QByteArray line = in.readLine().trimmed();
+        // A line is held whole while it is scanned: at most half of what is
+        // free (the values of a line take less room than its text).
+        // Asked again now and then, not for every line of a long file.
+        if (line_no % 1024 == 0) {
+            const int64_t free_now = memoryFree();
+            max_line = free_now > 0 ? std::max<int64_t>(free_now / 2, 4096) : 0;
+        }
+        const QByteArray raw = in.readLine(max_line);
         line_no++;
-        if (line.isEmpty() || line.startsWith('#')) continue;
+        if (!raw.endsWith('\n') && !in.atEnd()) {   // cut short at max_line
+            err = path + ": line " + std::to_string(line_no) + kNoMemory;
+            return false;
+        }
+        const char* p = raw.constData();
+        const char* end = p + raw.size();
+        while (p < end && isBlank(*p)) p++;
+        while (end > p && isBlank(end[-1])) end--;
+        if (p == end || *p == '#') continue;
         const bool first_row = !seen_row;   // only the first row may be a header
         seen_row = true;
+
         // Commas and semicolons separate fields, so an empty field between
         // them is an error (it would shift every sample after it); runs of
         // spaces or tabs are one separator. A trailing comma is allowed.
-        const QList<QByteArray> fields = QByteArray(line).replace(';', ',').split(',');
-        QList<QByteArray> parts;
-        for (int fi = 0; fi < fields.size(); fi++) {
-            const QList<QByteArray> words = fields[fi].simplified().split(' ');
-            if (fields[fi].simplified().isEmpty()) {
-                if (fields.size() > 1 && fi < fields.size() - 1) {
-                    err = path + ": line " + std::to_string(line_no) + ": field "
-                        + std::to_string(fi + 1) + " is empty";
+        const size_t row_start = samples.size();
+        int64_t n = 0;
+        bool header = false;
+        for (int field = 1;; field++) {
+            const char* fe = p;
+            while (fe < end && *fe != ',' && *fe != ';') fe++;
+            bool any = false;
+            for (const char* q = p; q < fe;) {
+                while (q < fe && isBlank(*q)) q++;
+                const char* w = q;
+                while (q < fe && !isBlank(*q)) q++;
+                if (w == q) break;
+                any = true;
+                if (header) continue;
+                bool ok = false;
+                const float v = QByteArray::fromRawData(w, static_cast<int>(q - w)).toFloat(&ok);
+                if (!ok) {
+                    // A first row of words is a header: skip it.
+                    if (first_row && n == 0) { header = true; continue; }
+                    err = path + ": line " + std::to_string(line_no) + ": not a number: "
+                        + std::string(w, static_cast<size_t>(std::min<ptrdiff_t>(q - w, 40)));
                     return false;
                 }
-                continue;
+                // A row longer than the ones before it is only counted.
+                if (n_samples < 0 || n < n_samples) {
+                    if (!reserveSamples(samples, 1)) {
+                        err = path + ": line " + std::to_string(line_no) + kNoMemory;
+                        return false;
+                    }
+                    samples.push_back(v);
+                }
+                n++;
             }
-            parts += words;
-        }
-        int64_t n = 0;
-        row.clear();
-        for (const QByteArray& w : parts) {
-            bool ok = false;
-            const float v = w.toFloat(&ok);
-            if (!ok) {
-                // A first row of words is a header: skip it.
-                if (first_row && n == 0) { n = -1; break; }
-                err = path + ": line " + std::to_string(line_no) + ": not a number: " + w.toStdString();
+            if (!any && fe < end) {
+                err = path + ": line " + std::to_string(line_no) + ": field "
+                    + std::to_string(field) + " is empty";
                 return false;
             }
-            row.push_back(v);
-            n++;
+            if (fe == end) break;
+            p = fe + 1;
         }
-        if (n < 0) continue;
-        if (n == 0) continue;
-        if (n_samples < 0) n_samples = n;
+        if (header || n == 0) { samples.resize(row_start); continue; }
+        const bool first_numbers = n_samples < 0;
+        if (first_numbers) n_samples = n;
         if (n != n_samples) {
             err = path + ": line " + std::to_string(line_no) + " has " + std::to_string(n)
                 + " values, the rows before it " + std::to_string(n_samples);
@@ -130,15 +179,10 @@ bool parseCsv(QFile& in, const std::string& path, std::vector<float>& samples,
             err = path + ": line " + std::to_string(line_no) + ": too many values for one trace set";
             return false;
         }
-        // Room for the row, from the first one on for the rest of the file.
-        const int64_t row_bytes = std::max<int64_t>(line.size() + 1, 1);
-        if (!reserveSamples(samples, n, (in.size() - in.pos()) / row_bytes + 1)) {
-            err = path + ": line " + std::to_string(line_no)
-                + ": the traces need more memory than is free (a CSV is read whole into memory)";
-            return false;
-        }
-        samples.insert(samples.end(), row.begin(), row.end());
         n_traces++;
+        // The rest of the file at once, as this first row predicts it.
+        if (first_numbers)
+            reserveAhead(samples, n, (in.size() - in.pos()) / std::max<qint64>(raw.size(), 1) + 1);
     }
     if (n_traces == 0) {
         err = path + ": no rows of numbers";
