@@ -92,9 +92,7 @@ void runSpectralLeakage(Workspace& ws) {
     RateEntry re = addSampleRateRow(fl, h);
 
     QSpinBox*  sp_tile  = nullptr;
-    QCheckBox* chk_crop = nullptr;
-    QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count,
-                                            &sp_tile, &chk_crop);
+    QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count, &sp_tile);
 
     // The one thing that most often makes this analysis lie. STFT magnitude
     // discards phase, and a time shift is a phase ramp, so misalignment

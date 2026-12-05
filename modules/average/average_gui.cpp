@@ -44,23 +44,12 @@ void runAverage(Workspace& ws) {
     QSpinBox* sp_s_count = range.s_count;
 
     // Alignment: the stored shifts (one tile's, when tiled), as in the t-test.
-    const bool has_alignment = src.alignment.present();
-    const bool ds_tiled = has_alignment && src.alignment.tile_size > 0;
-    const int32_t n_tiles = ds_tiled ? static_cast<int32_t>(h.num_samples / src.alignment.tile_size) : 1;
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    chk_shifts->setEnabled(has_alignment);
-    chk_shifts->setToolTip(has_alignment ? QString("Average the traces as aligned, so a jittered "
-                                                   "feature stays sharp instead of smearing out.")
-                                         : QString("No alignment has been applied yet."));
-    fl->addRow(chk_shifts);
-    QSpinBox* sp_tile = nullptr;
-    if (ds_tiled) {
-        sp_tile = new QSpinBox;
-        sp_tile->setRange(0, std::max(0, n_tiles - 1));
-        sp_tile->setValue(std::clamp(src.alignment.baked_tile, 0, std::max(0, n_tiles - 1)));
-        fl->addRow("Tile:", sp_tile);
-    }
+    AlignmentGroupOptions al_opt;
+    al_opt.purpose = "Average the traces as aligned, so a jittered feature stays sharp instead of smearing out.";
+    al_opt.seed_traces = false;
+    const AlignmentGroup al_group = addAlignmentGroup(fl, src.alignment, h.num_samples, sp_first, sp_count, al_opt);
+    QCheckBox* chk_shifts = al_group.apply;
+    QSpinBox* sp_tile = al_group.tile;
 
     DialogMemory mem("average");
     auto* cmb_mode = mem.bind(new QComboBox, "mode");

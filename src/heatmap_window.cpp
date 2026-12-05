@@ -196,6 +196,17 @@ QWidget* makeAutoClipRow(HeatmapWidget* heatmap,
     return row;
 }
 
+// A spin box over [lo, hi] at `value`; on_change(v) runs on each change
+// after that (the value is set before connecting).
+template <typename F>
+static QDoubleSpinBox* makeSpin(double lo, double hi, int decimals, double step, double value,
+                                QObject* context, F on_change) {
+    auto* sp = new QDoubleSpinBox;
+    sp->setRange(lo, hi); sp->setDecimals(decimals); sp->setSingleStep(step); sp->setValue(value);
+    QObject::connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), context, on_change);
+    return sp;
+}
+
 // Third row of heatmap controls, shared by both heatmap viewers: render-time
 // Contrast/Brightness (see HeatmapWidget::setContrast) and a "Reset colours"
 // button that puts every display control back to how the viewer opened —
@@ -217,16 +228,12 @@ QWidget* makeHeatmapToneRow(HeatmapWidget* heatmap,
     auto* hl  = new QFormLayout(row);
     hl->setContentsMargins(0, 0, 0, 0);
 
-    auto* sp_contrast = new QDoubleSpinBox;
-    sp_contrast->setRange(0.1, 10.0); sp_contrast->setDecimals(2);
-    sp_contrast->setSingleStep(0.1);  sp_contrast->setValue(1.0);
+    auto* sp_contrast = makeSpin(0.1, 10.0, 2, 0.1, 1.0, heatmap,
+                                 [=](double v) { heatmap->setContrast(static_cast<float>(v)); });
     sp_contrast->setToolTip("Stretches the colour mapping about its midpoint. "
                             "1 = as is; >1 pushes values toward the ends of the "
                             "scale, <1 flattens them toward the middle.");
-    QObject::connect(sp_contrast, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                     heatmap, [=](double v) { heatmap->setContrast(static_cast<float>(v)); });
 
-    auto* sp_bright = new QDoubleSpinBox;
     // Range ±10, not ±1. The two controls are coupled: brightness shifts by a
     // fraction of the *stretched* scale, so how far it is useful to push it
     // depends on contrast. Together they map input t to
@@ -243,8 +250,8 @@ QWidget* makeHeatmapToneRow(HeatmapWidget* heatmap,
     // Over-driving is harmless: interpColormap clamps t' to [0,1], so values
     // past the useful bound (|brightness| > 0.5·contrast + 0.5) simply
     // saturate the whole map rather than misbehaving.
-    sp_bright->setRange(-10.0, 10.0); sp_bright->setDecimals(2);
-    sp_bright->setSingleStep(0.05); sp_bright->setValue(0.0);
+    auto* sp_bright = makeSpin(-10.0, 10.0, 2, 0.05, 0.0, heatmap,
+                               [=](double v) { heatmap->setBrightness(static_cast<float>(v)); });
     sp_bright->setToolTip(
         "Shifts the colour mapping, in units of the full range.\n"
         "0 = as is; +0.2 brightens everything by a fifth of the scale.\n\n"
@@ -254,8 +261,6 @@ QWidget* makeHeatmapToneRow(HeatmapWidget* heatmap,
         "negative — e.g. contrast 10 with brightness −4.5 shows only the top "
         "10 % of the range.\n\n"
         "Beyond roughly ±(0.5 × contrast + 0.5) the whole map saturates.");
-    QObject::connect(sp_bright, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                     heatmap, [=](double v) { heatmap->setBrightness(static_cast<float>(v)); });
 
     const int    init_scheme = combo_scheme->currentIndex();
     const bool   init_abs    = chk_abs->isChecked();
@@ -282,14 +287,11 @@ QWidget* makeHeatmapToneRow(HeatmapWidget* heatmap,
                            "as is. Shift+drag does the same without switching modes.");
     QObject::connect(btn_select, &QPushButton::toggled, heatmap, &HeatmapWidget::setSelectMode);
 
-    auto* sp_boost = new QDoubleSpinBox;
-    sp_boost->setRange(0.0, 100.0); sp_boost->setDecimals(0);
-    sp_boost->setSingleStep(10.0);  sp_boost->setValue(100.0);
+    auto* sp_boost = makeSpin(0.0, 100.0, 0, 10.0, 100.0, heatmap,
+                              [=](double v) { heatmap->setRegionBoost(static_cast<float>(v / 100.0)); });
     sp_boost->setSuffix(" %");
     sp_boost->setToolTip("How far cells inside the region move from the global colour scale "
                          "to the region's own: 100 % = fully local, 0 % = off.");
-    QObject::connect(sp_boost, QOverload<double>::of(&QDoubleSpinBox::valueChanged), heatmap,
-                     [=](double v) { heatmap->setRegionBoost(static_cast<float>(v / 100.0)); });
 
     // The region's local range uses the same percentile as Auto-clip, and
     // follows it live.
@@ -515,6 +517,58 @@ QWidget* makeHeatmapNavRow(HeatmapWidget* heatmap, int32_t rows, int32_t cols,
     return row;
 }
 
+HeatmapColourControls makeHeatmapColourControls(HeatmapWidget* heatmap, float abs_max) {
+    HeatmapColourControls c;
+    c.vmin = new QDoubleSpinBox;
+    c.vmax = new QDoubleSpinBox;
+    for (QDoubleSpinBox* sp : {c.vmin, c.vmax}) {
+        sp->setRange(-1e9, 1e9); sp->setDecimals(4); sp->setSingleStep(0.1);
+    }
+    c.vmin->setValue(-abs_max);
+    c.vmax->setValue(abs_max);
+    heatmap->setColorRange(-abs_max, abs_max);
+    QDoubleSpinBox* vmin = c.vmin;
+    QDoubleSpinBox* vmax = c.vmax;
+    QObject::connect(vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), heatmap, [=](double v) {
+        heatmap->setColorRange(static_cast<float>(v), static_cast<float>(vmax->value()));
+    });
+    QObject::connect(vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), heatmap, [=](double v) {
+        heatmap->setColorRange(static_cast<float>(vmin->value()), static_cast<float>(v));
+    });
+
+    c.scheme = new QComboBox;
+    c.scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma", "Lukasz"});
+    QObject::connect(c.scheme, QOverload<int>::of(&QComboBox::currentIndexChanged), heatmap, [=](int idx) {
+        heatmap->setColorScheme(static_cast<ColorScheme>(idx));
+    });
+
+    c.abs = new QCheckBox("Abs value");
+    QComboBox* scheme = c.scheme;
+
+    // A magnitude map wants a sequential colormap, a signed one a diverging
+    // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
+    // picked something else.
+    QObject::connect(c.abs, &QCheckBox::toggled, scheme, [scheme](bool on) {
+        if (on && scheme->currentIndex() == 0)       scheme->setCurrentIndex(3);
+        else if (!on && scheme->currentIndex() == 3) scheme->setCurrentIndex(0);
+    });
+    QObject::connect(c.abs, &QCheckBox::toggled, heatmap, [=](bool on) {
+        heatmap->setAbsValue(on);
+        // Abs collapses all values to [0, vmax] — snap vmin to 0 so the
+        // colour range is correct; restore symmetric range when unchecked.
+        if (on) {
+            vmin->setValue(0.0);
+            heatmap->setColorRange(0.0f, static_cast<float>(vmax->value()));
+        } else {
+            double vm = vmax->value();
+            vmin->setValue(-vm);
+            heatmap->setColorRange(static_cast<float>(-vm), static_cast<float>(vm));
+        }
+    });
+
+    return c;
+}
+
 void showMatrixWindow(QWidget* parent, std::shared_ptr<const std::vector<float>> data_ptr, int32_t rows,
                       int32_t cols, const MatrixWindowOptions& opt)
 {
@@ -528,75 +582,27 @@ void showMatrixWindow(QWidget* parent, std::shared_ptr<const std::vector<float>>
     auto* lbl_hover = new QLabel("Hover over matrix to inspect values");
     lbl_hover->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
-    auto* sp_vmin  = new QDoubleSpinBox;
-    auto* sp_vmax  = new QDoubleSpinBox;
-    sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setSingleStep(0.1);
-    sp_vmax->setRange(-1e9, 1e9); sp_vmax->setDecimals(4); sp_vmax->setSingleStep(0.1);
-
-    {
-        float dmin = 1e38f, dmax = -1e38f;
-        for (float v : data) { dmin = std::min(dmin, v); dmax = std::max(dmax, v); }
-        float abs_max = std::max(std::abs(dmin), std::abs(dmax));
-        sp_vmin->setValue(static_cast<double>(-abs_max));
-        sp_vmax->setValue(static_cast<double>( abs_max));
-        heatmap->setColorRange(-abs_max, abs_max);
-    }
-
-    QObject::connect(sp_vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(v), static_cast<float>(sp_vmax->value()));
-    });
-    QObject::connect(sp_vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setColorRange(static_cast<float>(sp_vmin->value()), static_cast<float>(v));
-    });
+    float abs_max = 0.0f;
+    for (float v : data) abs_max = std::max(abs_max, std::abs(v));
+    const HeatmapColourControls colour = makeHeatmapColourControls(heatmap, abs_max);
+    QDoubleSpinBox* sp_vmin = colour.vmin;
+    QDoubleSpinBox* sp_vmax = colour.vmax;
+    QComboBox* combo_scheme = colour.scheme;
+    QCheckBox* chk_abs = colour.abs;
 
     QObject::connect(heatmap, &HeatmapWidget::hoverInfo, dlg, [lbl_hover, hover = opt.hover](int s1, int s2, float val) {
         lbl_hover->setText(hover(s1, s2, val));
     });
 
     // Processing controls
-    auto* combo_scheme = new QComboBox;
-    combo_scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma", "Lukasz"});
-    QObject::connect(combo_scheme, QOverload<int>::of(&QComboBox::currentIndexChanged), [=](int idx) {
-        heatmap->setColorScheme(static_cast<ColorScheme>(idx));
-    });
+    auto* sp_sigma = makeSpin(0.0, 50.0, 1, 0.5, 0.0, heatmap,
+                              [=](double v) { heatmap->setGaussianSigma(static_cast<float>(v)); });
+    sp_sigma->setSpecialValueText("off");
 
-    auto* sp_sigma    = new QDoubleSpinBox;
-    sp_sigma->setRange(0.0, 50.0); sp_sigma->setDecimals(1); sp_sigma->setSingleStep(0.5);
-    sp_sigma->setValue(0.0); sp_sigma->setSpecialValueText("off");
-    QObject::connect(sp_sigma, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setGaussianSigma(static_cast<float>(v));
-    });
-
-    auto* chk_abs    = new QCheckBox("Abs value");
-
-    // A magnitude map wants a sequential colormap, a signed one a diverging
-    // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
-    // picked something else.
-    QObject::connect(chk_abs, &QCheckBox::toggled, combo_scheme, [combo_scheme](bool on) {
-        if (on && combo_scheme->currentIndex() == 0)       combo_scheme->setCurrentIndex(3);
-        else if (!on && combo_scheme->currentIndex() == 3) combo_scheme->setCurrentIndex(0);
-    });
-    QObject::connect(chk_abs, &QCheckBox::toggled, [=](bool on) {
-        heatmap->setAbsValue(on);
-        // Abs collapses all values to [0, vmax] — snap vmin to 0 so the
-        // colour range is correct; restore symmetric range when unchecked.
-        if (on) {
-            sp_vmin->setValue(0.0);
-            heatmap->setColorRange(0.0f, static_cast<float>(sp_vmax->value()));
-        } else {
-            double vm = sp_vmax->value();
-            sp_vmin->setValue(-vm);
-            heatmap->setColorRange(static_cast<float>(-vm), static_cast<float>(vm));
-        }
-    });
-
-    auto* sp_gamma   = new QDoubleSpinBox;
     // min=1.0 so setSpecialValueText shows "off" at the off-state (gamma=1)
-    sp_gamma->setRange(1.0, 10.0); sp_gamma->setDecimals(2); sp_gamma->setSingleStep(0.1);
-    sp_gamma->setValue(1.0); sp_gamma->setSpecialValueText("off");
-    QObject::connect(sp_gamma, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [=](double v) {
-        heatmap->setPowerGamma(static_cast<float>(v));
-    });
+    auto* sp_gamma = makeSpin(1.0, 10.0, 2, 0.1, 1.0, heatmap,
+                              [=](double v) { heatmap->setPowerGamma(static_cast<float>(v)); });
+    sp_gamma->setSpecialValueText("off");
 
     auto* chk_thresh  = new QCheckBox("Binary threshold |v|≥");
     auto* sp_thresh   = new QDoubleSpinBox;

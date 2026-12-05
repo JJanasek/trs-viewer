@@ -6,6 +6,7 @@
 #include "align.h"
 #include "align_gui.h"
 #include "figure_dialog.h"
+#include "draw_on_plot.h"
 #include "gui_common.h"
 #include "movable_dialog.h"
 #include "pattern_align.h"
@@ -118,45 +119,18 @@ void showAlignDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         sp_ref_len->setValue(static_cast<int>(std::max<int64_t>(2, pce - pcs)));
     }
 
-    // "Draw on plot" button — puts the main plot into CropSelect mode;
-    // when the user draws a region the spinboxes update automatically.
-    auto* btn_draw = new QPushButton("Draw on plot →");
-    btn_draw->setToolTip("Switch the main plot to crop-select mode.\n"
-                         "Drag to mark the reference region — releasing the "
-                         "mouse confirms it immediately, no Enter needed.");
-
-    const QPointer<PlotWidget> source_plot = wsp->activePlot();
-    QObject::connect(btn_draw, &QPushButton::clicked, dlg, [=]() {
-        if (!source_plot || !wsp->returnToFile(dlg_file, dlg)) return;
-        source_plot->clearCropRanges();
-        source_plot->setCropAutoConfirm(true);
-        source_plot->setMode(InteractionMode::CropSelect);
-        btn_draw->setText("Drawing… (drag on plot)");
-        btn_draw->setEnabled(false);
-    });
-
-    QObject::connect(source_plot, &PlotWidget::cropRangesChanged, dlg, [=]() {
-        const auto& ranges = source_plot->cropRanges();
-        if (btn_draw->isEnabled() || ranges.empty()) return;
-        auto [s, e] = ranges.back();
-        int64_t ps = processedCountForRaw(*displayed_pipeline, s);
-        int64_t pe = processedCountForRaw(*displayed_pipeline, e);
-        sp_ref_first->setValue(static_cast<int>(ps));
-        sp_ref_len->setValue(static_cast<int>(std::max<int64_t>(2, pe - ps)));
-        // Restore normal mode and re-enable button
-        source_plot->setCropAutoConfirm(false);
-        source_plot->setMode(InteractionMode::Pan);
-        btn_draw->setText("Draw on plot →");
-        btn_draw->setEnabled(true);
-    });
-
-    // Restore Pan mode if the dialog is closed mid-draw
-    QObject::connect(dlg, &QDialog::finished, dlg, [=](int) {
-        if (!source_plot || btn_draw->isEnabled()) return;
-        source_plot->setCropAutoConfirm(false);
-        if (source_plot->mode() == InteractionMode::CropSelect)
-            source_plot->setMode(InteractionMode::Pan);
-    });
+    // "Draw on plot": the drawn range is raw samples; the reference region
+    // is in the displayed pipeline's units.
+    QPushButton* btn_draw = makeDrawOnPlotButton(*wsp, dlg, dlg_file,
+        "Switch the main plot to crop-select mode.\n"
+        "Drag to mark the reference region — releasing the mouse confirms it "
+        "immediately, no Enter needed.",
+        [=](int64_t s, int64_t e) {
+            const int64_t ps = processedCountForRaw(*displayed_pipeline, s);
+            const int64_t pe = processedCountForRaw(*displayed_pipeline, e);
+            sp_ref_first->setValue(static_cast<int>(ps));
+            sp_ref_len->setValue(static_cast<int>(std::max<int64_t>(2, pe - ps)));
+        });
 
     auto* region_row = new QWidget;
     auto* region_hl  = new QHBoxLayout(region_row);

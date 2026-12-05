@@ -2347,103 +2347,6 @@ ResolvedAlignment resolveAlignmentTile(const Dataset& ds, int32_t tile_idx) {
                                ds.align_first_sample, ds.align_n_samples);
 }
 
-// Adds an "Alignment" group box with an "Apply last alignment shifts"
-// checkbox to `fl`, wired so that checking it *seeds* sp_first/sp_count with
-// the last computed alignment's range as a convenient starting point — not a
-// lock: they stay editable so the shifts can be applied to only a subset of
-// the aligned traces (or a range that starts somewhere else entirely)
-// instead of forcing the full aligned range. The exports (exportTracesWith)
-// look up each trace's shift by its absolute index against
-// shifts_first_trace, so any subset works correctly; a trace outside the
-// alignment's own range is simply excluded from the export, never exported
-// unshifted. raw_shift_count is align_shifts.size() as stored on Dataset —
-// the flattened, tile-aware size when align_tile_size > 0, in which case a
-// "Tile:" spinbox is also added inside the group box (enabled together with
-// the checkbox) and written to *sp_tile_out, and sp_first/sp_count are
-// seeded with the true per-trace count instead of the flattened one.
-// Returns the checkbox so the caller can read isChecked() after accept.
-static QCheckBox* addAlignmentGroup(QFormLayout* fl, bool has_alignment,
-                                     int32_t align_first_trace, int raw_shift_count,
-                                     int discarded_count,
-                                     int32_t align_tile_size, int64_t num_samples_total,
-                                     int32_t align_baked_tile,
-                                     QSpinBox* sp_first, QSpinBox* sp_count,
-                                     QSpinBox** sp_tile_out = nullptr,
-                                     QCheckBox** chk_crop_out = nullptr)
-{
-    const bool tiled = has_alignment && (align_tile_size > 0);
-    const int32_t n_tiles = tiled
-        ? static_cast<int32_t>(num_samples_total / align_tile_size) : 1;
-    const int align_trace_count = tiled
-        ? raw_shift_count / std::max(1, n_tiles) : raw_shift_count;
-
-    auto* grp  = new QGroupBox("Alignment");
-    auto* fl_a = new QFormLayout(grp);
-    auto* chk  = new QCheckBox("Apply last alignment shifts");
-    chk->setChecked(has_alignment);
-    chk->setEnabled(has_alignment);
-    chk->setToolTip(has_alignment
-        ? QString("Use shifts from the last alignment run (%1 traces%2). "
-                   "First trace/Count above still narrow the export to a subset if you "
-                   "want — traces outside the alignment's own range are simply excluded "
-                   "(counted as skipped) rather than exported unshifted.%3")
-              .arg(align_trace_count)
-              .arg(tiled ? QString(", %1 tiles of %2 samples each").arg(n_tiles).arg(align_tile_size)
-                         : QString())
-              .arg(discarded_count > 0
-                       ? QString(" %1 of those are marked discarded and will be skipped.").arg(discarded_count)
-                       : QString())
-        : "No alignment has been applied to the main view yet.");
-    fl_a->addRow(chk);
-
-    QSpinBox* sp_tile = nullptr;
-    if (tiled) {
-        sp_tile = new QSpinBox;
-        sp_tile->setRange(0, std::max(0, n_tiles - 1));
-        sp_tile->setValue(std::clamp(align_baked_tile, 0, std::max(0, n_tiles - 1)));
-        sp_tile->setToolTip(QString("Which of the %1 tiles to export — the alignment was "
-                                    "computed independently per (trace, tile).").arg(n_tiles));
-        sp_tile->setEnabled(chk->isChecked());
-        QObject::connect(chk, &QCheckBox::toggled, sp_tile, &QSpinBox::setEnabled);
-        fl_a->addRow("Tile:", sp_tile);
-    }
-    if (sp_tile_out) *sp_tile_out = sp_tile;
-
-    // Crop away the zero-padded edges a shifted read leaves behind, so the
-    // exported file is all real samples — as if it had been captured already
-    // aligned. Only offered untiled: a tiled export's window is one tile's
-    // own bounds, where per-tile crop ranges wouldn't reassemble into a
-    // single coherent trace (same restriction buildAlignedTraces() has).
-    QCheckBox* chk_crop = nullptr;
-    if (has_alignment && !tiled) {
-        chk_crop = new QCheckBox("Crop to common range (no zero-padded edges)");
-        chk_crop->setToolTip(
-            "Narrow the exported sample window to the range every exported "
-            "trace can fill with real data at its own shift, instead of "
-            "padding each trace's edges with zeros where its shift ran off "
-            "the end. The output is shorter than the source but contains no "
-            "artificial samples.");
-        chk_crop->setEnabled(chk->isChecked());
-        QObject::connect(chk, &QCheckBox::toggled, chk_crop, &QCheckBox::setEnabled);
-        fl_a->addRow(chk_crop);
-    }
-    if (chk_crop_out) *chk_crop_out = chk_crop;
-
-    QObject::connect(chk, &QCheckBox::toggled, chk,
-        [=](bool on) {
-            if (on) {
-                sp_first->setValue(align_first_trace);
-                sp_count->setValue(align_trace_count);
-            }
-        });
-    if (has_alignment) {
-        sp_first->setValue(align_first_trace);
-        sp_count->setValue(align_trace_count);
-    }
-    fl->addRow(grp);
-    return chk;
-}
-
 struct TraceExportOptions {
     std::vector<std::shared_ptr<ITransform>> pipeline;
     ResolvedAlignment alignment;
@@ -2483,6 +2386,12 @@ static bool runExport(QWidget* parent, const QString& label, const FileFormatInf
     return exportTracesWith(fmt, path, src, range, pipeline, prog.fn(), err, &n_written, &note);
 }
 
+// An .npz export is built in memory: the float32 traces, and their .npy
+// bytes in the archive.
+static bool confirmArchiveMemory(QWidget* parent, int64_t traces, int64_t samples) {
+    return confirmMemory(parent, 2 * traces * samples * static_cast<int64_t>(sizeof(float)), "The export");
+}
+
 static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
     QFormLayout* form, const Dataset& ds, QSpinBox* first, QSpinBox* count, QPushButton* export_button)
 {
@@ -2491,11 +2400,13 @@ static std::shared_ptr<TraceExportOptions> addTraceExportOptions(
     const int32_t traces = h.num_traces;
     const int32_t tile_size = ds.align_tile_size;
     const bool has_alignment = ds.align_n_samples > 0 && !ds.align_shifts.empty();
-    QSpinBox* tile = nullptr;
-    QCheckBox* crop = nullptr;
-    auto* align = addAlignmentGroup(form, has_alignment,
-        ds.align_first_trace, static_cast<int>(ds.align_shifts.size()), 0,
-        tile_size, samples, ds.align_baked_tile, first, count, &tile, &crop);
+    AlignmentGroupOptions align_opt;
+    align_opt.crop = true;
+    const AlignmentGroup align_group = addAlignmentGroup(form, traceSourceOf(ds).alignment, samples,
+                                                         first, count, align_opt);
+    QSpinBox* tile = align_group.tile;
+    QCheckBox* crop = align_group.crop;
+    QCheckBox* align = align_group.apply;
     align->setText("Apply active trace alignment");
     align->setToolTip("Apply the stored shifts to the exported samples. Traces without a usable shift are skipped.");
     if (crop) crop->setChecked(ds.align_first_sample > 0 || ds.align_n_samples < samples);
@@ -2613,10 +2524,7 @@ void MainWindow::exportTraces(const FileFormatInfo& fmt) {
     // active one: carry on with the file the dialog was opened for.
     if (execMovable(cfg) != QDialog::Accepted || !returnToFile(run_file, this)) return;
 
-    // An archive is built in memory: the traces, and its bytes.
-    if (npz && !confirmMemory(this, 2 * static_cast<int64_t>(output->written) * output->output_samples
-                                        * static_cast<int64_t>(sizeof(float)), "The export"))
-        return;
+    if (npz && !confirmArchiveMemory(this, output->written, output->output_samples)) return;
 
     const QString dir_key = fmt.id == "trs" ? "trs" : fmt.id == "npy" || npz ? "npy" : "export_" + fmt.id;
     QStringList patterns;
@@ -3369,11 +3277,7 @@ void MainWindow::onExportDataset() {
     const int64_t raw_ns = rawSampleCount();
     const int64_t eff_ns = processedCountForRaw(ds_pipeline, raw_ns);
 
-    // Memory estimate
-    // The trace matrix, and its .npy bytes written into the archive.
-    const int64_t mem_est = 2 * static_cast<int64_t>(count) * eff_ns * static_cast<int64_t>(sizeof(float));
-    if (!confirmMemory(this, mem_est, "The export"))
-        return;
+    if (!confirmArchiveMemory(this, count, eff_ns)) return;
 
     // ── Pick output path ──────────────────────────────────────────────────
     QString out_path = pickSaveFile(
@@ -3497,17 +3401,3 @@ void MainWindow::refreshJobsDock() {
     jobs_dock_->setVisible(!active.empty());
 }
 
-// ---------------------------------------------------------------------------
-// addAlignmentRows (gui_common.h): addAlignmentGroup() above, for an analysis
-// that has the tab's alignment as a TraceAlignment (workspace.h).
-// ---------------------------------------------------------------------------
-QCheckBox* addAlignmentRows(QFormLayout* fl, const TraceAlignment& al, int64_t num_samples,
-                            QSpinBox* sp_first, QSpinBox* sp_count,
-                            QSpinBox** sp_tile_out, QCheckBox** chk_crop_out)
-{
-    const int n_discarded = static_cast<int>(
-        std::count(al.shifts.begin(), al.shifts.end(), kAlignDiscardShift));
-    return addAlignmentGroup(fl, al.present(), al.first_trace, static_cast<int>(al.shifts.size()),
-                             n_discarded, al.tile_size, num_samples, al.baked_tile,
-                             sp_first, sp_count, sp_tile_out, chk_crop_out);
-}

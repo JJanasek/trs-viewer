@@ -15,6 +15,7 @@
 #include "ttest.h"
 
 #include <QAbstractButton>
+#include <QGroupBox>
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QByteArray>
@@ -38,6 +39,8 @@
 #include <QString>
 #include <QStringList>
 #include <QVBoxLayout>
+
+#include <functional>
 #include <QVariant>
 
 #include <algorithm>
@@ -513,18 +516,52 @@ inline RangeFields addRangeFields(QFormLayout* fl, const TrsHeader& h, int min_c
     return r;
 }
 
-// Adds the "Alignment" group to an analysis dialog: an "Apply last alignment
-// shifts" checkbox (returned; read isChecked() after the dialog) that seeds
-// sp_first / sp_count with the aligned range, and, when the alignment is
-// tiled, a "Tile:" spin box (*sp_tile_out). chk_crop_out, if given, receives
-// the "crop to the common range" checkbox. `al` is the tab's alignment
-// (TraceSource::alignment); num_samples the file's samples per trace.
-// Not header-only: defined in mainwindow.cpp, next to the export dialogs'
-// own version of it.
-QCheckBox* addAlignmentRows(QFormLayout* fl, const TraceAlignment& al, int64_t num_samples,
-                            QSpinBox* sp_first, QSpinBox* sp_count,
-                            QSpinBox** sp_tile_out = nullptr,
-                            QCheckBox** chk_crop_out = nullptr);
+// How addAlignmentGroup() fits a dialog.
+struct AlignmentGroupOptions {
+    // What applying the shifts does here; leads the checkbox's tooltip.
+    QString purpose;
+    // False: a tiled alignment is offered as unavailable (CPA, xcorr).
+    bool allow_tiled = true;
+    // Offer "Crop to common range" (untiled only; the trace exports).
+    bool crop = false;
+    // Ticking fills First trace/Count with the aligned traces.
+    bool seed_traces = true;
+    // If given, ticking (or picking a tile) also fills these with the
+    // aligned sample window, one tile's when tiled.
+    QSpinBox* s_first = nullptr;
+    QSpinBox* s_count = nullptr;
+    // The alignment as it is when the fields are filled, for a dialog that
+    // outlives the tab state it opened with; default: the one given.
+    std::function<TraceAlignment()> current;
+};
+
+struct AlignmentGroup {
+    QGroupBox* box   = nullptr;
+    QCheckBox* apply = nullptr;   // "Apply last alignment shifts": read isChecked() after
+    QSpinBox*  tile  = nullptr;   // only when the alignment is tiled
+    QCheckBox* crop  = nullptr;   // only with options.crop, untiled
+    int32_t tile_index() const { return tile ? tile->value() : 0; }
+};
+
+// Adds the "Alignment" group to a dialog: an "Apply last alignment shifts"
+// checkbox, a "Tile:" spin box for a tiled alignment and optionally the crop
+// checkbox. `al` is the tab's alignment (TraceSource::alignment);
+// num_samples the file's samples per trace. The ranges it fills stay
+// editable: each trace's shift is looked up by its own index, and traces
+// outside the alignment are left out. fl null: the caller places g.box.
+AlignmentGroup addAlignmentGroup(QFormLayout* fl, const TraceAlignment& al, int64_t num_samples,
+                                 QSpinBox* sp_first, QSpinBox* sp_count,
+                                 const AlignmentGroupOptions& opt = {});
+
+// addAlignmentGroup() with the defaults, for the dialogs that only need the
+// checkbox and the tile.
+inline QCheckBox* addAlignmentRows(QFormLayout* fl, const TraceAlignment& al, int64_t num_samples,
+                                   QSpinBox* sp_first, QSpinBox* sp_count,
+                                   QSpinBox** sp_tile_out = nullptr) {
+    const AlignmentGroup g = addAlignmentGroup(fl, al, num_samples, sp_first, sp_count);
+    if (sp_tile_out) *sp_tile_out = g.tile;
+    return g.apply;
+}
 
 // What a split is, for result titles: "lam[3] bit 1", "ok", "byte 2 bit 0".
 // Empty for the usual flag byte of a file without names.

@@ -131,6 +131,9 @@ set(SOURCES
     inc/figure_dialog.h
     src/param_dialog.cpp
     inc/param_dialog.h
+    src/gui_common.cpp
+    src/draw_on_plot.cpp
+    inc/draw_on_plot.h
     inc/gui_common.h
     inc/freq_entry.h
     src/heatmap_window.cpp

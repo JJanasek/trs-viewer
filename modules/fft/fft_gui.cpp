@@ -7,6 +7,7 @@
 #include "fft_spectrum.h"
 #include "figure_dialog.h"
 #include "freq_entry.h"
+#include "draw_on_plot.h"
 #include "gui_common.h"
 #include "transform_registry.h"   // pipelineConfig
 #include "movable_dialog.h"
@@ -365,47 +366,15 @@ void runFft(Workspace& ws) {
     QSpinBox* sp_s_first = range.s_first;
     QSpinBox* sp_s_count = range.s_count;
 
-    // "Draw on plot" — same crop-select convenience Align Traces' reference
-    // region uses: drag a region on the main plot instead of typing sample
-    // indices by hand. Crop ranges are already in raw sample units (the
-    // plot's own coordinate system), same domain as sp_s_first/sp_s_count
-    // here, so no unit conversion is needed (unlike Align's reference
-    // region, which is in pipeline-processed units).
-    auto* btn_draw = new QPushButton("Draw on plot →");
-    btn_draw->setToolTip("Switch the main plot to crop-select mode.\n"
-                         "Drag to mark the region to run the FFT over — "
-                         "releasing the mouse confirms it immediately, no "
-                         "Enter needed.");
-    fl->addRow(btn_draw);
-    // The plot of the file this dialog was opened for, not whichever is active later.
-    const QPointer<PlotWidget> draw_plot = wsp->activePlot();
-    QObject::connect(btn_draw, &QPushButton::clicked, cfg, [=]() {
-        if (!draw_plot || !wsp->returnToFile(dlg_file, cfg)) return;   // draw on this dialog's file
-        draw_plot->clearCropRanges();
-        draw_plot->setCropAutoConfirm(true);
-        draw_plot->setMode(InteractionMode::CropSelect);
-        btn_draw->setText("Drawing… (drag on plot)");
-        btn_draw->setEnabled(false);
-    });
-    auto* crop_guard = new QObject(cfg);
-    QObject::connect(draw_plot, &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        if (!draw_plot) return;
-        const auto& ranges = draw_plot->cropRanges();
-        if (ranges.empty()) return;
-        auto [s, e] = ranges.back();
-        sp_s_first->setValue(static_cast<int>(s));
-        sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, e - s)));
-        draw_plot->setCropAutoConfirm(false);
-        draw_plot->setMode(InteractionMode::Pan);
-        btn_draw->setText("Draw on plot →");
-        btn_draw->setEnabled(true);
-    });
-    QObject::connect(cfg, &QDialog::finished, cfg, [=](int) {
-        if (!draw_plot || btn_draw->isEnabled()) return;   // only a drawing this dialog started
-        draw_plot->setCropAutoConfirm(false);
-        if (draw_plot->mode() == InteractionMode::CropSelect)
-            draw_plot->setMode(InteractionMode::Pan);
-    });
+    // "Draw on plot": crop ranges are raw samples, the spin boxes' units.
+    fl->addRow(makeDrawOnPlotButton(*wsp, cfg, dlg_file,
+        "Switch the main plot to crop-select mode.\n"
+        "Drag to mark the region to run the FFT over — releasing the mouse "
+        "confirms it immediately, no Enter needed.",
+        [=](int64_t s, int64_t e) {
+            sp_s_first->setValue(static_cast<int>(s));
+            sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, e - s)));
+        }));
 
     // What the spectrum is of. The average trace keeps only what repeats in
     // every trace at the same place — the operation itself and lines locked
@@ -428,18 +397,12 @@ void runFft(Workspace& ws) {
     // Trace. Only the average trace needs them: a magnitude spectrum doesn't
     // depend on where in the window a feature sits.
     const bool has_alignment = src0.alignment.present();
-    const bool ds_tiled = has_alignment && src0.alignment.tile_size > 0;
-    const int32_t n_tiles = ds_tiled ? static_cast<int32_t>(h.num_samples / src0.alignment.tile_size) : 1;
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    fl->addRow("", chk_shifts);
-    QSpinBox* sp_tile = nullptr;
-    if (ds_tiled) {
-        sp_tile = new QSpinBox;
-        sp_tile->setRange(0, std::max(0, n_tiles - 1));
-        sp_tile->setValue(std::clamp(src0.alignment.baked_tile, 0, std::max(0, n_tiles - 1)));
-        fl->addRow("Tile:", sp_tile);
-    }
+    AlignmentGroupOptions al_opt;
+    al_opt.purpose = "Average the traces as aligned, so a jittered feature stays sharp instead of smearing out.";
+    al_opt.seed_traces = false;
+    const AlignmentGroup al_group = addAlignmentGroup(fl, src0.alignment, h.num_samples, sp_first, sp_count, al_opt);
+    QCheckBox* chk_shifts = al_group.apply;
+    QSpinBox* sp_tile = al_group.tile;
 
     auto* cmb_window = new QComboBox;
     cmb_window->addItems(windowNameList());   // index = WindowKind
@@ -478,11 +441,8 @@ void runFft(Workspace& ws) {
 
     auto syncSource = [=]() {
         const bool of_mean = cmb_source->currentIndex() == 0;
-        chk_shifts->setEnabled(of_mean && has_alignment);
-        if (sp_tile) sp_tile->setEnabled(of_mean && has_alignment);
-        chk_shifts->setToolTip(!has_alignment ? QString("No alignment has been applied yet.")
-                               : of_mean ? QString("Average the traces as aligned, so a jittered "
-                                                   "feature stays sharp instead of smearing out.")
+        al_group.box->setEnabled(of_mean);
+        al_group.box->setToolTip(of_mean ? QString()
                                          : QString("Only used for the average trace: a magnitude "
                                                    "spectrum doesn't depend on where in the window "
                                                    "a feature sits."));

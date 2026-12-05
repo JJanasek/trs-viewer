@@ -35,6 +35,17 @@ QLabel* sectionCaption(const QString& text);
 
 QWidget* panelSection(const QString& title, QWidget* content);
 
+// The colour range (symmetric, ±abs_max to start), scheme and Abs value of a
+// heatmap, wired to it. Abs value snaps Min to 0 and back, and switches
+// RdBu ↔ Viridis unless another scheme was picked.
+struct HeatmapColourControls {
+    QDoubleSpinBox* vmin = nullptr;
+    QDoubleSpinBox* vmax = nullptr;
+    QComboBox* scheme = nullptr;
+    QCheckBox* abs = nullptr;
+};
+HeatmapColourControls makeHeatmapColourControls(HeatmapWidget* heatmap, float abs_max);
+
 QWidget* makeHeatmapColourSection(QComboBox* scheme, QDoubleSpinBox* vmin,
                                          QDoubleSpinBox* vmax, QWidget* autoclip,
                                          QCheckBox* abs, QDoubleSpinBox* sigma,

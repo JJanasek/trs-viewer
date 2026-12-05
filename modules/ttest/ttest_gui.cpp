@@ -123,77 +123,20 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         if (!drawing) cfg.done(kDrawRange);
     });
 
-    // Alignment group
-    const bool has_alignment = (at_open.alignment.n_samples > 0);
-    const bool ds_tiled = has_alignment && (at_open.alignment.tile_size > 0);
-    const int32_t n_tiles_now = ds_tiled
-        ? static_cast<int32_t>(h.num_samples / at_open.alignment.tile_size) : 1;
-    const int32_t align_trace_count = ds_tiled
-        ? static_cast<int32_t>(at_open.alignment.shifts.size()) / std::max(1, n_tiles_now)
-        : static_cast<int32_t>(at_open.alignment.shifts.size());
-    const int  n_align_discarded = static_cast<int>(std::count(
-        at_open.alignment.shifts.begin(), at_open.alignment.shifts.end(), kAlignDiscardShift));
-    auto* grp_align  = new QGroupBox("Alignment");
-    auto* fl_align   = new QFormLayout(grp_align);
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    chk_shifts->setEnabled(has_alignment);
-    chk_shifts->setToolTip(has_alignment
-        ? QString("Use shifts from the last alignment run (%1 traces%2). "
-                   "First trace/Count/First sample/Sample count above still narrow the run to "
-                   "a subset if you want — traces outside the alignment's own range are simply "
-                   "excluded (counted as skipped) rather than run unshifted.%3")
-              .arg(align_trace_count)
-              .arg(ds_tiled
-                       ? QString(", %1 tiles of %2 samples each").arg(n_tiles_now).arg(at_open.alignment.tile_size)
-                       : QString(", first_sample=%1, n_samples=%2")
-                             .arg(at_open.alignment.first_sample).arg(at_open.alignment.n_samples))
-              .arg(n_align_discarded > 0
-                       ? QString(" %1 of those are marked discarded and will be skipped.").arg(n_align_discarded)
-                       : QString())
-        : "No alignment has been applied to the main view yet.");
-    fl_align->addRow(chk_shifts);
-
-    // Tile selector — only when the stored alignment is tiled. Drives which
-    // tile's shifts+window applyAlignmentToSpinboxes()/the accept-time code
-    // below resolve via resolveAlignmentTile().
-    QSpinBox* sp_tile = nullptr;
-    if (ds_tiled) {
-        sp_tile = new QSpinBox;
-        sp_tile->setRange(0, std::max(0, n_tiles_now - 1));
-        sp_tile->setValue(std::clamp(at_open.alignment.baked_tile, 0, std::max(0, n_tiles_now - 1)));
-        sp_tile->setToolTip(QString("Which of the %1 tiles to run — the alignment was computed "
-                                    "independently per (trace, tile).").arg(n_tiles_now));
-        fl_align->addRow("Tile:", sp_tile);
-    }
-
-    // Seeds First trace/Count/First sample/Sample count from the alignment's
-    // own range (tile-resolved, when tiled) when checked — a convenient
-    // starting point, not a lock: they stay editable so the shift can be
-    // applied to only a subset of the aligned traces/samples instead of
-    // forcing the full aligned range. computeTTest() looks up each trace's
-    // shift by its absolute index, so any subset works correctly regardless
-    // of where it starts.
-    // The dialog's own file, not activeDs(): while the range is drawn other
-    // tabs can be activated or this one closed.
-    auto applyAlignmentToSpinboxes = [&](bool on) {
-        if (!on) return;
-        const TraceSource cur = wsp->tracesOf(run_file);
-        if (!cur.file) return;
-        sp_first->setValue(cur.alignment.first_trace);
-        sp_count->setValue(align_trace_count);
-        int32_t tile_idx = sp_tile ? sp_tile->value() : 0;
-        ResolvedAlignment resolved = cur.alignment.tile(tile_idx, h.num_samples);
-        sp_s_first->setValue(static_cast<int>(resolved.first_sample));
-        sp_s_count->setValue(static_cast<int>(resolved.n_samples));
-    };
-    QObject::connect(chk_shifts, &QCheckBox::toggled, &cfg, [&](bool on){ applyAlignmentToSpinboxes(on); });
-    if (sp_tile)
-        QObject::connect(sp_tile, QOverload<int>::of(&QSpinBox::valueChanged), &cfg, [&](int){
-            if (chk_shifts->isChecked()) applyAlignmentToSpinboxes(true);
-        });
-    if (has_alignment) applyAlignmentToSpinboxes(true);
-    fl->addRow(grp_align);
+    // Alignment group: ticking fills the trace and sample ranges from the
+    // alignment (one tile's window, when tiled). The dialog's own file, not
+    // activeDs(): while the range is drawn other tabs can be activated or
+    // this one closed.
+    const bool ds_tiled = at_open.alignment.tiled();
+    AlignmentGroupOptions al_opt;
+    al_opt.s_first = sp_s_first;
+    al_opt.s_count = sp_s_count;
+    al_opt.current = [wsp, run_file]() { return wsp->tracesOf(run_file).alignment; };
+    const AlignmentGroup al_group = addAlignmentGroup(fl, at_open.alignment, h.num_samples,
+                                                      sp_first, sp_count, al_opt);
+    QCheckBox* chk_shifts = al_group.apply;
+    QSpinBox* sp_tile = al_group.tile;
+    QGroupBox* grp_align = al_group.box;
 
     // Patterns (Process › Patterns): test each aligned pattern on the raw
     // traces with its own shifts, results side by side.

@@ -125,6 +125,12 @@ target_link_libraries(test_gui_contract PRIVATE trs-viewer-objs GTest::gtest_mai
 trs_link_gui_modules(test_gui_contract)
 gtest_discover_tests(test_gui_contract)
 
+# The shared dialog pieces (gui_common.h), offscreen.
+add_executable(test_gui_common test_gui_common.cpp)
+target_link_libraries(test_gui_common PRIVATE trs-viewer-objs GTest::gtest)
+trs_link_gui_modules(test_gui_common)
+gtest_discover_tests(test_gui_common)
+
 # The whole app driven offscreen through its menus and dialogs, one scenario
 # per test (tests/gui_soak.cpp): the only test that runs MainWindow, the plots
 # and the jobs together. Each scenario loops, and fails if memory keeps

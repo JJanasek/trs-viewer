@@ -164,49 +164,27 @@ void runXCorr(Workspace& ws) {
         lbl_dual_warn->setEnabled(rb_dual->isChecked() || rb_mp->isChecked());
     });
 
-    // Alignment group. Tiled alignment isn't supported here yet
-    // (align_shifts.size() would be num_traces*n_tiles, fed straight into
-    // the compute loop below as a trace count) — treated the same as "no
-    // alignment" so the checkbox stays off and disabled, with its own
-    // explanatory tooltip.
-    const bool has_alignment_xcorr   = (src.alignment.n_samples > 0) && (src.alignment.tile_size <= 0);
-    const bool tiled_alignment_xcorr = (src.alignment.n_samples > 0) && (src.alignment.tile_size > 0);
-    const int  n_align_discarded_xcorr = static_cast<int>(std::count(
-        src.alignment.shifts.begin(), src.alignment.shifts.end(), kAlignDiscardShift));
-    auto* grp_align_xcorr  = new QGroupBox("Alignment");
-    auto* fl_align_xcorr   = new QFormLayout(grp_align_xcorr);
-    auto* chk_shifts_xcorr = new QCheckBox("Apply last alignment shifts");
-    chk_shifts_xcorr->setChecked(has_alignment_xcorr);
-    chk_shifts_xcorr->setEnabled(has_alignment_xcorr);
-    chk_shifts_xcorr->setToolTip(tiled_alignment_xcorr
-        ? "The last alignment run used tiling — Cross-Correlation doesn't support tiled alignment yet."
-        : has_alignment_xcorr
-              ? QString("Use shifts from the last alignment run (%1 traces, first_sample=%2, n_samples=%3)."
-                         "%4")
-                    .arg(src.alignment.shifts.size()).arg(src.alignment.first_sample).arg(src.alignment.n_samples)
-                    .arg(n_align_discarded_xcorr > 0
-                             ? QString(" %1 of those are marked discarded and will be skipped.").arg(n_align_discarded_xcorr)
-                             : QString())
-              : "No alignment has been applied to the main view yet.");
-    fl_align_xcorr->addRow(chk_shifts_xcorr);
+    // Alignment group. Tiled alignment isn't supported here yet (its shifts
+    // would be fed to the compute loop as one per trace). cfg is non-modal,
+    // so the ranges are filled from the alignment as it is when ticked.
+    AlignmentGroupOptions al_opt;
+    al_opt.allow_tiled = false;
+    al_opt.s_first = sp_s_first;
+    al_opt.s_count = sp_s_count;
+    al_opt.current = [wsp]() { return wsp->activeTraces().alignment; };
+    const AlignmentGroup al_group = addAlignmentGroup(nullptr, src.alignment, h.num_samples,
+                                                      sp_first, sp_count, al_opt);
+    QCheckBox* chk_shifts_xcorr = al_group.apply;
+    QGroupBox* grp_align_xcorr = al_group.box;
+    // The aligned range is the whole run: the ranges are locked while applied.
     // NOTE: [=] (not [&]) throughout this dialog — cfg is non-modal, so
     // runXCorr() returns as soon as cfg->show() runs, and these lambdas keep
     // firing long after that. Capturing locals by reference would dangle.
-    auto applyAlignmentToSpinboxesXCorr = [=](bool on) {
-        if (on) {
-            const TraceAlignment al = wsp->activeTraces().alignment;
-            sp_first->setValue(al.first_trace);
-            sp_count->setValue(static_cast<int>(al.shifts.size()));
-            sp_s_first->setValue(static_cast<int>(al.first_sample));
-            sp_s_count->setValue(static_cast<int>(al.n_samples));
-        }
-        sp_first->setEnabled(!on);
-        sp_count->setEnabled(!on);
-        sp_s_first->setEnabled(!on);
-        sp_s_count->setEnabled(!on);
+    auto lockRanges = [=](bool on) {
+        for (QSpinBox* sp : {sp_first, sp_count, sp_s_first, sp_s_count}) sp->setEnabled(!on);
     };
-    QObject::connect(chk_shifts_xcorr, &QCheckBox::toggled, cfg, [=](bool on){ applyAlignmentToSpinboxesXCorr(on); });
-    if (has_alignment_xcorr) applyAlignmentToSpinboxesXCorr(true);
+    QObject::connect(chk_shifts_xcorr, &QCheckBox::toggled, cfg, lockRanges);
+    lockRanges(chk_shifts_xcorr->isChecked());
 
     // Reference window (Two-Window mode only)
     auto* grp_ref   = new QGroupBox("Reference Window (Two-Window mode)");

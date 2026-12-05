@@ -7,6 +7,7 @@
 #include "analysis_registry.h"
 #include "cpa.h"
 #include "figure_dialog.h"
+#include "draw_on_plot.h"
 #include "gui_common.h"
 #include "heatmap_widget.h"
 #include "heatmap_window.h"
@@ -345,34 +346,13 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
     ctrl->addWidget(lbl_hover, 1);
     if (hm) {
         // Color range, scheme and |r| for the heatmap.
-        auto* sp_vmin = new QDoubleSpinBox; sp_vmin->setRange(-1e9, 1e9); sp_vmin->setDecimals(4); sp_vmin->setValue(-1.0);
-        auto* sp_vmax = new QDoubleSpinBox; sp_vmax->setRange(-1e9, 1e9); sp_vmax->setDecimals(4); sp_vmax->setValue(1.0);
-        {
-            float lim = 0.0f;
-            for (float v : result_ptr->corr) lim = std::max(lim, std::abs(v));
-            sp_vmin->setValue(-lim); sp_vmax->setValue(lim);
-            hm->setColorRange(-lim, lim);
-        }
-        QObject::connect(sp_vmin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [hm, sp_vmax](double v) { hm->setColorRange(v, sp_vmax->value()); });
-        QObject::connect(sp_vmax, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [hm, sp_vmin](double v) { hm->setColorRange(sp_vmin->value(), v); });
-
-        auto* combo_scheme = new QComboBox;
-        combo_scheme->addItems({"RdBu", "Grayscale", "Hot", "Viridis", "Plasma"});
-        QObject::connect(combo_scheme, QOverload<int>::of(&QComboBox::currentIndexChanged), [hm](int i) {
-            hm->setColorScheme(static_cast<ColorScheme>(i));
-        });
-        auto* chk_abs = new QCheckBox("Abs value");
-        // A magnitude map wants a sequential colormap, a signed one a diverging
-        // one: follow Abs value between RdBu (0) and Viridis (3) unless the user
-        // picked something else.
-        QObject::connect(chk_abs, &QCheckBox::toggled, combo_scheme, [combo_scheme](bool on) {
-            if (on && combo_scheme->currentIndex() == 0)       combo_scheme->setCurrentIndex(3);
-            else if (!on && combo_scheme->currentIndex() == 3) combo_scheme->setCurrentIndex(0);
-        });
-        QObject::connect(chk_abs, &QCheckBox::toggled, [hm, sp_vmin](bool on) {
-            hm->setAbsValue(on);
-            if (on) { sp_vmin->setValue(0); }
-        });
+        float lim = 0.0f;
+        for (float v : result_ptr->corr) lim = std::max(lim, std::abs(v));
+        const HeatmapColourControls colour = makeHeatmapColourControls(hm, lim);
+        QDoubleSpinBox* sp_vmin = colour.vmin;
+        QDoubleSpinBox* sp_vmax = colour.vmax;
+        QComboBox* combo_scheme = colour.scheme;
+        QCheckBox* chk_abs = colour.abs;
         ctrl->addWidget(new QLabel("Min:")); ctrl->addWidget(sp_vmin);
         ctrl->addWidget(new QLabel("Max:")); ctrl->addWidget(sp_vmax);
         ctrl->addWidget(combo_scheme);
@@ -473,40 +453,14 @@ void runCpaDialog(Workspace& ws) {
     QSpinBox* sp_s_count = sample_rows.count;
 
     // "Draw on plot": drag the sample range on the main plot (raw samples,
-    // the same units as the spin boxes), as in the FFT dialog.
-    auto* btn_draw = new QPushButton("Draw on plot →");
-    btn_draw->setToolTip("Switch the main plot to crop-select mode and drag the region to "
-                         "run CPA over — releasing the mouse sets First sample and Count.");
-    fl_samples->addRow(btn_draw);
-    // The plot of the file this dialog was opened for, not whichever is active later.
-    const QPointer<PlotWidget> draw_plot = wsp->activePlot();
-    QObject::connect(btn_draw, &QPushButton::clicked, cfg, [=]() {
-        if (!draw_plot || !wsp->returnToFile(cfg_file, cfg)) return;   // draw on this dialog's file
-        draw_plot->clearCropRanges();
-        draw_plot->setCropAutoConfirm(true);
-        draw_plot->setMode(InteractionMode::CropSelect);
-        btn_draw->setText("Drawing… (drag on plot)");
-        btn_draw->setEnabled(false);
-    });
-    auto* crop_guard = new QObject(cfg);
-    QObject::connect(draw_plot, &PlotWidget::cropRangesChanged, crop_guard, [=]() {
-        if (!draw_plot) return;
-        const auto& ranges = draw_plot->cropRanges();
-        if (ranges.empty()) return;
-        auto [a, b] = ranges.back();
-        sp_s_first->setValue(static_cast<int>(a));
-        sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
-        draw_plot->setCropAutoConfirm(false);
-        draw_plot->setMode(InteractionMode::Pan);
-        btn_draw->setText("Draw on plot →");
-        btn_draw->setEnabled(true);
-    });
-    QObject::connect(cfg, &QDialog::finished, cfg, [=](int) {
-        if (!draw_plot || btn_draw->isEnabled()) return;   // only a drawing this dialog started
-        draw_plot->setCropAutoConfirm(false);
-        if (draw_plot->mode() == InteractionMode::CropSelect)
-            draw_plot->setMode(InteractionMode::Pan);
-    });
+    // the same units as the spin boxes).
+    fl_samples->addRow(makeDrawOnPlotButton(*wsp, cfg, cfg_file,
+        "Switch the main plot to crop-select mode and drag the region to "
+        "run CPA over — releasing the mouse sets First sample and Count.",
+        [=](int64_t a, int64_t b) {
+            sp_s_first->setValue(static_cast<int>(a));
+            sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
+        }));
 
     auto* grp_hyp = new QGroupBox("Hypotheses");
     auto* fl_hyp  = new QFormLayout(grp_hyp);
@@ -531,46 +485,18 @@ void runCpaDialog(Workspace& ws) {
     mem->bind(sp_m, "hypotheses");
     QObject::connect(cfg, &QObject::destroyed, cfg, [mem]() { delete mem; });
 
-    // Alignment shifts option — populated by the last "Use Alignment for This Dataset"
-    // run. Tiled alignment isn't supported here yet, so it counts as "no
-    // alignment" (checkbox off and disabled, with its own tooltip).
-    const bool has_alignment  = (src.alignment.n_samples > 0) && (src.alignment.tile_size <= 0);
-    const bool tiled_alignment = (src.alignment.n_samples > 0) && (src.alignment.tile_size > 0);
-    const int  n_align_discarded = static_cast<int>(std::count(
-        src.alignment.shifts.begin(), src.alignment.shifts.end(), kAlignDiscardShift));
+    // Alignment shifts option — populated by the last "Use Alignment for This
+    // Dataset" run. Tiled alignment isn't supported here yet.
     const int32_t align_first = src.alignment.first_trace;
     const std::vector<int32_t> align_shifts = src.alignment.shifts;
-    const int64_t align_s_first = src.alignment.first_sample, align_s_count = src.alignment.n_samples;
-    auto* grp_align  = new QGroupBox("Alignment");
-    auto* fl_align   = new QFormLayout(grp_align);
-    auto* chk_shifts = new QCheckBox("Apply last alignment shifts");
-    chk_shifts->setChecked(has_alignment);
-    chk_shifts->setEnabled(has_alignment);
-    chk_shifts->setToolTip(tiled_alignment
-        ? "The last alignment run used tiling — CPA doesn't support tiled alignment yet."
-        : has_alignment
-              ? QString("Use shifts from the last alignment run (%1 traces from %2, samples %3–%4). "
-                        "Ticking it fills in the aligned range; you can then narrow the traces and "
-                        "samples to any part of it. Traces outside the alignment are left out.%5")
-                    .arg(align_shifts.size()).arg(align_first)
-                    .arg(align_s_first).arg(align_s_first + align_s_count - 1)
-                    .arg(n_align_discarded > 0
-                             ? QString(" %1 of those are marked discarded and will be skipped.").arg(n_align_discarded)
-                             : QString())
-              : "No alignment has been applied to the main view yet.");
-    fl_align->addRow(chk_shifts);
-
-    // Ticking fills in the aligned range as a starting point; the ranges
-    // stay editable, since each trace's shift is looked up by its own index.
-    auto applyAlignmentToSpinboxes = [=](bool on) {
-        if (!on) return;
-        sp_first ->setValue(align_first);
-        sp_count ->setValue(static_cast<int>(align_shifts.size()));
-        sp_s_first->setValue(static_cast<int>(align_s_first));
-        sp_s_count->setValue(static_cast<int>(align_s_count));
-    };
-    QObject::connect(chk_shifts, &QCheckBox::toggled, cfg, applyAlignmentToSpinboxes);
-    if (has_alignment) applyAlignmentToSpinboxes(true);  // apply immediately if pre-checked
+    AlignmentGroupOptions al_opt;
+    al_opt.allow_tiled = false;
+    al_opt.s_first = sp_s_first;
+    al_opt.s_count = sp_s_count;
+    const AlignmentGroup al_group = addAlignmentGroup(nullptr, src.alignment, h.num_samples,
+                                                      sp_first, sp_count, al_opt);
+    QCheckBox* chk_shifts = al_group.apply;
+    QGroupBox* grp_align = al_group.box;
 
     auto* cfg_bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     cfg_bb->button(QDialogButtonBox::Ok)->setText("Run CPA");
