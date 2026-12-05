@@ -133,22 +133,33 @@ void keepRange(std::vector<float>& score, int64_t lo, int64_t hi) {
 
 std::vector<int32_t> topK(const std::vector<float>& score, int k, int min_dist) {
     // NaN or ±inf scores (a constant sample, too few traces) never win.
-    auto key = [&](int32_t i) {
-        const float s = score[static_cast<size_t>(i)];
-        return std::isfinite(s) ? s : -std::numeric_limits<float>::infinity();
-    };
     std::vector<int32_t> order;
     order.reserve(score.size());
     for (int32_t i = 0; i < static_cast<int32_t>(score.size()); i++) if (std::isfinite(score[static_cast<size_t>(i)])) order.push_back(i);
-    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return key(a) > key(b); });
+    // Highest first, ties by position: the order a stable sort of the positions gives.
+    auto before = [&](int32_t a, int32_t b) {
+        const float sa = score[static_cast<size_t>(a)], sb = score[static_cast<size_t>(b)];
+        return sa > sb || (sa == sb && a < b);
+    };
+    const int dist = std::max(1, min_dist);
     std::vector<int32_t> out;
-    for (int32_t s : order) {
-        if (static_cast<int>(out.size()) >= k) break;
-        bool ok = true;
-        for (int32_t p : out) if (std::abs(p - s) < std::max(1, min_dist)) { ok = false; break; }
-        if (ok) out.push_back(s);
+    if (k <= 0 || order.empty()) return out;
+    // Only the best few candidates are ever looked at: sort just those, and
+    // more of them when too many fall within min_dist of a chosen point.
+    const size_t n = order.size();
+    size_t m = std::min(n, std::max<size_t>(256, static_cast<size_t>(k) * static_cast<size_t>(dist) * 4));
+    for (;;) {
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(m), order.end(), before);
+        out.clear();
+        for (size_t c = 0; c < m && static_cast<int>(out.size()) < k; c++) {
+            const int32_t s = order[c];
+            bool ok = true;
+            for (int32_t p : out) if (std::abs(p - s) < dist) { ok = false; break; }
+            if (ok) out.push_back(s);
+        }
+        if (static_cast<int>(out.size()) >= k || m == n) return out;
+        m = std::min(n, m * 4);
     }
-    return out;
 }
 
 }  // namespace ta

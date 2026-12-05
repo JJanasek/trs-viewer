@@ -13,6 +13,7 @@
 #include <QString>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -85,6 +86,19 @@ bool pipelineFromChain(const std::string& path, std::vector<std::shared_ptr<ITra
     QString qerr;
     if (!loadChain(QString::fromStdString(path), steps, qerr)) { err = qerr.toStdString(); return false; }
     return pipelineFromSteps(steps, path, out, err);
+}
+
+std::string shiftsHash(const std::vector<int32_t>& shifts) {
+    if (shifts.empty()) return {};
+    uint64_t h = 1469598103934665603ULL;
+    for (int32_t s : shifts)
+        for (int b = 0; b < 4; b++) {
+            h ^= (static_cast<uint32_t>(s) >> (8 * b)) & 0xffu;
+            h *= 1099511628211ULL;
+        }
+    char buf[17];
+    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
+    return buf;
 }
 
 void shuffleTraces(std::vector<int32_t>& v, uint64_t seed) {

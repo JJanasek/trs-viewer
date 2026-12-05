@@ -1,0 +1,78 @@
+#pragma once
+// Points of interest for the GUI: per-variable class statistics (the same
+// ta::ClassStats as `trs-cli ta poi`), from the active tab's traces or a CLI
+// stats.npz, scored with any method without another pass over the traces; or
+// the fixed score curves of a CLI poi.npz. See modules/poi/poi_gui.cpp.
+
+#include "processing.h"
+#include "ta/class_stats.h"
+#include "ta/poi.h"
+
+#include <QJsonObject>
+#include <QString>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct PoiResult {
+    std::vector<ta::Variable> vars;              // name, classes, class values
+    std::vector<std::pair<int64_t, int64_t>> range;   // per variable: where points may be, in samples
+    ta::ClassStats stats;
+    bool have_stats = false;
+    std::map<std::string, std::vector<float>> fixed;   // poi.npz: method → V × L scores
+    int64_t L = 0;                               // samples of the curves
+    int64_t first_sample = 0, raw_ns = 0;        // the raw window they come from
+    bool keeps_positions = true;                 // sample i is raw sample first_sample + i
+    int64_t traces = 0;
+    int64_t dropped_require = 0, dropped_shift = 0;   // left out before reading (label 0, outside the alignment)
+    ta::DropCounts drops;                        // left out while reading (edges, unreadable, NaN)
+    QJsonObject meta;                            // what it was made from (the CLI's keys)
+
+    // The methods it can score: all (binary-only T included) with statistics,
+    // the file's own without.
+    std::vector<ta::PoiMethod> methods() const;
+    // Variable v's score curve, NaN outside its range. False when it can't be
+    // scored (T of a non-binary variable, fewer than 2 classes with enough traces).
+    bool score(size_t v, ta::PoiMethod m, int min_count, std::vector<float>& out, std::string& err) const;
+};
+
+// What to read from a trace file: the tab's file, its pipeline (clones), and
+// the per-trace shifts of its alignment (empty: none; kAlignDiscardShift
+// leaves the trace out).
+struct PoiRun {
+    std::vector<std::string> paths;              // the file as the tab opened it (a combined set: its parts)
+    int64_t expect_traces = 0;                   // the tab's trace count, checked after reopening (0: don't)
+    std::vector<std::shared_ptr<ITransform>> pipeline;
+    std::vector<int32_t> shifts;                 // per trace of the file
+    int32_t first = 0, count = 0;                // traces
+    int64_t first_sample = 0, raw_ns = 0;        // raw window
+    std::vector<std::string> targets;            // "r_prep[7]:bits", ...
+    std::string require;                         // a label: traces where it is 0 are left out
+};
+
+// Bytes the statistics of `run` will need (variables × the samples read,
+// target windows included), or -1 with err when the targets don't parse or
+// can't be used (a target window with a pipeline).
+int64_t poiStatsBytes(const PoiRun& run, std::string& err);
+
+// One pass over the traces into out.stats. threads: OpenMP threads. Fails
+// when fewer than 2 traces were left to read (all at an edge, say).
+bool computePoi(const PoiRun& run, int threads, int64_t mem_budget,
+                const std::function<bool(int64_t, int64_t)>& progress, PoiResult& out, std::string& err);
+
+// A CLI file: stats.npz (`ta poi --stats-out`, or saved here) or poi.npz
+// (`ta poi --out`). For stats, `h` (when given) supplies the variables' class
+// values from the targets in its meta; otherwise class indices stand in.
+bool loadPoiFile(const std::string& path, const TrsHeader* h, PoiResult& out, std::string& err);
+
+// Statistics as `ta poi --stats-in` reads them.
+bool savePoiStats(const std::string& path, const PoiResult& r, std::string& err);
+
+// Scores and points as `ta poi --out` writes them (score_<m>, pois_<m>, meta).
+bool savePoiFile(const std::string& path, const PoiResult& r, const std::vector<ta::PoiMethod>& methods, int k,
+                 int min_dist, int min_count, std::string& err);

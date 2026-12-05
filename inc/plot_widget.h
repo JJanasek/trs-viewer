@@ -113,6 +113,23 @@ struct TraceEntry {
 };
 
 // ---------------------------------------------------------------------------
+// Instruction track: a strip under the plot showing what code ran where —
+// function calls when zoomed out, single instructions when zoomed in. Built
+// by modules/timeline from an emulator's timeline; the plot only draws it.
+// Positions are in the plot's own sample units (as setViewRange()).
+// ---------------------------------------------------------------------------
+struct InstructionTrack {
+    struct Span { double start = 0, end = 0; uint32_t row = 0; uint16_t color = 0; };
+    std::vector<Span>   instructions;   // sorted by start, not overlapping
+    std::vector<Span>   functions;      // one per call, sorted, not overlapping
+    std::vector<QColor> palette;        // Span::color indexes it
+    std::vector<double> anchors;        // pinned positions, drawn as markers
+    // Text inside a span (when it fits) and its tooltip; function = which list.
+    std::function<QString(const Span&, bool function)> label;
+    std::function<QString(const Span&, bool function)> tooltip;
+};
+
+// ---------------------------------------------------------------------------
 // PlotWidget
 // ---------------------------------------------------------------------------
 class PlotWidget : public QWidget {
@@ -237,6 +254,27 @@ public:
     void setAxisMeta(double seconds_per_sample, int64_t raw_offset = 0,
                      double y_scale = 0.0, const QString& y_unit = {});
 
+    // An in-memory trace's samples (a result curve); nullptr for file traces.
+    std::shared_ptr<const std::vector<float>> memTrace(int idx) const {
+        return idx >= 0 && idx < traceCount() ? traces_[static_cast<size_t>(idx)].mem_data : nullptr;
+    }
+    double  axisSecondsPerSample() const { return meta_dt_; }
+    int64_t axisRawOffset() const { return meta_raw_offset_; }
+    // Whether setAxisMeta() was called: index + axisRawOffset() is then the
+    // raw sample. False on result tabs whose x axis isn't raw samples (a
+    // resampling pipeline, joined patterns), where the offset is just 0.
+    bool    axisPositionsKnown() const { return meta_known_; }
+
+    // setViewRange() for a jump the user asked for (a click on a table row,
+    // a function span), with an undo snapshot first, like a zoom gesture.
+    void    jumpToRange(int64_t start, int64_t end);
+
+    // The instruction strip (nullptr removes it) and a highlighted range
+    // across the plot (start >= end: none), in plot sample units.
+    void    setInstructionTrack(std::shared_ptr<const InstructionTrack> track);
+    const std::shared_ptr<const InstructionTrack>& instructionTrack() const { return track_; }
+    void    setHighlightBand(double start, double end);
+
     // Right-click on a plot: Export Figure… / Copy Figure (figure_dialog.h).
 
     // Per-trace sample shifts (set by AlignDrag; also settable programmatically)
@@ -267,6 +305,12 @@ signals:
     // Emitted once per view-change gesture (debounced for wheel scroll).
     // Connect to saveSnapshot() for undo support.
     void beforeViewChange();
+    // A click on the instruction strip: the span's row, and whether it was
+    // a function span (zoomed out) or an instruction.
+    void instructionClicked(int row, bool function);
+    // A curve was added, replaced or removed, or the axis meta changed: what
+    // reads memTrace() or the axis (the instruction ranking) should look again.
+    void dataChanged();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -347,11 +391,23 @@ private:
     std::vector<std::pair<int64_t,int64_t>> crop_ranges_;
     std::vector<bool> crop_range_is_repeat_; // parallel to crop_ranges_; see addCropRange
 
+    // Instruction strip (InstructionTrack) and the highlighted band
+    std::shared_ptr<const InstructionTrack> track_;
+    double  highlight_start_ = 0, highlight_end_ = 0;
+    static constexpr int kTrackH = 30;
+    int     trackH() const { return track_ ? kTrackH : 0; }
+    QRect   trackRect(const QRect& pr) const;
+    // Which track span is under x (pixel), and from which list; nullptr if none.
+    const InstructionTrack::Span* trackSpanAt(int x, const QRect& pr, bool& function) const;
+    bool    trackShowsFunctions(const QRect& pr) const;
+    void    drawTrack(QPainter& p, const QRect& pr);
+
     // Match-marker overlay (read-only, e.g. template-match hits)
     std::vector<std::pair<int64_t,int64_t>> match_markers_;
     std::vector<PatternBand> pattern_bands_;
     double  meta_dt_ = 0.0, meta_y_scale_ = 0.0;
     int64_t meta_raw_offset_ = 0;
+    bool    meta_known_ = false;
     QString meta_y_unit_;
 
     // Pending cut selection (CropSelect mode: drag sets this, Enter confirms it)

@@ -51,6 +51,7 @@ QJsonObject statsIdentity(const PoiStep& step, const Dataset& ds, const Variable
     m["pipeline"] = pipelineJson(step.data.chain);
     m["shifts"] = !step.data.shifts.empty();
     m["shift_source"] = QString::fromStdString(ds.shift_source);
+    m["shifts_hash"] = QString::fromStdString(shiftsHash(ds.shifts));
     return m;
 }
 
@@ -136,6 +137,17 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
     if (!fitsBudget(need, budget, "statistics", kNarrowAdvice, err)) return false;
 
     const QJsonObject ident = statsIdentity(step, ds, vs);
+    // Not compared when merging: each variable's window, and whether sample i is raw sample first_sample + i.
+    QJsonObject extra;
+    {
+        QJsonArray ranges;
+        for (const Variable& v : vs.vars) {
+            const auto& r = range[static_cast<size_t>(v.spec)];
+            ranges.append(QJsonArray{static_cast<double>(r.first), static_cast<double>(r.second)});
+        }
+        extra["var_ranges"] = ranges;
+        extra["keeps_positions"] = keepsSamplePositions(ds.pipeline);
+    }
     ClassStats st(vs.vars, ds.L);
     DropCounts drops;
     if (!accumulate(ds, vs, st, budget - need,
@@ -146,7 +158,11 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
         ClassStats old;
         QJsonObject old_meta;
         if (!loadStats(step.stats_in, old, old_meta, err)) return false;
-        for (const char* key : {"variables", "first_sample", "raw_ns", "samples", "pipeline", "shifts", "shift_source"})
+        // The shifts by their values when both files say them (the GUI's come from no file),
+        // else by the file they came from.
+        const bool by_hash = old_meta.contains("shifts_hash");
+        for (const char* key : {"variables", "first_sample", "raw_ns", "samples", "pipeline", "shifts",
+                                by_hash ? "shifts_hash" : "shift_source"})
             if (old_meta.value(key) != ident.value(key)) {
                 err = step.stats_in + ": made with a different " + key + " than this run.";
                 return false;
@@ -156,6 +172,7 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
     }
     if (!step.stats_out.empty()) {
         QJsonObject m = ident;
+        for (auto it = extra.begin(); it != extra.end(); ++it) m[it.key()] = it.value();
         m["traces"] = static_cast<double>(st.total());
         if (!saveStats(step.stats_out, st, m, err)) return false;
     }
@@ -163,6 +180,7 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
     const size_t V = vs.vars.size();
     NpzEntries out;
     QJsonObject meta = ident;
+    for (auto it = extra.begin(); it != extra.end(); ++it) meta[it.key()] = it.value();
     meta["format"] = "trs-ta-poi";
     meta["version"] = 1;
     meta["traces"] = static_cast<double>(st.total());

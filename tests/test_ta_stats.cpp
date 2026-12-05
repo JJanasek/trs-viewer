@@ -332,3 +332,29 @@ TEST(TaDataset, RangesAndShuffle) {
     EXPECT_EQ(sorted[49], 49);
     EXPECT_NE(a[0] + a[1] * 50, 0 + 1 * 50);
 }
+
+// topK sorts only the best candidates: the same points as sorting them all
+// (stable, highest first) and suppressing within min_dist.
+TEST(TaPoi, TopKMatchesAFullSort) {
+    std::mt19937 rng(3);
+    for (int round = 0; round < 200; round++) {
+        const int n = 1 + static_cast<int>(rng() % 3000);
+        std::vector<float> s(static_cast<size_t>(n));
+        for (auto& x : s) {
+            const unsigned r = rng() % 20;
+            x = r == 0 ? std::nanf("") : static_cast<float>(rng() % (round % 2 ? 5 : 1000));   // ties in odd rounds
+        }
+        const int k = 1 + static_cast<int>(rng() % 40), dist = 1 + static_cast<int>(rng() % 200);
+        std::vector<int32_t> order;
+        for (int i = 0; i < n; i++) if (std::isfinite(s[static_cast<size_t>(i)])) order.push_back(i);
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return s[static_cast<size_t>(a)] > s[static_cast<size_t>(b)]; });
+        std::vector<int32_t> want;
+        for (int32_t c : order) {
+            if (static_cast<int>(want.size()) >= k) break;
+            bool ok = true;
+            for (int32_t p : want) if (std::abs(p - c) < dist) { ok = false; break; }
+            if (ok) want.push_back(c);
+        }
+        EXPECT_EQ(ta::topK(s, k, dist), want) << "round " << round;
+    }
+}

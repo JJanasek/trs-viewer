@@ -29,6 +29,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPointer>
 #include <QProgressDialog>
@@ -136,6 +137,7 @@ public:
                 if (v.toBool()) rb->setChecked(true);
             }
             else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) ab->setChecked(v.toBool());
+            else if (auto* le = qobject_cast<QLineEdit*>(f.w)) le->setText(v.toString());
         }
     }
 
@@ -148,6 +150,7 @@ public:
             else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(f.w)) v = dsp->value();
             else if (auto* cb = qobject_cast<QComboBox*>(f.w))       v = cb->currentIndex();
             else if (auto* ab = qobject_cast<QAbstractButton*>(f.w)) v = ab->isChecked();
+            else if (auto* le = qobject_cast<QLineEdit*>(f.w))       v = le->text();
             if (v.isValid()) st.setValue(prefix_ + f.key, v);
         }
     }

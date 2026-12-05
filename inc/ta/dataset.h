@@ -74,6 +74,11 @@ bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err);
 bool openDatasetFor(const DataSpec& spec, const std::vector<std::string>& targets, Dataset& ds,
                     std::vector<std::pair<int64_t, int64_t>>& range, std::string& err);
 
+// A fingerprint of per-trace shifts (FNV-1a over the values; "" for none),
+// so statistics made with the same alignment can be told apart from others
+// whatever file the shifts came from.
+std::string shiftsHash(const std::vector<int32_t>& shifts);
+
 // A deterministic shuffle, the same on every platform (splitmix64 + Fisher-Yates).
 void shuffleTraces(std::vector<int32_t>& v, uint64_t seed);
 

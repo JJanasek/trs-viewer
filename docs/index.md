@@ -26,9 +26,11 @@ analyses over the result — each in its own tab, several files at a time.
 | **[CPA](features/cpa.md)** | Correlation power analysis with a Python leakage model |
 | **[Average trace](features/average.md)** | Mean ± σ over a range of traces, all together or per t-test group, with the difference of means |
 | **[SNR](features/snr.md)** · **[Static SNR](features/static-snr.md)** | Per-sample signal-to-noise |
+| **[Points of interest](features/points-of-interest.md)** | SNR, SOST, SOSD, t, correlation or F per label variable, with the points chosen live and the instruction under each; the same statistics as `trs-cli ta poi` |
 | **[Cross-correlation](features/xcorr.md)** · **[Heatmap](features/heatmap.md)** | Trace similarity matrices, with red-box peak annotations that export with the figure |
 | **[FFT](features/fft.md)** | Averaged spectra over a selected region |
 | **[Narrowband interference](features/interference.md)** | Find and remove carriers, switcher combs and clock harmonics; see which frequencies actually leak |
+| **[Instruction timeline](features/instruction-timeline.md)** | Which firmware instruction ran at each sample, from the ELF, as a strip under any plot |
 | **[Figures](features/figures.md)** | Publication-ready PDF / SVG / PNG of any plot, sized for papers (Springer, CHES/TCHES, IEEE), theses and slides |
 | **[Export](features/export.md)** · **[Dataset export](features/export-dataset.md)** | TRS, NPY and NPZ out |
 | **[Chain editor](features/chain.md)** | Save a whole workflow and replay it with one click |
