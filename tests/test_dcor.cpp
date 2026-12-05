@@ -282,17 +282,11 @@ TEST(DcorRun, EightBitSamplesUseTheHistogramPath) {
     }
     const std::string path = (std::filesystem::temp_directory_path() / "trs_viewer_test_dcor_int8.trs").string();
     {
-        std::ofstream o(path, std::ios::binary);
-        auto u8 = [&](int v) { const char c = static_cast<char>(v); o.write(&c, 1); };
-        u8(0x41); u8(4); u8(nt & 0xFF); u8(nt >> 8); u8(0); u8(0);
-        u8(0x42); u8(4); u8(ns); u8(0); u8(0); u8(0);
-        u8(0x43); u8(1); u8(0x01);
-        u8(0x44); u8(2); u8(1); u8(0);
-        u8(0x5F); u8(0);
-        for (int t = 0; t < nt; t++) {
-            u8(d[static_cast<size_t>(t)]);
-            o.write(reinterpret_cast<const char*>(raw.data() + static_cast<size_t>(t) * ns), ns);
-        }
+        trs_test::Bytes b = trs_test::trsHeader(nt, ns, 0x01, 1);
+        b.endHeader();
+        for (int t = 0; t < nt; t++)
+            b.u8(d[static_cast<size_t>(t)]).raw(raw.data() + static_cast<size_t>(t) * ns, static_cast<size_t>(ns));
+        trs_test::saveBytes(path, b);
     }
     TrsFile i8, f32;
     std::string e;

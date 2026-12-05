@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "support/trs_test.h"
 #include "snr.h"
 #include "ta/class_stats.h"
 #include "ta/config.h"
@@ -21,25 +22,19 @@ namespace {
 
 // n traces × ns samples; labels: lam (8 bytes) and w (int16 element).
 // Bit 13 of lam leaks at sample 7, the HW of lam[2] at sample 11.
-struct Synthetic {
-    static constexpr int ns = 24, dl = 10;
-    int n;
-    std::vector<float> x;
-    std::vector<uint8_t> data;
-    TrsFile file;
-    explicit Synthetic(int n_traces, uint32_t seed = 1) : n(n_traces) {
+struct Synthetic : trs_test::TraceSet {
+    static constexpr int kNs = 24, kDl = 10;
+    explicit Synthetic(int n_traces, uint32_t seed = 1) : TraceSet(n_traces, kNs, kDl) {
         std::mt19937 rng(seed);
         std::normal_distribution<float> noise(0.0f, 1.0f);
-        x.resize(static_cast<size_t>(n) * ns);
-        data.resize(static_cast<size_t>(n) * dl);
         for (int t = 0; t < n; t++) {
-            uint8_t* d = data.data() + static_cast<size_t>(t) * dl;
-            for (int b = 0; b < dl; b++) d[b] = static_cast<uint8_t>(rng());
-            for (int s = 0; s < ns; s++) x[static_cast<size_t>(t) * ns + s] = 1000.0f + noise(rng);
-            x[static_cast<size_t>(t) * ns + 7] += 0.8f * ((d[1] >> 5) & 1);
-            x[static_cast<size_t>(t) * ns + 11] += 0.5f * static_cast<float>(__builtin_popcount(d[2]));
+            uint8_t* d = data(t);
+            for (int b = 0; b < kDl; b++) d[b] = static_cast<uint8_t>(rng());
+            for (int s = 0; s < kNs; s++) at(t, s) = 1000.0f + noise(rng);
+            at(t, 7) += 0.8f * ((d[1] >> 5) & 1);
+            at(t, 11) += 0.5f * static_cast<float>(__builtin_popcount(d[2]));
         }
-        file.openFromArray(x.data(), n, ns, "synthetic", data.data(), dl);
+        open("synthetic");
         TrsTraceParam lam; lam.offset = 0; lam.length = 8; lam.count = 8; lam.type = TrsParamType::BYTE;
         TrsTraceParam w;   w.offset = 8;   w.length = 2; w.count = 1; w.type = TrsParamType::SHORT;
         file.setParamMap({{"lam", lam}, {"w", w}});
@@ -52,11 +47,11 @@ struct Synthetic {
 };
 
 ta::ClassStats statsOf(const Synthetic& s, const ta::VariableSet& vs, int block) {
-    ta::ClassStats st(vs.vars, Synthetic::ns);
+    ta::ClassStats st(vs.vars, Synthetic::kNs);
     const size_t V = vs.vars.size();
     for (int b0 = 0; b0 < s.n; b0 += block) {
         const int nb = std::min(block, s.n - b0);
-        st.add(s.x.data() + static_cast<size_t>(b0) * Synthetic::ns, nb, vs.classes.data() + static_cast<size_t>(b0) * V);
+        st.add(s.row(b0), nb, vs.classes.data() + static_cast<size_t>(b0) * V);
     }
     return st;
 }
@@ -95,7 +90,7 @@ TEST(TaTarget, BitNumberingMatchesLittleEndianWords) {
     EXPECT_EQ(vs.vars[37].name, "lam.b37");
     const size_t V = vs.vars.size();
     for (int t = 0; t < s.n; t++) {
-        const uint8_t* d = s.data.data() + static_cast<size_t>(t) * Synthetic::dl;
+        const uint8_t* d = s.data(t);
         uint32_t w0;
         std::memcpy(&w0, d, 4);
         const uint16_t* c = vs.classes.data() + static_cast<size_t>(t) * V;
@@ -126,7 +121,7 @@ TEST(TaTarget, ByteTargetsOnTheLastByteOfAWideLabel) {
     const size_t V = vs.vars.size();
     ASSERT_EQ(V, 4u);   // two bytes of w, each as byte and as HW
     for (int t = 0; t < s.n; t++) {
-        const uint8_t* d = s.data.data() + static_cast<size_t>(t) * Synthetic::dl;
+        const uint8_t* d = s.data(t);
         const uint16_t* c = vs.classes.data() + static_cast<size_t>(t) * V;
         EXPECT_EQ(c[0], d[8]);
         EXPECT_EQ(c[1], d[9]);
@@ -154,18 +149,18 @@ TEST(TaStats, MatchesDirectComputationForAnyBlocksAndThreads) {
         for (int32_t c = 0; c < vs.vars[v].n_classes; c++) {
             // naive two-pass mean and variance
             double n = 0, sum = 0;
-            for (int t = 0; t < s.n; t++) if (vs.classes[static_cast<size_t>(t) * V + v] == c) { n++; sum += s.x[static_cast<size_t>(t) * Synthetic::ns + 7]; }
+            for (int t = 0; t < s.n; t++) if (vs.classes[static_cast<size_t>(t) * V + v] == c) { n++; sum += s.at(t, 7); }
             EXPECT_EQ(one.count(v, c), static_cast<int64_t>(n));
             if (n < 2) continue;
             const double mean = sum / n;
             double ss = 0;
             for (int t = 0; t < s.n; t++) if (vs.classes[static_cast<size_t>(t) * V + v] == c) {
-                const double d = s.x[static_cast<size_t>(t) * Synthetic::ns + 7] - mean;
+                const double d = s.at(t, 7) - mean;
                 ss += d * d;
             }
             EXPECT_NEAR(one.mean(v, c, 7), mean, 1e-9);
             EXPECT_NEAR(one.var(v, c, 7), ss / (n - 1), 1e-9);
-            for (int64_t smp = 0; smp < Synthetic::ns; smp++) {
+            for (int64_t smp = 0; smp < Synthetic::kNs; smp++) {
                 EXPECT_NEAR(blocks.mean(v, c, smp), one.mean(v, c, smp), 1e-9);
                 EXPECT_NEAR(blocks.var(v, c, smp), one.var(v, c, smp), 1e-9);
             }
@@ -179,18 +174,18 @@ TEST(TaStats, MergingHalvesEqualsAll) {
     ASSERT_TRUE(ta::buildVariables({"lam[1]:bits", "lam[2]:hw"}, s.file, s.all(), vs, err)) << err;
     const ta::ClassStats all = statsOf(s, vs, 200);
     const size_t V = vs.vars.size();
-    ta::ClassStats a(vs.vars, Synthetic::ns), b(vs.vars, Synthetic::ns);
-    a.add(s.x.data(), 80, vs.classes.data());
-    b.add(s.x.data() + 80 * Synthetic::ns, 120, vs.classes.data() + 80 * V);
+    ta::ClassStats a(vs.vars, Synthetic::kNs), b(vs.vars, Synthetic::kNs);
+    a.add(s.row(0), 80, vs.classes.data());
+    b.add(s.row(80), 120, vs.classes.data() + 80 * V);
     ASSERT_TRUE(a.merge(b, err)) << err;
     EXPECT_EQ(a.total(), 200);
     for (size_t v = 0; v < V; v++)
         for (int32_t c = 0; c < vs.vars[v].n_classes; c++)
-            for (int64_t smp = 0; smp < Synthetic::ns; smp++) {
+            for (int64_t smp = 0; smp < Synthetic::kNs; smp++) {
                 EXPECT_NEAR(a.mean(v, c, smp), all.mean(v, c, smp), 1e-9);
                 EXPECT_NEAR(a.var(v, c, smp), all.var(v, c, smp), 1e-8);
             }
-    ta::ClassStats other(std::vector<ta::Variable>(vs.vars.begin(), vs.vars.begin() + 1), Synthetic::ns);
+    ta::ClassStats other(std::vector<ta::Variable>(vs.vars.begin(), vs.vars.begin() + 1), Synthetic::kNs);
     EXPECT_FALSE(a.merge(other, err));
 }
 
@@ -222,19 +217,19 @@ TEST(TaPoi, ScoresAgreeWithReferences) {
     const size_t V = vs.vars.size();
     const size_t hw = 8;   // lam[2]:hw after the 8 bits
     // SNR against SNRAccumulator
-    SNRAccumulator snr(Synthetic::ns, 9);
-    for (int t = 0; t < s.n; t++) snr.addTrace(vs.classes[static_cast<size_t>(t) * V + hw], s.x.data() + static_cast<size_t>(t) * Synthetic::ns, Synthetic::ns);
+    SNRAccumulator snr(Synthetic::kNs, 9);
+    for (int t = 0; t < s.n; t++) snr.addTrace(vs.classes[static_cast<size_t>(t) * V + hw], s.row(t), Synthetic::kNs);
     std::vector<float> ref, got;
     ASSERT_TRUE(snr.compute(ref, err)) << err;
     ASSERT_TRUE(ta::scoreVariable(st, hw, ta::PoiMethod::SNR, 1, vs.vars[hw].class_value, got, err)) << err;
-    for (int i = 0; i < Synthetic::ns; i++) EXPECT_NEAR(got[static_cast<size_t>(i)], ref[static_cast<size_t>(i)], 1e-4 * (1 + ref[static_cast<size_t>(i)]));
+    for (int i = 0; i < Synthetic::kNs; i++) EXPECT_NEAR(got[static_cast<size_t>(i)], ref[static_cast<size_t>(i)], 1e-4 * (1 + ref[static_cast<size_t>(i)]));
     // Welch t of bit 5 (variable 5) against TTestAccumulator
-    TTestAccumulator tt(Synthetic::ns);
-    for (int t = 0; t < s.n; t++) tt.addTrace(vs.classes[static_cast<size_t>(t) * V + 5], s.x.data() + static_cast<size_t>(t) * Synthetic::ns, Synthetic::ns);
+    TTestAccumulator tt(Synthetic::kNs);
+    for (int t = 0; t < s.n; t++) tt.addTrace(vs.classes[static_cast<size_t>(t) * V + 5], s.row(t), Synthetic::kNs);
     std::vector<float> tref;
     ASSERT_TRUE(tt.compute(tref, err)) << err;
     ASSERT_TRUE(ta::scoreVariable(st, 5, ta::PoiMethod::T, 1, vs.vars[5].class_value, got, err)) << err;
-    for (int i = 0; i < Synthetic::ns; i++) EXPECT_NEAR(got[static_cast<size_t>(i)], std::fabs(tref[static_cast<size_t>(i)]), 1e-3);
+    for (int i = 0; i < Synthetic::kNs; i++) EXPECT_NEAR(got[static_cast<size_t>(i)], std::fabs(tref[static_cast<size_t>(i)]), 1e-3);
     EXPECT_EQ(std::max_element(got.begin(), got.end()) - got.begin(), 7);
     // SOSD closed form equals the pairwise sum; SOST of a binary variable is t²
     std::vector<float> sosd, sost;
@@ -251,11 +246,11 @@ TEST(TaPoi, ScoresAgreeWithReferences) {
     std::vector<float> corr;
     ASSERT_TRUE(ta::scoreVariable(st, hw, ta::PoiMethod::Corr, 1, vs.vars[hw].class_value, corr, err));
     double mx = 0, my = 0;
-    for (int t = 0; t < s.n; t++) { mx += s.x[static_cast<size_t>(t) * Synthetic::ns + 11]; my += vs.classes[static_cast<size_t>(t) * V + hw]; }
+    for (int t = 0; t < s.n; t++) { mx += s.at(t, 11); my += vs.classes[static_cast<size_t>(t) * V + hw]; }
     mx /= s.n; my /= s.n;
     double sxy = 0, sxx = 0, syy = 0;
     for (int t = 0; t < s.n; t++) {
-        const double dx = s.x[static_cast<size_t>(t) * Synthetic::ns + 11] - mx, dy = vs.classes[static_cast<size_t>(t) * V + hw] - my;
+        const double dx = s.at(t, 11) - mx, dy = vs.classes[static_cast<size_t>(t) * V + hw] - my;
         sxy += dx * dy; sxx += dx * dx; syy += dy * dy;
     }
     EXPECT_NEAR(corr[11], std::fabs(sxy / std::sqrt(sxx * syy)), 1e-5);

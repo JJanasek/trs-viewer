@@ -20,25 +20,20 @@ uint8_t randomByte(int t, int b) {
 
 // Data byte 0 is something else; bytes 1..2 are the label. Bit 3 of byte 1
 // leaks at sample 20, bit 6 of byte 2 at sample 40. Bit 0 of byte 2 is never set.
-struct Fixture {
-    std::vector<float>   x;
-    std::vector<uint8_t> d;
-    TrsFile file;
-    Fixture() {
-        x.resize(static_cast<size_t>(kN) * kNS);
-        d.resize(static_cast<size_t>(kN) * kBytes);
+struct Fixture : trs_test::TraceSet {
+    Fixture() : TraceSet(kN, kNS, kBytes) {
         for (int t = 0; t < kN; t++) {
-            uint8_t* row = d.data() + static_cast<size_t>(t) * kBytes;
-            for (int b = 0; b < kBytes; b++) row[b] = randomByte(t, b);
-            row[2] &= 0xFE;
+            uint8_t* lab = data(t);
+            for (int b = 0; b < kBytes; b++) lab[b] = randomByte(t, b);
+            lab[2] &= 0xFE;
             for (int s = 0; s < kNS; s++) {
                 float v = 100.0f + noise(t, s);
-                if (s == 20 && ((row[1] >> 3) & 1)) v += 0.4f;
-                if (s == 40 && ((row[2] >> 6) & 1)) v -= 0.4f;
-                x[static_cast<size_t>(t) * kNS + s] = v;
+                if (s == 20 && ((lab[1] >> 3) & 1)) v += 0.4f;
+                if (s == 40 && ((lab[2] >> 6) & 1)) v -= 0.4f;
+                at(t, s) = v;
             }
         }
-        file.openFromArray(x.data(), kN, kNS, "scan", d.data(), kBytes);
+        open("scan");
     }
 };
 

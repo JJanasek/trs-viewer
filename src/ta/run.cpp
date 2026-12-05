@@ -68,6 +68,41 @@ bool labelsFit(const std::vector<std::string>& targets, const Dataset& ds, int64
     return true;
 }
 
+const char* const kNarrowAdvice = ". Narrow --window, use fewer targets, or raise --mem.";
+
+void setThreads(int n) {
+#ifdef _OPENMP
+    omp_set_num_threads(n);
+#else
+    (void)n;
+#endif
+}
+
+// False, with the message, when `need` bytes for `what` exceed the budget.
+bool fitsBudget(int64_t need, int64_t budget, const std::string& what, const std::string& advice,
+                std::string& err) {
+    if (need <= budget) return true;
+    err = "The " + what + " need " + formatBytes(need) + ", more than the memory budget of "
+        + formatBytes(budget) + advice;
+    return false;
+}
+
+// The progress callback of one stage, reported under `name`.
+std::function<bool(int64_t, int64_t)> stage(const Progress& progress, const char* name) {
+    return [&progress, name](int64_t d, int64_t t) { return !progress || progress(name, d, t); };
+}
+
+// The data opened and its targets' labels built, within the run's budget.
+bool openLabelled(const DataSpec& spec, const std::vector<std::string>& targets, int64_t budget,
+                  Dataset& ds, VariableSet& vs, std::string& err) {
+    return openDataset(spec, ds, err) && labelsFit(targets, ds, budget, err)
+        && buildVariables(targets, *ds.file, ds.traces, vs, err);
+}
+
+int64_t jsonInt(const QJsonObject& o, const char* key) {
+    return static_cast<int64_t>(o.value(key).toDouble());
+}
+
 void logDrops(const Log& log, const DropCounts& d) {
     if (d.total()) log("left out while reading: " + d.describe());
 }
@@ -82,16 +117,12 @@ std::string fmt(const char* f, double a, double b = 0, double c = 0) {
 
 bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
             std::string& err) {
-#ifdef _OPENMP
-    omp_set_num_threads(rs.threads);
-#endif
+    setThreads(rs.threads);
     if (step.targets.empty()) { err = "Give at least one --target."; return false; }
-    Dataset ds;
-    if (!openDataset(step.data, ds, err)) return false;
     const int64_t budget = memBudget(rs);
-    if (!labelsFit(step.targets, ds, budget, err)) return false;
+    Dataset ds;
     VariableSet vs;
-    if (!buildVariables(step.targets, *ds.file, ds.traces, vs, err)) return false;
+    if (!openLabelled(step.data, step.targets, budget, ds, vs, err)) return false;
 
     const int64_t need = ClassStats::bytes(vs.vars, ds.L);
     log("traces " + std::to_string(ds.traces.size()) + ", samples " + std::to_string(ds.L)
@@ -100,17 +131,13 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
                ? " (left out: " + std::to_string(ds.dropped_require) + " by --require, "
                      + std::to_string(ds.dropped_shift) + " without a shift)"
                : ""));
-    if (need > budget) {
-        err = "The statistics need " + formatBytes(need) + ", more than the memory budget of " + formatBytes(budget)
-            + ". Narrow --window, use fewer targets, or raise --mem.";
-        return false;
-    }
+    if (!fitsBudget(need, budget, "statistics", kNarrowAdvice, err)) return false;
 
     const QJsonObject ident = statsIdentity(step, ds, vs);
     ClassStats st(vs.vars, ds.L);
     DropCounts drops;
     if (!accumulate(ds, vs, st, budget - need,
-                    [&](int64_t d, int64_t t) { return !progress || progress("reading traces", d, t); }, drops, err))
+                    stage(progress, "reading traces"), drops, err))
         return false;
     logDrops(log, drops);
     if (!step.stats_in.empty()) {
@@ -213,17 +240,13 @@ bool modelPipeline(const QJsonObject& mm, std::vector<std::shared_ptr<ITransform
 
 bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                 std::string& err) {
-#ifdef _OPENMP
-    omp_set_num_threads(rs.threads);
-#endif
+    setThreads(rs.threads);
     if (step.targets.empty()) { err = "Give at least one --target."; return false; }
     if (step.model.empty()) { err = "Give --model, the file to write."; return false; }
-    Dataset ds;
-    if (!openDataset(step.data, ds, err)) return false;
     const int64_t budget = memBudget(rs);
-    if (!labelsFit(step.targets, ds, budget, err)) return false;
+    Dataset ds;
     VariableSet vs;
-    if (!buildVariables(step.targets, *ds.file, ds.traces, vs, err)) return false;
+    if (!openLabelled(step.data, step.targets, budget, ds, vs, err)) return false;
     const size_t V = vs.vars.size();
     const int64_t n = static_cast<int64_t>(ds.traces.size());
     if (step.linear)
@@ -255,28 +278,20 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         const int64_t need = LinearStats::bytes(vs.vars, step.basis, step.basis_bits, ds.L);
         log("profiling a linear model (" + std::string(basisName(step.basis)) + " basis) on " + std::to_string(n)
             + " traces, " + std::to_string(ds.L) + " samples, " + std::to_string(V) + " variables");
-        if (need > budget) {
-            err = "The regression statistics need " + formatBytes(need) + ", more than the memory budget of "
-                + formatBytes(budget) + ". Narrow --window, use fewer targets, or raise --mem.";
-            return false;
-        }
+        if (!fitsBudget(need, budget, "regression statistics", kNarrowAdvice, err)) return false;
         LinearStats st(vs.vars, step.basis, step.basis_bits, ds.L);
         if (!accumulateLinear(ds, vs, st, budget - need,
-                              [&](int64_t d, int64_t t) { return !progress || progress("pass 1 (regression)", d, t); }, drops, err))
+                              stage(progress, "pass 1 (regression)"), drops, err))
             return false;
         for (size_t v = 0; v < V; v++) pois[v] = topK(st.r2(v), step.k, step.min_dist);
     } else {
         const int64_t need = ClassStats::bytes(vs.vars, ds.L);
         log("profiling on " + std::to_string(n) + " traces, " + std::to_string(ds.L) + " samples, "
             + std::to_string(V) + " variables");
-        if (need > budget) {
-            err = "The statistics need " + formatBytes(need) + ", more than the memory budget of " + formatBytes(budget)
-                + ". Narrow --window, use fewer targets, or raise --mem.";
-            return false;
-        }
+        if (!fitsBudget(need, budget, "statistics", kNarrowAdvice, err)) return false;
         ClassStats st(vs.vars, ds.L);
         if (!accumulate(ds, vs, st, budget - need,
-                        [&](int64_t d, int64_t t) { return !progress || progress("pass 1 (statistics)", d, t); }, drops, err))
+                        stage(progress, "pass 1 (statistics)"), drops, err))
             return false;
         for (size_t v = 0; v < V; v++) {
             int P = step.k;
@@ -305,7 +320,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     PoiGram gram(vs.vars, pois);
     DropCounts drops2;
     if (!accumulatePois(ds, vs, gram, budget - need2,
-                        [&](int64_t d, int64_t t) { return !progress || progress("pass 2 (templates)", d, t); }, drops2, err))
+                        stage(progress, "pass 2 (templates)"), drops2, err))
         return false;
     logDrops(log, drops);
     ModelFile mf;
@@ -385,17 +400,15 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
 
 bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                std::string& err) {
-#ifdef _OPENMP
-    omp_set_num_threads(rs.threads);
-#endif
+    setThreads(rs.threads);
     if (step.model.empty()) { err = "Give --model."; return false; }
     if (step.out.empty()) { err = "Give --out, the posteriors file to write."; return false; }
     ModelFile mf;
     if (!loadModel(step.model, mf, err)) return false;
     const QJsonObject& mm = mf.meta;
-    const int64_t m_first = static_cast<int64_t>(mm.value("first_sample").toDouble());
-    const int64_t m_raw = static_cast<int64_t>(mm.value("raw_ns").toDouble());
-    const int64_t m_L = static_cast<int64_t>(mm.value("samples").toDouble());
+    const int64_t m_first = jsonInt(mm, "first_sample");
+    const int64_t m_raw = jsonInt(mm, "raw_ns");
+    const int64_t m_L = jsonInt(mm, "samples");
 
     DataSpec spec = step.data;
     spec.min_traces = 1;   // a model scores even a single trace
@@ -444,11 +457,9 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
     const int64_t per = topk ? int64_t(K) * 8 + 4 : int64_t(Cmax) * (step.format == "prob" ? 12 : 4);
     const int64_t out_bytes = n * static_cast<int64_t>(V) * (per + 12);
     const int64_t budget = memBudget(rs);
-    if (out_bytes > budget) {
-        err = "The posteriors need " + formatBytes(out_bytes) + ", more than the memory budget of " + formatBytes(budget)
-            + (topk ? "." : ". --format topk:K keeps only the K most likely classes.");
+    if (!fitsBudget(out_bytes, budget, "posteriors",
+                    topk ? "." : ". --format topk:K keeps only the K most likely classes.", err))
         return false;
-    }
 
     Posteriors P;
     P.kind = topk ? "topk" : step.format;
@@ -544,7 +555,7 @@ bool runAttack(const AttackStep& step, const RunSettings& rs, const Progress& pr
     for (int64_t i = 0; i < n; i++) pos[static_cast<size_t>(i)] = i;
     DropCounts drops;
     if (!streamRows(ds, pos, budget - out_bytes,
-                    [&](int64_t d, int64_t t) { return !progress || progress("scoring", d, t); },
+                    stage(progress, "scoring"),
                     [&](const float* x, int64_t nb, const int64_t* at) {
                         #pragma omp parallel for schedule(dynamic)
                         for (int64_t i = 0; i < nb; i++) {
@@ -906,9 +917,7 @@ double bestTemperature(const std::function<double(double)>& nll) {
 
 bool runCalibrate(const CalibrateStep& step, const RunSettings& rs, const Progress& progress, const Log& log,
                   std::string& err) {
-#ifdef _OPENMP
-    omp_set_num_threads(rs.threads);
-#endif
+    setThreads(rs.threads);
     if (step.posteriors.empty() || step.model.empty() || step.out.empty()) {
         err = "Give --posteriors (validation traces), --model and --out.";
         return false;

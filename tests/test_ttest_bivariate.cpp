@@ -20,29 +20,23 @@ constexpr int kNS = 64, kS1 = 10, kS2 = 40;
 using trs_test::gauss;
 using trs_test::u01;
 
-struct Shares {
-    std::vector<float>   samples;
-    std::vector<uint8_t> data;
+struct Shares : trs_test::TraceSet {
     std::vector<int32_t> delay;   // per-trace delay of the second share
-    TrsFile              file;
-    Shares(int nt, int jitter = 0) {
-        samples.resize(static_cast<size_t>(nt) * kNS);
-        data.resize(static_cast<size_t>(nt));
-        delay.resize(static_cast<size_t>(nt));
+    Shares(int nt, int jitter = 0) : TraceSet(nt, kNS, 1), delay(static_cast<size_t>(nt)) {
         for (int t = 0; t < nt; t++) {
             const int v = static_cast<int>(u01(t * 7 + 1) * 2);
             const int m = static_cast<int>(u01(t * 7 + 2) * 2);
             const int d = jitter ? static_cast<int>(u01(t * 7 + 3) * (jitter + 1)) : 0;
-            data[static_cast<size_t>(t)]  = static_cast<uint8_t>(v);
+            *data(t) = static_cast<uint8_t>(v);
             delay[static_cast<size_t>(t)] = d;
             for (int s = 0; s < kNS; s++) {
                 double x = 0.3 * gauss(static_cast<uint64_t>(t) * 1000 + s);
                 if (s == kS1)     x += m;
                 if (s == kS2 + d) x += m ^ v;
-                samples[static_cast<size_t>(t) * kNS + s] = static_cast<float>(x);
+                at(t, s) = static_cast<float>(x);
             }
         }
-        file.openFromArray(samples.data(), nt, kNS, "shares", data.data(), 1);
+        open("shares");
     }
 };
 
@@ -128,7 +122,7 @@ TEST(TTestBivariate, MatchesDirectComputation) {
     int cnt[2] = {0, 0};
     for (auto& w : mu) for (auto& g : w) g.assign(kNS, 0.0);
     for (int t = 0; t < 300; t++) {
-        const int g = d.data[static_cast<size_t>(t)];
+        const int g = d.bytes[static_cast<size_t>(t)];
         cnt[g]++;
         for (int s = 0; s < kNS; s++) mu[0][g][static_cast<size_t>(s)] += d.samples[static_cast<size_t>(t) * kNS + s];
     }
@@ -136,7 +130,7 @@ TEST(TTestBivariate, MatchesDirectComputation) {
     TTestAccumulator ref(4 * 5);
     std::vector<float> y(20);
     for (int t = 0; t < 300; t++) {
-        const int g = d.data[static_cast<size_t>(t)];
+        const int g = d.bytes[static_cast<size_t>(t)];
         const float* x = d.samples.data() + static_cast<size_t>(t) * kNS;
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 5; j++)
@@ -285,9 +279,9 @@ TEST(TTestBivariate, LagExtensionFollowsTheResampling) {
 TEST(TTestBivariate, SplitsOnOneBitLikeOnAFlag) {
     // The same traces with the class in bit 5 of a byte that is never 0.
     Shares flag(600);
-    std::vector<uint8_t> in_bit(flag.data.size());
-    for (size_t t = 0; t < flag.data.size(); t++)
-        in_bit[t] = static_cast<uint8_t>(0x03 | (flag.data[t] << 5));
+    std::vector<uint8_t> in_bit(flag.bytes.size());
+    for (size_t t = 0; t < flag.bytes.size(); t++)
+        in_bit[t] = static_cast<uint8_t>(0x03 | (flag.bytes[t] << 5));
     TrsFile bit_file;
     bit_file.openFromArray(flag.samples.data(), 600, kNS, "bit", in_bit.data(), 1);
 

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "support/trs_test.h"
 #include "trs_file.h"
 
 #include <cmath>
@@ -232,19 +233,13 @@ TEST(TrsFile, WillNeedIsAHarmlessHint) {
     constexpr int kTraces = 20, kSamples = 3000;   // int8, 1 data byte
     auto value = [](int t, int s) { return static_cast<int8_t>((t * 7 + s) % 101 - 50); };
     {
-        FILE* fp = std::fopen(path.c_str(), "wb");
-        ASSERT_NE(fp, nullptr);
-        auto le32 = [&](int32_t v) { std::fwrite(&v, 4, 1, fp); };
-        std::fputc(0x41, fp); std::fputc(4, fp); le32(kTraces);
-        std::fputc(0x42, fp); std::fputc(4, fp); le32(kSamples);
-        std::fputc(0x43, fp); std::fputc(1, fp); std::fputc(0x01, fp);
-        std::fputc(0x44, fp); std::fputc(2, fp); std::fputc(1, fp); std::fputc(0, fp);
-        std::fputc(0x5F, fp); std::fputc(0, fp);
+        trs_test::Bytes b = trs_test::trsHeader(kTraces, kSamples, 0x01, 1);
+        b.endHeader();
         for (int t = 0; t < kTraces; t++) {
-            std::fputc(t & 1, fp);
-            for (int s = 0; s < kSamples; s++) std::fputc(static_cast<uint8_t>(value(t, s)), fp);
+            b.u8(t & 1);
+            for (int s = 0; s < kSamples; s++) b.u8(static_cast<uint8_t>(value(t, s)));
         }
-        std::fclose(fp);
+        trs_test::saveBytes(path, b);
     }
     TrsFile f;
     std::string err;
@@ -290,22 +285,14 @@ std::string writeTrs(const std::string& name, int n_traces, int n_samples, int b
                      int declared = -1, int extra = 0, int data_len = 1) {
     const std::string path = (std::filesystem::temp_directory_path() /
                               ("trs_viewer_test_" + name)).string();
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    auto u8  = [&](int v) { const char c = static_cast<char>(v); f.write(&c, 1); };
-    auto le32 = [&](int32_t v) { for (int i = 0; i < 4; i++) u8((v >> (8 * i)) & 0xFF); };
-    u8(0x41); u8(4); le32(declared < 0 ? n_traces : declared);
-    u8(0x42); u8(4); le32(n_samples);
-    u8(0x43); u8(1); u8(0x02);                       // int16
-    u8(0x44); u8(2); u8(data_len); u8(0);
-    u8(0x5F); u8(0);
+    trs_test::Bytes b = trs_test::trsHeader(declared < 0 ? n_traces : declared, n_samples, 0x02, data_len);
+    b.endHeader();
     for (int t = 0; t < n_traces; t++) {
-        for (int d = 0; d < data_len; d++) u8((base + t) & 0xFF);
-        for (int s = 0; s < n_samples; s++) {
-            const int v = base + t * 10 + s;
-            u8(v & 0xFF); u8((v >> 8) & 0xFF);
-        }
+        for (int d = 0; d < data_len; d++) b.u8((base + t) & 0xFF);
+        for (int s = 0; s < n_samples; s++) b.u16(base + t * 10 + s);
     }
-    for (int i = 0; i < extra; i++) u8(0x7F);
+    for (int i = 0; i < extra; i++) b.u8(0x7F);
+    trs_test::saveBytes(path, b);
     return path;
 }
 
@@ -440,20 +427,7 @@ TEST(TrsFile, TraceListRoundTrip) {
 
 namespace {
 
-struct Bytes {
-    std::vector<uint8_t> b;
-    Bytes& u8(int v) { b.push_back(static_cast<uint8_t>(v)); return *this; }
-    Bytes& u16(int v) { u8(v & 0xFF); return u8((v >> 8) & 0xFF); }
-    Bytes& u32(uint32_t v) { for (int i = 0; i < 4; i++) u8(static_cast<int>((v >> (8 * i)) & 0xFF)); return *this; }
-    Bytes& raw(const void* p, size_t n) { auto* c = static_cast<const uint8_t*>(p); b.insert(b.end(), c, c + n); return *this; }
-    Bytes& str(const std::string& s) { u16(static_cast<int>(s.size())); return raw(s.data(), s.size()); }
-    Bytes& tag(int t, const Bytes& v) {
-        u8(t);
-        if (v.b.size() < 0x80) u8(static_cast<int>(v.b.size()));
-        else { u8(0x82); u16(static_cast<int>(v.b.size())); }
-        return raw(v.b.data(), v.b.size());
-    }
-};
+using trs_test::Bytes;
 
 // One trace: ttest byte, a 4-byte message, a double and a float.
 std::string writeTrsV2(const std::string& name, const std::string& long_note) {
@@ -480,7 +454,7 @@ std::string writeTrsV2(const std::string& name, const std::string& long_note) {
     h.tag(0x76, set);
     h.tag(0x41, Bytes().u32(2));
     h.tag(0x45, Bytes().u8(3));       // 3 title bytes per trace
-    h.u8(0x5F).u8(0);
+    h.endHeader();
     for (int t = 0; t < 2; t++) {
         const double tu = 1792754646.5 + t;
         const float ms = 3256.95f + static_cast<float>(t);
@@ -489,8 +463,7 @@ std::string writeTrsV2(const std::string& name, const std::string& long_note) {
         for (int s = 0; s < 4; s++) h.u8(t * 10 + s);
     }
     const std::string path = (std::filesystem::temp_directory_path() / ("trs_viewer_test_" + name)).string();
-    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(h.b.data()),
-                                                static_cast<std::streamsize>(h.b.size()));
+    trs_test::saveBytes(path, h);
     return path;
 }
 
@@ -645,27 +618,11 @@ TEST(TrsFile, ParameterMapIsWrittenAsTheHeaderReadsIt) {
 
     // A one-trace TRS file carrying those definitions.
     const std::string path = ::testing::TempDir() + "param_defs.trs";
-    FILE* fp = std::fopen(path.c_str(), "wb");
-    auto tag = [&](uint8_t t, const void* v, size_t n) {
-        std::fputc(t, fp);
-        std::fputc(static_cast<int>(n), fp);
-        std::fwrite(v, 1, n, fp);
-    };
-    const int32_t one = 1, two = 2;
-    const int16_t dl = 40;
-    const uint8_t coding = 0x14, version = 2;
-    tag(0x41, &one, 4);
-    tag(0x42, &two, 4);
-    tag(0x43, &coding, 1);
-    tag(0x44, &dl, 2);
-    tag(0x4F, &version, 1);
-    ASSERT_LT(defs.size(), 128u);
-    tag(0x77, defs.data(), defs.size());
-    std::fputc(0x5F, fp);
-    std::fputc(0, fp);
-    std::fwrite(data.data(), 1, data.size(), fp);
-    std::fwrite(samples.data(), 4, 2, fp);
-    std::fclose(fp);
+    Bytes b = trs_test::trsHeader(1, 2, 0x14, 40);
+    b.tag(0x4F, Bytes().u8(2));
+    b.tag(0x77, Bytes().raw(defs.data(), defs.size()));
+    b.endHeader().raw(data.data(), data.size()).raw(samples.data(), 2 * sizeof(float));
+    trs_test::saveBytes(path, b);
 
     TrsFile f;
     std::string err;

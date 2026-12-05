@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace trs_test {
@@ -50,8 +52,7 @@ inline std::vector<float> rowOf(const TrsFile& f, int32_t trace) {
 }
 
 // n traces of ns samples and dl data bytes each, zero to start with; open()
-// gives the TrsFile that reads them (from this object's own memory, so keep
-// it alive as long as the file is used).
+// gives the TrsFile that reads them (a copy: change the samples, open again).
 struct TraceSet {
     int32_t n, ns, dl;
     std::vector<float>   samples;
@@ -70,6 +71,11 @@ struct TraceSet {
     }
     float* row(int32_t trace) { return &at(trace, 0); }
     uint8_t* data(int32_t trace) { return bytes.data() + static_cast<size_t>(trace) * static_cast<size_t>(dl); }
+    float at(int32_t trace, int32_t sample) const {
+        return samples[static_cast<size_t>(trace) * static_cast<size_t>(ns) + static_cast<size_t>(sample)];
+    }
+    const float* row(int32_t trace) const { return samples.data() + static_cast<size_t>(trace) * static_cast<size_t>(ns); }
+    const uint8_t* data(int32_t trace) const { return bytes.data() + static_cast<size_t>(trace) * static_cast<size_t>(dl); }
 
     // Gaussian noise of sd `sigma` on every sample, reproducible by seed.
     void addNoise(float sigma, uint32_t seed = 1) {
@@ -84,5 +90,40 @@ struct TraceSet {
         return file;
     }
 };
+
+// Bytes of a file being built by hand, little-endian.
+struct Bytes {
+    std::vector<uint8_t> b;
+    Bytes& u8(int v) { b.push_back(static_cast<uint8_t>(v)); return *this; }
+    Bytes& u16(int v) { u8(v & 0xFF); return u8((v >> 8) & 0xFF); }
+    Bytes& u32(uint32_t v) { for (int i = 0; i < 4; i++) u8(static_cast<int>((v >> (8 * i)) & 0xFF)); return *this; }
+    Bytes& raw(const void* p, size_t n) { auto* c = static_cast<const uint8_t*>(p); b.insert(b.end(), c, c + n); return *this; }
+    Bytes& str(const std::string& s) { u16(static_cast<int>(s.size())); return raw(s.data(), s.size()); }
+    // A TRS header tag: short length form below 0x80, else 0x82 + 2 bytes.
+    Bytes& tag(int t, const Bytes& v) {
+        u8(t);
+        if (v.b.size() < 0x80) u8(static_cast<int>(v.b.size()));
+        else { u8(0x82); u16(static_cast<int>(v.b.size())); }
+        return raw(v.b.data(), v.b.size());
+    }
+    Bytes& endHeader() { return u8(0x5F).u8(0); }   // TRACE_BLOCK: the traces follow
+};
+
+// The usual TRS header tags: traces (0x41), samples (0x42), sample coding
+// (0x43: 0x01 int8, 0x02 int16, 0x14 float) and data bytes per trace (0x44).
+// More tags may follow; then endHeader() and the traces.
+inline Bytes trsHeader(int32_t traces, int32_t samples, int coding, int data_len) {
+    Bytes h;
+    h.tag(0x41, Bytes().u32(static_cast<uint32_t>(traces)));
+    h.tag(0x42, Bytes().u32(static_cast<uint32_t>(samples)));
+    h.tag(0x43, Bytes().u8(coding));
+    h.tag(0x44, Bytes().u16(data_len));
+    return h;
+}
+
+inline void saveBytes(const std::string& path, const Bytes& bytes) {
+    std::ofstream(path, std::ios::binary | std::ios::trunc)
+        .write(reinterpret_cast<const char*>(bytes.b.data()), static_cast<std::streamsize>(bytes.b.size()));
+}
 
 }  // namespace trs_test

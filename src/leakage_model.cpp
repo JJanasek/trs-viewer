@@ -88,33 +88,44 @@ static std::string pyErrStr() {
     return msg.empty() ? "Unknown Python error" : msg;
 }
 
+// Owns one reference; released when it goes out of scope.
+struct PyRef {
+    PyObject* p = nullptr;
+    PyRef() = default;
+    explicit PyRef(PyObject* o) : p(o) {}
+    PyRef(const PyRef&) = delete;
+    PyRef& operator=(const PyRef&) = delete;
+    ~PyRef() { Py_XDECREF(p); }
+    PyObject* get() const { return p; }
+    PyObject* release() { PyObject* o = p; p = nullptr; return o; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
+// A fresh namespace (a copy of __main__'s, so builtins are there) with the
+// user's script run in it; null, with the error, if either fails.
+static PyObject* runUserScript(const QString& code, std::string& error) {
+    PyObject* main_dict = PyModule_GetDict(PyImport_AddModule("__main__"));   // borrowed
+    PyRef d(PyDict_Copy(main_dict));
+    if (!d) { error = "Failed to allocate Python namespace"; return nullptr; }
+    const std::string src = code.toStdString();
+    PyRef res(PyRun_String(src.c_str(), Py_file_input, d.get(), d.get()));
+    if (!res) { error = pyErrStr(); return nullptr; }
+    return d.release();
+}
+
 bool LeakageModel::compile(const QString& code, std::string& error) {
     compiled_ = false;
     if (ns_dict_) { Py_DECREF(reinterpret_cast<PyObject*>(ns_dict_)); ns_dict_ = nullptr; }
 
-    // Start from a copy of __main__'s dict so builtins are inherited
-    PyObject* main_mod = PyImport_AddModule("__main__");  // borrowed
-    PyObject* main_dict = PyModule_GetDict(main_mod);      // borrowed
-    PyObject* d = PyDict_Copy(main_dict);
-    if (!d) { error = "Failed to allocate Python namespace"; return false; }
-
-    std::string code_utf8 = code.toStdString();
-    PyObject* res = PyRun_String(code_utf8.c_str(), Py_file_input, d, d);
-    if (!res) {
-        error = pyErrStr();
-        Py_DECREF(d);
-        return false;
-    }
-    Py_DECREF(res);
-
-    PyObject* fn = PyDict_GetItemString(d, "get_leakages");
+    PyRef d(runUserScript(code, error));
+    if (!d) return false;
+    PyObject* fn = PyDict_GetItemString(d.get(), "get_leakages");   // borrowed
     if (!fn || !PyCallable_Check(fn)) {
         error = "Function 'get_leakages' is not defined or not callable after exec";
-        Py_DECREF(d);
         return false;
     }
 
-    ns_dict_ = d;
+    ns_dict_ = d.release();
     compiled_ = true;
     return true;
 }
@@ -131,35 +142,29 @@ bool LeakageModel::evaluate(
 
     // Build 2D uint8 numpy array for plaintexts: (n_traces, data_len)
     npy_intp pts_dims[2] = { n_traces, std::max(data_len, 1) };
-    PyObject* pts_arr = PyArray_ZEROS(2, pts_dims, NPY_UINT8, 0);   // zeros if there is no data
+    PyRef pts_arr(PyArray_ZEROS(2, pts_dims, NPY_UINT8, 0));   // zeros if there is no data
     if (!pts_arr) { PyErr_Clear(); error = "Failed to allocate NumPy pts array"; return false; }
     if (!data_flat.empty() && data_len > 0)
-        memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject*>(pts_arr)),
+        memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject*>(pts_arr.get())),
                data_flat.data(), static_cast<size_t>(n_traces) * data_len);
 
     // Empty ciphertexts array: (n_traces, 0)
     npy_intp cts_dims[2] = { n_traces, 0 };
-    PyObject* cts_arr = PyArray_SimpleNew(2, cts_dims, NPY_UINT8);
-    if (!cts_arr) { Py_DECREF(pts_arr); PyErr_Clear(); error = "Failed to allocate NumPy cts array"; return false; }
+    PyRef cts_arr(PyArray_SimpleNew(2, cts_dims, NPY_UINT8));
+    if (!cts_arr) { PyErr_Clear(); error = "Failed to allocate NumPy cts array"; return false; }
 
-    PyObject* py_kg  = PyLong_FromLong(key_guess);
-    if (!py_kg) {
-        Py_DECREF(pts_arr); Py_DECREF(cts_arr);
-        error = pyErrStr();
-        return false;
-    }
+    PyRef py_kg(PyLong_FromLong(key_guess));
+    if (!py_kg) { error = pyErrStr(); return false; }
     // fn is borrowed from the namespace, which the model's own code could
     // rebind while it runs: hold a reference for the call.
     Py_INCREF(fn);
-    PyObject* result = PyObject_CallFunctionObjArgs(fn, pts_arr, cts_arr, py_kg, nullptr);
-    Py_DECREF(fn);
-    Py_DECREF(pts_arr); Py_DECREF(cts_arr); Py_DECREF(py_kg);
-
+    const PyRef fn_ref(fn);
+    PyRef result(PyObject_CallFunctionObjArgs(fn, pts_arr.get(), cts_arr.get(), py_kg.get(), nullptr));
     if (!result) { error = pyErrStr(); return false; }
 
     // Coerce to contiguous float32 1D array
-    PyObject* arr = PyArray_FROM_OTF(result, NPY_FLOAT32, NPY_ARRAY_IN_ARRAY);
-    Py_DECREF(result);
+    PyRef arr_ref(PyArray_FROM_OTF(result.get(), NPY_FLOAT32, NPY_ARRAY_IN_ARRAY));
+    PyObject* arr = arr_ref.get();
     if (!arr) {
         error = pyErrStr();
         if (error.empty()) error = "get_leakages() did not return a numeric array";
@@ -172,13 +177,12 @@ bool LeakageModel::evaluate(
         error = "Expected 1D array of length " + std::to_string(n_traces) + ", got shape (";
         for (int i = 0; i < nd; i++) { if (i) error += ","; error += std::to_string(sh[i]); }
         error += ")";
-        Py_DECREF(arr); return false;
+        return false;
     }
 
     out.resize(n_traces);
     memcpy(out.data(), PyArray_DATA(reinterpret_cast<PyArrayObject*>(arr)),
            static_cast<size_t>(n_traces) * sizeof(float));
-    Py_DECREF(arr);
     return true;
 }
 
@@ -186,19 +190,14 @@ bool LeakageModel::classFunction(const QString& code, const std::vector<LabelArr
                                  std::vector<int64_t>& out, int& M, std::vector<int32_t>& n_classes,
                                  std::vector<std::string>& names, std::string& error) {
     if (!py_initialized_ && !globalInit(error)) return false;
-    PyObject* main_dict = PyModule_GetDict(PyImport_AddModule("__main__"));
-    PyObject* d = PyDict_Copy(main_dict);
-    if (!d) { error = "Failed to allocate Python namespace"; return false; }
-    struct Ref { PyObject* p; ~Ref() { Py_XDECREF(p); } } dref{d};
-    const std::string src = code.toStdString();
-    PyObject* res = PyRun_String(src.c_str(), Py_file_input, d, d);
-    if (!res) { error = pyErrStr(); return false; }
-    Py_DECREF(res);
+    const PyRef dref(runUserScript(code, error));
+    if (!dref) return false;
+    PyObject* d = dref.get();
     PyObject* fn = PyDict_GetItemString(d, "get_classes");   // borrowed
     if (!fn || !PyCallable_Check(fn)) { error = "the script defines no get_classes(labels)"; return false; }
 
     PyObject* dict = PyDict_New();
-    Ref lref{dict};
+    const PyRef lref(dict);
     for (const LabelArray& l : labels) {
         int typenum = NPY_UINT8;
         switch (l.type) {
@@ -226,7 +225,7 @@ bool LeakageModel::classFunction(const QString& code, const std::vector<LabelArr
     PyObject* arr = PyArray_FROM_OTF(result, NPY_INT64, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST);
     Py_DECREF(result);
     if (!arr) { error = pyErrStr(); if (error.empty()) error = "get_classes() did not return an integer array"; return false; }
-    Ref aref{arr};
+    const PyRef aref(arr);
     const int nd = PyArray_NDIM(reinterpret_cast<PyArrayObject*>(arr));
     npy_intp* sh = PyArray_SHAPE(reinterpret_cast<PyArrayObject*>(arr));
     if ((nd != 1 && nd != 2) || sh[0] != n) {

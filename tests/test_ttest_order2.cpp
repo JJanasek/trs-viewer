@@ -20,25 +20,20 @@ constexpr int kLeak = 30;
 using trs_test::gauss;
 using trs_test::u01;
 
-struct Masked {
-    std::vector<float>   samples;
-    std::vector<uint8_t> data;
-    TrsFile              file;
-    Masked(int nt, int jitter) {
-        samples.resize(static_cast<size_t>(nt) * kNS);
-        data.resize(static_cast<size_t>(nt));
+struct Masked : trs_test::TraceSet {
+    Masked(int nt, int jitter) : TraceSet(nt, kNS, 1) {
         for (int t = 0; t < nt; t++) {
             const int v = static_cast<int>(u01(t * 7 + 1) * 2);
             const int m = static_cast<int>(u01(t * 7 + 2) * 2);
             const int j = jitter ? static_cast<int>(u01(t * 7 + 3) * (2 * jitter + 1)) - jitter : 0;
-            data[static_cast<size_t>(t)] = static_cast<uint8_t>(v);
+            *data(t) = static_cast<uint8_t>(v);
             for (int s = 0; s < kNS; s++) {
                 double x = 0.4 * gauss(static_cast<uint64_t>(t) * 1000 + s);
                 if (s == kLeak + j) x += m + (m ^ v);
-                samples[static_cast<size_t>(t) * kNS + s] = static_cast<float>(x);
+                at(t, s) = static_cast<float>(x);
             }
         }
-        file.openFromArray(samples.data(), nt, kNS, "masked", data.data(), 1);
+        open("masked");
     }
 };
 
@@ -129,7 +124,7 @@ TEST(TTestOrder2, WindowSumMatchesDirectComputation) {
     std::vector<double> mu[2] = {std::vector<double>(kNS, 0.0), std::vector<double>(kNS, 0.0)};
     int cnt[2] = {0, 0};
     for (int t = 0; t < 300; t++) {
-        const int g = d.data[static_cast<size_t>(t)];
+        const int g = d.bytes[static_cast<size_t>(t)];
         cnt[g]++;
         for (int s = 0; s < kNS; s++) mu[g][static_cast<size_t>(s)] += d.samples[static_cast<size_t>(t) * kNS + s];
     }
@@ -137,7 +132,7 @@ TEST(TTestOrder2, WindowSumMatchesDirectComputation) {
     TTestAccumulator ref(kNS);
     std::vector<float> y(kNS);
     for (int t = 0; t < 300; t++) {
-        const int g = d.data[static_cast<size_t>(t)];
+        const int g = d.bytes[static_cast<size_t>(t)];
         for (int s = 0; s < kNS; s++) {
             double sum = 0;
             for (int k = std::max(0, s - 2); k <= std::min(kNS - 1, s + 2); k++) {
