@@ -5,6 +5,7 @@
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 
 namespace ta {
@@ -21,6 +22,26 @@ bool parseReduce(const std::string& s, Reduce& r, std::string& err) {
     return true;
 }
 
+bool parseCov(const std::string& s, double& cov_pooled, std::string& err) {
+    if (s == "pooled") { cov_pooled = 1; return true; }
+    if (s == "per-class" || s == "per_class") { cov_pooled = 0; return true; }
+    if (s.rfind("shrunk:", 0) == 0) {
+        char* end = nullptr;
+        const double a = std::strtod(s.c_str() + 7, &end);
+        if (end && *end == '\0' && end != s.c_str() + 7 && a >= 0 && a <= 1) { cov_pooled = a; return true; }
+    }
+    err = "cov: pooled, per-class, or shrunk:ALPHA (ALPHA from 0 to 1: the pooled covariance's weight)";
+    return false;
+}
+
+std::string covName(double cov_pooled) {
+    if (cov_pooled >= 1) return "pooled";
+    if (cov_pooled <= 0) return "per-class";
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "shrunk:%g", cov_pooled);
+    return buf;
+}
+
 const char* reduceName(Reduce r) {
     switch (r) {
     case Reduce::Samples: return "samples";
@@ -30,22 +51,24 @@ const char* reduceName(Reduce r) {
     return "?";
 }
 
-PoiGram::PoiGram(const std::vector<Variable>& vars, std::vector<std::vector<int32_t>> pois)
-    : pois_(std::move(pois)), vars_(vars.size()) {
+PoiGram::PoiGram(const std::vector<Variable>& vars, std::vector<std::vector<int32_t>> pois, bool per_class)
+    : pois_(std::move(pois)), vars_(vars.size()), per_class_(per_class) {
     for (size_t v = 0; v < vars.size(); v++) {
         const int64_t P = static_cast<int64_t>(pois_[v].size()), C = vars[v].n_classes;
         vars_[v].shift = Eigen::VectorXd::Zero(P);
         vars_[v].class_sum = Eigen::MatrixXd::Zero(C, P);
         vars_[v].class_n = Eigen::VectorXd::Zero(C);
         vars_[v].gram = Eigen::MatrixXd::Zero(P, P);
+        if (per_class_) vars_[v].class_gram.assign(static_cast<size_t>(C), Eigen::MatrixXd::Zero(P, P));
     }
 }
 
-int64_t PoiGram::bytes(const std::vector<Variable>& vars, const std::vector<std::vector<int32_t>>& pois) {
+int64_t PoiGram::bytes(const std::vector<Variable>& vars, const std::vector<std::vector<int32_t>>& pois, bool per_class) {
     int64_t b = 0;
     for (size_t v = 0; v < vars.size(); v++) {
-        const int64_t P = static_cast<int64_t>(pois[v].size());
-        b += 8 * (P * P + vars[v].n_classes * (P + 1) + P);
+        const int64_t P = static_cast<int64_t>(pois[v].size()), C = vars[v].n_classes;
+        b += 8 * (P * P + C * (P + 1) + P);
+        if (per_class) b += 8 * C * P * P;
     }
     return b;
 }
@@ -74,6 +97,17 @@ void PoiGram::add(const float* x, int64_t nb, int64_t ns, const uint16_t* classe
             const uint16_t c = classes[i * V + v];
             g.class_sum.row(c) += X.row(i);
             g.class_n(c) += 1;
+        }
+        if (per_class_) {
+            // Each class's rows of the block together, then one update per class.
+            std::vector<std::vector<int64_t>> rows(g.class_gram.size());
+            for (int64_t i = 0; i < nb; i++) rows[classes[i * V + v]].push_back(i);
+            for (size_t c = 0; c < rows.size(); c++) {
+                if (rows[c].empty()) continue;
+                Eigen::MatrixXd Xc(static_cast<Eigen::Index>(rows[c].size()), P);
+                for (size_t r = 0; r < rows[c].size(); r++) Xc.row(static_cast<Eigen::Index>(r)) = X.row(rows[c][r]);
+                g.class_gram[c].selfadjointView<Eigen::Lower>().rankUpdate(Xc.transpose());
+            }
         }
         g.n += nb;
     }
@@ -114,23 +148,48 @@ void fixSigns(Eigen::MatrixXd& W) {
 
 }  // namespace
 
-bool Template::finish(std::string& err) {
+namespace {
+// Cholesky of a covariance, nudged along the diagonal until it works (8 tries).
+bool choleskyWithJitter(Eigen::MatrixXd& cov, Eigen::LLT<Eigen::MatrixXd>& llt, int& steps) {
     const Eigen::Index d = cov.rows();
     Eigen::MatrixXd c = cov;
-    Eigen::LLT<Eigen::MatrixXd> llt(c);
+    llt.compute(c);
     const double scale = std::max(1e-300, c.trace() / std::max<Eigen::Index>(1, d));
-    jitter_steps = 0;
-    for (double j = 1e-10; llt.info() != Eigen::Success && jitter_steps < 8; j *= 10, jitter_steps++) {
+    for (double j = 1e-10; llt.info() != Eigen::Success && steps < 8; j *= 10, steps++) {
         c = cov;
         c.diagonal().array() += j * scale;
         llt.compute(c);
     }
-    if (llt.info() != Eigen::Success) { err = "the covariance is not positive definite"; return false; }
+    if (llt.info() != Eigen::Success) return false;
     cov = c;
+    return true;
+}
+}  // namespace
+
+bool Template::finish(std::string& err) {
+    Eigen::LLT<Eigen::MatrixXd> llt;
+    jitter_steps = 0;
+    if (!choleskyWithJitter(cov, llt, jitter_steps)) { err = "the covariance is not positive definite"; return false; }
     A = llt.solve(means.transpose());   // d × C
     b.resize(means.rows());
     for (Eigen::Index k = 0; k < means.rows(); k++) b(k) = -0.5 * means.row(k).dot(A.col(k));
     if (!A.allFinite() || !b.allFinite()) { err = "the template has non-finite values"; return false; }
+    class_chol.clear();
+    if (class_cov.empty()) return true;
+    if (static_cast<Eigen::Index>(class_cov.size()) != means.rows()) { err = "per-class covariances don't match the classes"; return false; }
+    class_logdet_half.resize(means.rows());
+    for (size_t c = 0; c < class_cov.size(); c++) {
+        Eigen::LLT<Eigen::MatrixXd> lc;
+        int steps = 0;
+        if (!choleskyWithJitter(class_cov[c], lc, steps)) {
+            err = "the covariance of class " + std::to_string(c) + " is not positive definite";
+            return false;
+        }
+        jitter_steps = std::max(jitter_steps, steps);
+        class_chol.push_back(lc.matrixL());
+        class_logdet_half(static_cast<Eigen::Index>(c)) = class_chol.back().diagonal().array().log().sum();
+    }
+    if (!class_logdet_half.allFinite()) { err = "the template has non-finite values"; return false; }
     return true;
 }
 
@@ -139,7 +198,17 @@ void Template::score(const float* x, double* out) const {
     Eigen::VectorXd xc(P);
     for (Eigen::Index p = 0; p < P; p++) xc(p) = x[p] - center(p);
     const Eigen::VectorXd z = proj.transpose() * xc;
-    Eigen::VectorXd l = A.transpose() * z + b;
+    Eigen::VectorXd l;
+    if (class_chol.empty()) {
+        l = A.transpose() * z + b;
+    } else {
+        l.resize(C);
+        for (Eigen::Index c = 0; c < C; c++) {
+            const Eigen::VectorXd y = class_chol[static_cast<size_t>(c)].triangularView<Eigen::Lower>()
+                                          .solve(z - means.row(c).transpose());
+            l(c) = -0.5 * y.squaredNorm() - class_logdet_half(c);
+        }
+    }
     if (temperature != 1) l /= temperature;
     l += log_prior;
     double m = kNegInf;
@@ -233,11 +302,37 @@ bool fitTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const 
         return false;
     }
 
+    // Per-class covariances: each class's own (shrunk like the pooled one),
+    // blended with the pooled one. Classes with too few traces for a
+    // covariance of their own, or none at all, get the pooled one.
+    std::vector<Eigen::MatrixXd> class_cov;
+    if (cfg.perClass()) {
+        if (g.class_gram.size() != static_cast<size_t>(C)) { err = "per-class covariances need the classes' scatter"; return false; }
+        const double lam = std::clamp(cfg.cov_pooled, 0.0, 1.0);
+        int own = 0;
+        class_cov.assign(static_cast<size_t>(C), cov);
+        for (Eigen::Index c = 0; c < C; c++) {
+            const double nc = g.class_n(c);
+            if (nc < std::max(2, cfg.min_class_count) || nc < 2) continue;
+            const Eigen::RowVectorXd m = g.class_sum.row(c) / nc;   // shifted, as the scatter
+            Eigen::MatrixXd Sc = g.class_gram[static_cast<size_t>(c)].selfadjointView<Eigen::Lower>();
+            Sc.noalias() -= nc * m.transpose() * m;
+            Sc /= (nc - 1);
+            Eigen::MatrixXd cc = W.transpose() * Sc * W;
+            cc = 0.5 * (cc + cc.transpose());
+            shrinkTowardsIdentity(cc, alpha < 0 ? oasAlpha(cc, nc - 1) : alpha);
+            class_cov[static_cast<size_t>(c)] = (1 - lam) * cc + lam * cov;
+            own++;
+        }
+        if (own < C) note += std::string(note.empty() ? "" : "; ") + "classes with few traces use the pooled covariance";
+    }
+
     t = Template{};
     t.pois = pois;
     t.center = g.shift + mbar;
     t.proj = W;
     t.means = (mu.rowwise() - mbar.transpose()) * W;
+    t.class_cov = std::move(class_cov);
     t.note = note;
     t.trained_classes = trained;
     t.cov = cov;
@@ -409,6 +504,7 @@ bool linearMeans(Template& t, int32_t n_classes, std::string& err) {
 
 bool fitLinearTemplate(const PoiGram::Var& g, const std::vector<int32_t>& pois, const Variable& var,
                        Basis b, int bits_override, const FitConfig& cfg, Template& t, std::string& err) {
+    if (cfg.perClass()) { err = "a linear model has one noise covariance (--cov pooled)"; return false; }
     const Eigen::Index P = static_cast<Eigen::Index>(pois.size()), C = var.n_classes;
     if (P == 0) { err = "no points of interest"; return false; }
     if (!var.numeric) { err = "a linear model needs values (bits, byte, lowK, value targets), not HW or Python classes"; return false; }

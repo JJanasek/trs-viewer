@@ -26,6 +26,7 @@ const char* kTaUsage =
     "  evaluate accuracy, guessing entropy, perceived information, group ranks\n"
     "  calibrate  temperatures from validation posteriors → a calibrated copy of the model\n"
     "  crossfit   k-fold profile + attack: posteriors for every trace from models that never saw it\n"
+    "  scan     a template on every tile of the window, scored on held-out traces: where the leakage is\n"
     "  run      a recipe: steps as JSON, keys named like the options (trs-cli ta run r.json\n"
     "           [--set steps.1.k=40]); any command with --dump-recipe prints its recipe\n"
     "\n"
@@ -34,11 +35,16 @@ const char* kTaUsage =
     "         --shifts shifts.csv\n"
     "targets: --target SPEC (repeatable): lam:bits  lam[3]:byte  lam[0]:low4  lam:hw\n"
     "         lam[0:4]:hw32  x:hw16  inputs[0:256]:value[-3328..3328]  data[0]:byte\n"
+    "         SPEC@+A:+B  its own window, raw samples from the --window start (@A:B: from\n"
+    "         the trace start); the traces are read over all targets' windows\n"
     "poi:     --method snr,sosd,sost,t,corr,f  --k 20  --min-dist 1  --min-class-count 2\n"
     "         --out poi.npz  --stats-out stats.npz  --stats-in stats.npz (merge)\n"
     "profile: --poi snr|sosd|sost|t|corr|f  --k 20  --min-dist 1  --reduce samples|pca|lda\n"
     "         --pre-k N  --dims N  --shrink none|oas|ALPHA  --ridge R  --prior auto|uniform|binomial|empirical\n"
     "         --min-class-count 2  --missing shrink|exclude  --model model.npz\n"
+    "         --cov pooled|per-class|shrunk:ALPHA  one covariance for all classes (first order), one per\n"
+    "         class (also class-dependent variances and covariances: second order within the points),\n"
+    "         or each class's blended with the pooled one (ALPHA: the pooled one's weight)\n"
     "attack:  --model model.npz  --out post.npz  --format logpmf|prob|llr|topk:K (the window and pipeline\n"
     "         come from the model; give the attack traces' own --shifts)\n"
     "         --allow-overlap (score the model's own traces)  --allow-unaligned (an aligned model without --shifts)\n"
@@ -47,6 +53,10 @@ const char* kTaUsage =
     "         --beta-ridge R regularises the regression\n"
     "calibrate: --posteriors val_post.npz --model m.npz --out m_cal.npz [--global]\n"
     "crossfit: profile options + --folds K --out post.npz [--format logpmf|prob|llr]\n"
+    "scan:    --tile W[,W2,...] (several sizes compared on the same split)  [--stride S (W/2)]\n"
+    "         [--k N (the N best points per tile, for wide tiles; 0 = every sample)  --poi snr|...  --min-dist 1]\n"
+    "         [--holdout 0.25]  [--split-seed 1]  [--null-seed 1|off]  [--out scan.npz]\n"
+    "         [--cov ...  --shrink oas|none|ALPHA  --ridge R  --prior ...  --min-class-count 2  --missing ...]\n"
     "evaluate: --posteriors post.npz  --groups auto|words|bytes|all|none  --bins 4000  --report r.json\n"
     "profile --null-labels SEED: shuffle the labels first (a control; nothing should be learnt)\n"
     "general: --threads 4  --mem 4G  --quiet\n";
@@ -146,6 +156,7 @@ const std::vector<StepKind>& stepKinds() {
         stepKind<ta::EvaluateStep>("evaluate", false, ta::applyEvaluateKey, ta::runEvaluate),
         stepKind<ta::CalibrateStep>("calibrate", false, ta::applyCalibrateKey, ta::runCalibrate),
         stepKind<ta::CrossfitStep>("crossfit", true, ta::applyCrossfitKey, ta::runCrossfit),
+        stepKind<ta::ScanStep>("scan", true, ta::applyScanKey, ta::runScan),
     };
     return kinds;
 }

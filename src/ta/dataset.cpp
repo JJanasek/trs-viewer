@@ -1,4 +1,5 @@
 #include "ta/dataset.h"
+#include "ta/target.h"
 
 #include "align.h"            // kAlignDiscardShift
 #include "chain.h"
@@ -12,6 +13,7 @@
 #include <QString>
 
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <cstring>
 
@@ -289,6 +291,49 @@ bool streamRows(const Dataset& ds, const std::vector<int64_t>& pos, int64_t mem_
         if (kept && !fn(buf.data(), kept, at.data())) { err = "Cancelled."; return false; }
         if (progress && !progress(b0 + nb, n)) { err = "Cancelled."; return false; }
     }
+    return true;
+}
+
+bool openDatasetFor(const DataSpec& spec, const std::vector<std::string>& targets, Dataset& ds,
+                    std::vector<std::pair<int64_t, int64_t>>& range, std::string& err) {
+    if (!openDataset(spec, ds, err)) return false;
+    std::vector<TargetWindow> wins(targets.size());
+    bool any = false;
+    for (size_t i = 0; i < targets.size(); i++) {
+        std::string bare;
+        if (!splitTargetWindow(targets[i], bare, wins[i], err)) return false;
+        any |= wins[i].given;
+    }
+    range.assign(targets.size(), {0, ds.L});
+    if (!any) return true;
+
+    // Each target's window in raw samples of the trace; the dataset reads their hull.
+    const int64_t base = ds.first_sample, total = ds.file->header().num_samples;
+    std::vector<std::pair<int64_t, int64_t>> raw(targets.size());
+    int64_t lo = INT64_MAX, hi = 0;
+    for (size_t i = 0; i < targets.size(); i++) {
+        const TargetWindow& w = wins[i];
+        raw[i] = !w.given ? std::make_pair(ds.first_sample, ds.first_sample + ds.raw_ns)
+               : w.relative ? std::make_pair(base + w.lo, base + w.hi) : std::make_pair(w.lo, w.hi);
+        if (raw[i].second > total) {
+            err = "target '" + targets[i] + "': its window ends at sample " + std::to_string(raw[i].second)
+                + ", after the end of the traces (" + std::to_string(total) + " samples)";
+            return false;
+        }
+        lo = std::min(lo, raw[i].first);
+        hi = std::max(hi, raw[i].second);
+    }
+    DataSpec hull = spec;
+    hull.window = std::to_string(lo) + ":" + std::to_string(hi);
+    if (!openDataset(hull, ds, err)) return false;
+    // Ranges are in the pipeline's output samples: only a pipeline that keeps
+    // the sample positions maps them one to one.
+    if (ds.L != ds.raw_ns) {
+        err = "per-target windows need a pipeline that keeps the number of samples (this one turns "
+            + std::to_string(ds.raw_ns) + " into " + std::to_string(ds.L) + ")";
+        return false;
+    }
+    for (size_t i = 0; i < targets.size(); i++) range[i] = {raw[i].first - lo, raw[i].second - lo};
     return true;
 }
 

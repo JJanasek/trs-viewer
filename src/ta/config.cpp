@@ -1,6 +1,7 @@
 #include "ta/config.h"
 #include "memory_info.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -143,6 +144,7 @@ KeyResult applyProfileKey(ProfileStep& p, const std::string& key, const std::str
         p.fit.missing = value;
         return KeyResult::Used;
     }
+    if (key == "cov") return parseCov(value, p.fit.cov_pooled, err) ? KeyResult::Used : KeyResult::Error;
     if (key == "model") { p.model = value; return KeyResult::Used; }
     if (key == "null_labels") return intKey(key, value, 0, INT64_MAX, p.null_seed, err);
     return KeyResult::Unknown;
@@ -192,6 +194,50 @@ KeyResult applyCalibrateKey(CalibrateStep& c, const std::string& key, const std:
     if (key == "out") { c.out = value; return KeyResult::Used; }
     if (key == "global") { c.global = value.empty() || value == "1" || value == "true"; return KeyResult::Used; }
     (void)err;
+    return KeyResult::Unknown;
+}
+
+KeyResult applyScanKey(ScanStep& s, const std::string& key, const std::string& value, std::string& err) {
+    if (const KeyResult r = applyDataKey(s.data, key, value, err); r != KeyResult::Unknown) return r;
+    if (key == "target") { s.targets.push_back(value); return KeyResult::Used; }
+    if (key == "tile") {   // one size, or several: "200,1000,5000"
+        std::stringstream ss(value);
+        std::string part;
+        while (std::getline(ss, part, ',')) {
+            int64_t w = 0;
+            if (intKey(key, part, 2, 100000000, w, err) == KeyResult::Error) return KeyResult::Error;
+            if (std::find(s.tiles.begin(), s.tiles.end(), w) == s.tiles.end()) s.tiles.push_back(w);
+        }
+        return KeyResult::Used;
+    }
+    if (key == "stride") return intKey(key, value, 1, 100000000, s.stride, err);
+    int64_t v = 0;
+    if (key == "k")        { const KeyResult r = intKey(key, value, 0, 100000, v, err); s.k = static_cast<int>(v); return r; }
+    if (key == "min_dist") { const KeyResult r = intKey(key, value, 1, 1000000, v, err); s.min_dist = static_cast<int>(v); return r; }
+    if (key == "poi") return parsePoiMethod(value, s.poi, err) ? KeyResult::Used : KeyResult::Error;
+    if (key == "split_seed") return intKey(key, value, 0, INT64_MAX, s.split_seed, err);
+    if (key == "null_seed") {
+        if (value == "off") { s.null_seed = -1; return KeyResult::Used; }
+        return intKey(key, value, 0, INT64_MAX, s.null_seed, err);
+    }
+    if (key == "holdout") {
+        char* end = nullptr;
+        s.holdout = std::strtod(value.c_str(), &end);
+        if (!(end && *end == '\0') || !(s.holdout > 0 && s.holdout < 1)) {
+            err = "holdout: a fraction between 0 and 1";
+            return KeyResult::Error;
+        }
+        return KeyResult::Used;
+    }
+    if (key == "out") { s.out = value; return KeyResult::Used; }
+    // The template's own settings, parsed as profile parses them.
+    if (key == "shrink" || key == "ridge" || key == "prior" || key == "min_class_count" || key == "missing" || key == "cov") {
+        ProfileStep p;
+        p.fit = s.fit;
+        const KeyResult r = applyProfileKey(p, key, value, err);
+        s.fit = p.fit;
+        return r;
+    }
     return KeyResult::Unknown;
 }
 

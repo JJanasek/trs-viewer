@@ -16,8 +16,16 @@ namespace ta {
 enum class Kind { Bits, Byte, LowK, Hw, Hw16, Hw32, Value, Python };
 enum class Prior { Uniform, Binomial, Empirical };
 
+// A target's own window ("lam:bits@+36000:+104000"): raw samples [lo, hi)
+// counted from the --window start (relative, with +) or from the trace start.
+struct TargetWindow {
+    bool given = false, relative = true;
+    int64_t lo = 0, hi = 0;
+};
+
 struct TargetSpec {
     std::string text;          // as given
+    TargetWindow window;
     std::string source;        // a label name, or "data" for the raw data bytes
     int64_t sel_lo = 0, sel_hi = -1;   // [lo, hi) bytes of the label (elements for value); -1 = all
     Kind kind = Kind::Byte;
@@ -63,6 +71,10 @@ struct ScriptClasses {
 using ClassScript = std::function<bool(const std::string& path, const TrsFile& file,
                                        const std::vector<int32_t>& traces, ScriptClasses& out, std::string& err)>;
 void setClassScript(ClassScript fn);
+
+// Splits "spec@+A:+B" (or "spec@A:B") into the spec and its window; a spec
+// without one is returned whole.
+bool splitTargetWindow(const std::string& text, std::string& spec, TargetWindow& w, std::string& err);
 
 // The variables of the specs, and their class for each of `traces`.
 bool buildVariables(const std::vector<std::string>& specs, const TrsFile& file,

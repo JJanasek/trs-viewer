@@ -67,6 +67,13 @@ bool pipelineFromChain(const std::string& path, std::vector<std::shared_ptr<ITra
 
 bool openDataset(const DataSpec& spec, Dataset& ds, std::string& err);
 
+// The dataset for these targets: when some have their own window
+// ("lam:bits@+A:+B"), it covers all those windows (and the --window, for
+// targets without one), and range[i] is target i's part of it, in the
+// dataset's samples. Without target windows, every range is the whole window.
+bool openDatasetFor(const DataSpec& spec, const std::vector<std::string>& targets, Dataset& ds,
+                    std::vector<std::pair<int64_t, int64_t>>& range, std::string& err);
+
 // A deterministic shuffle, the same on every platform (splitmix64 + Fisher-Yates).
 void shuffleTraces(std::vector<int32_t>& v, uint64_t seed);
 

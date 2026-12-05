@@ -148,6 +148,12 @@ bool saveModel(const std::string& path, const ModelFile& m, std::string& err) {
     std::vector<double> center(V * P, 0.0), proj(V * P * D, 0.0), means(V * C * D, 0.0), cov(V * D * D, 0.0),
         log_prior(V * Cl, ninf), alpha(V, 0.0), temp(V, 1.0), beta(V * K * D, 0.0);
     std::vector<int64_t> count(V * Cl, 0), voff(V, 0);
+    // Per-class covariances, only if some template has them.
+    bool any_class_cov = false;
+    for (int64_t v = 0; v < V; v++)
+        any_class_cov |= m.fitted[static_cast<size_t>(v)] && m.templates[static_cast<size_t>(v)].perClass();
+    std::vector<int32_t> per_class(V, 0);
+    std::vector<double> class_cov(any_class_cov ? V * Cl * D * D : 0, 0.0);
     for (int64_t v = 0; v < V; v++) {
         const size_t vi = static_cast<size_t>(v);
         n_classes[vi] = m.vars[vi].n_classes;
@@ -180,6 +186,13 @@ bool saveModel(const std::string& path, const ModelFile& m, std::string& err) {
         }
         for (int64_t i = 0; i < d; i++)
             for (int64_t j = 0; j < d; j++) cov[static_cast<size_t>((v * D + i) * D + j)] = t.cov(i, j);
+        if (t.perClass()) {
+            per_class[vi] = 1;
+            for (int64_t k = 0; k < c; k++)
+                for (int64_t i = 0; i < d; i++)
+                    for (int64_t j = 0; j < d; j++)
+                        class_cov[static_cast<size_t>(((v * Cl + k) * D + i) * D + j)] = t.class_cov[static_cast<size_t>(k)](i, j);
+        }
     }
     NpzEntries e;
     e.push_back({"n_classes.npy", npy("<i4", {V}, n_classes)});
@@ -200,12 +213,19 @@ bool saveModel(const std::string& path, const ModelFile& m, std::string& err) {
     e.push_back({"value_offset.npy", npy("<i8", {V}, voff)});
     e.push_back({"beta_rows.npy", npy("<i4", {V}, krows)});
     e.push_back({"beta.npy", npy("<f8", {V, K, D}, beta)});
+    if (any_class_cov) {
+        e.push_back({"per_class.npy", npy("<i4", {V}, per_class)});
+        e.push_back({"class_cov.npy", npy("<f8", {V, Cl, D, D}, class_cov)});
+    }
     if (!m.profile_traces.empty())
         e.push_back({"profile_traces.npy", npy("<i4", {static_cast<int64_t>(m.profile_traces.size())}, m.profile_traces)});
     QJsonObject meta = m.meta;
     meta["format"] = "trs-ta-model";
     meta["version"] = 1;
     if (!meta.contains("model_kind")) meta["model_kind"] = "gaussian_pooled";
+    // Its own kind, so a trs-cli that can't read per-class covariances
+    // refuses the file instead of scoring it with the pooled one.
+    if (any_class_cov) meta["model_kind"] = "gaussian_class_cov";
     QJsonArray vars;
     for (const Variable& v : m.vars) {
         QJsonObject o;
@@ -241,7 +261,10 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
     }
     const int64_t V = static_cast<int64_t>(nc.size()), P = s_pois[1], Dm = s_proj[2], C = s_means[1];
     const QString kind = f.meta.value("model_kind").toString("gaussian_pooled");
-    if (kind != "gaussian_pooled" && kind != "linear") { err = path + ": unknown model kind '" + kind.toStdString() + "'"; return false; }
+    if (kind != "gaussian_pooled" && kind != "gaussian_class_cov" && kind != "linear") {
+        err = path + ": unknown model kind '" + kind.toStdString() + "'";
+        return false;
+    }
     // Every per-variable array must have the variables' length.
     if (s_pois[0] != V || s_proj[0] != V || s_means[0] != V || static_cast<int64_t>(fitted.size()) != V
         || static_cast<int64_t>(npois.size()) != V || static_cast<int64_t>(dims.size()) != V
@@ -266,6 +289,19 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
         && getArray(f, "value_offset", voff, sh, err) && getArray(f, "beta_rows", krows, sh, err)
         && getArray(f, "beta", beta, s_beta, err) && s_beta.size() == 3;
     const bool have_temp = getArray(f, "temperature", temp, sh, err);
+    std::vector<int64_t> per_class, s_cc;
+    std::vector<double> class_cov;
+    if (kind == "gaussian_class_cov") {
+        if (!getArray(f, "per_class", per_class, sh, err) || !getArray(f, "class_cov", class_cov, s_cc, err)) {
+            err = path + ": " + err;
+            return false;
+        }
+        if (static_cast<int64_t>(per_class.size()) != V || s_cc.size() != 4 || s_cc[0] != V || s_cc[1] < C
+            || s_cc[2] != Dm || s_cc[3] != Dm) {
+            err = path + ": the per-class covariances don't fit the model";
+            return false;
+        }
+    }
     std::vector<int64_t> pt;
     if (getArray(f, "profile_traces", pt, sh, err)) m.profile_traces.assign(pt.begin(), pt.end());
     err.clear();
@@ -322,6 +358,14 @@ bool loadModel(const std::string& path, ModelFile& m, std::string& err) {
         t.cov.resize(d, d);
         for (int64_t i = 0; i < d; i++)
             for (int64_t j = 0; j < d; j++) t.cov(i, j) = cov[static_cast<size_t>((v * Dm + i) * Dm + j)];
+        if (!per_class.empty() && per_class[vi]) {
+            const int64_t Cc = s_cc[1];
+            t.class_cov.assign(static_cast<size_t>(c), Eigen::MatrixXd(d, d));
+            for (int64_t k = 0; k < c; k++)
+                for (int64_t i = 0; i < d; i++)
+                    for (int64_t j = 0; j < d; j++)
+                        t.class_cov[static_cast<size_t>(k)](i, j) = class_cov[static_cast<size_t>(((v * Cc + k) * Dm + i) * Dm + j)];
+        }
         t.shrink_alpha = alpha[vi];
         if (!t.finish(err)) { err = path + ": " + var.name + ": " + err; return false; }
     }

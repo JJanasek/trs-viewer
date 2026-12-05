@@ -208,6 +208,7 @@ add_library(trs-core STATIC
     src/ta/config.cpp
     src/ta/io.cpp
     src/ta/run.cpp
+    src/ta/scan.cpp
 )
 target_include_directories(trs-core PUBLIC src inc)
 target_link_libraries(trs-core PUBLIC ${QT_LIBS_CORE} OpenMP::OpenMP_CXX Eigen3::Eigen ZLIB::ZLIB)

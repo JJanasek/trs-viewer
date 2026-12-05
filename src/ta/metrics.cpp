@@ -10,78 +10,75 @@ namespace {
 constexpr double kClamp = -27.631021115928547;   // ln(1e-12)
 }
 
-namespace {
+void MetricsAcc::add(double r, bool first, double l) {
+    ok_ += first;
+    top5_ += r < 5;
+    rank_ += r;
+    l2r_ += std::log2(r + 1);
+    if (!(l >= kClamp)) { l = kClamp; clamped_++; }   // also NaN
+    lp_ += l / std::log(2.0);
+    n_++;
+}
 
-struct Acc {
-    double ok = 0, top5 = 0, rank = 0, l2r = 0, lp = 0;
-    void add(VarMetrics& m, double r, bool first, double l) {
-        ok += first;
-        top5 += r < 5;
-        rank += r;
-        l2r += std::log2(r + 1);
-        if (!(l >= kClamp)) { l = kClamp; m.clamped++; }   // also NaN
-        lp += l / std::log(2.0);
-        m.n++;
+void MetricsAcc::addRow(const float* p, int32_t C, int32_t y) {
+    const float py = p[y];
+    if (std::isnan(py)) { add(C - 1, false, py); return; }
+    int64_t above = 0, ties = 0;
+    for (int32_t c = 0; c < C; c++) {
+        if (c == y) continue;
+        if (p[c] > py) above++;
+        else if (p[c] == py) ties++;
     }
-    void finish(VarMetrics& m, int32_t C, const std::vector<double>& log_prior) const {
-        if (m.n == 0) return;
-        const double N = static_cast<double>(m.n);
-        m.accuracy = ok / N;
-        m.top5 = top5 / N;
-        m.mean_rank = rank / N;
-        m.mean_log2_rank = l2r / N;
-        m.mean_log2p = lp / N;
-        // Wilson score interval, z = 1.96
-        const double z = 1.96, ph = m.accuracy;
-        const double den = 1 + z * z / N, mid = (ph + z * z / (2 * N)) / den;
-        const double half = z * std::sqrt(ph * (1 - ph) / N + z * z / (4 * N * N)) / den;
-        m.wilson_lo = std::max(0.0, mid - half);
-        m.wilson_hi = std::min(1.0, mid + half);
-        double h = 0;
-        for (int32_t c = 0; c < C && c < static_cast<int32_t>(log_prior.size()); c++)
-            if (std::isfinite(log_prior[static_cast<size_t>(c)]))
-                h -= std::exp(log_prior[static_cast<size_t>(c)]) * log_prior[static_cast<size_t>(c)] / std::log(2.0);
-        m.pi = h + m.mean_log2p;
-    }
-};
+    add(static_cast<double>(above) + 0.5 * static_cast<double>(ties), above == 0 && ties == 0, py);
+}
 
-}  // namespace
+VarMetrics MetricsAcc::finish(int32_t C, const std::vector<double>& log_prior) const {
+    VarMetrics m;
+    m.n = n_;
+    m.clamped = clamped_;
+    if (m.n == 0) return m;
+    const double N = static_cast<double>(m.n);
+    m.accuracy = ok_ / N;
+    m.top5 = top5_ / N;
+    m.mean_rank = rank_ / N;
+    m.mean_log2_rank = l2r_ / N;
+    m.mean_log2p = lp_ / N;
+    // Wilson score interval, z = 1.96
+    const double z = 1.96, ph = m.accuracy;
+    const double den = 1 + z * z / N, mid = (ph + z * z / (2 * N)) / den;
+    const double half = z * std::sqrt(ph * (1 - ph) / N + z * z / (4 * N * N)) / den;
+    m.wilson_lo = std::max(0.0, mid - half);
+    m.wilson_hi = std::min(1.0, mid + half);
+    double h = 0;
+    for (int32_t c = 0; c < C && c < static_cast<int32_t>(log_prior.size()); c++)
+        if (std::isfinite(log_prior[static_cast<size_t>(c)]))
+            h -= std::exp(log_prior[static_cast<size_t>(c)]) * log_prior[static_cast<size_t>(c)] / std::log(2.0);
+    m.pi = h + m.mean_log2p;
+    return m;
+}
 
 VarMetrics evalVariable(const float* logp, int64_t n, int64_t stride, int32_t C, const int32_t* truth,
                         int64_t truth_stride, const std::vector<double>& log_prior, const uint8_t* valid) {
-    VarMetrics m;
-    Acc acc;
+    MetricsAcc acc;
     for (int64_t t = 0; t < n; t++) {
         const int32_t y = truth[t * truth_stride];
         if (y < 0 || y >= C || (valid && !valid[t])) continue;
-        const float* p = logp + t * stride;
-        const float py = p[y];
-        if (std::isnan(py)) { acc.add(m, C - 1, false, py); continue; }
-        int64_t above = 0, ties = 0;
-        for (int32_t c = 0; c < C; c++) {
-            if (c == y) continue;
-            if (p[c] > py) above++;
-            else if (p[c] == py) ties++;
-        }
-        acc.add(m, static_cast<double>(above) + 0.5 * static_cast<double>(ties), above == 0 && ties == 0, py);
+        acc.addRow(logp + t * stride, C, y);
     }
-    acc.finish(m, C, log_prior);
-    return m;
+    return acc.finish(C, log_prior);
 }
 
 VarMetrics evalRanks(const int32_t* rank, const float* truth_logp, int64_t n, int64_t stride, int32_t C,
                      const int32_t* truth, const std::vector<double>& log_prior, const uint8_t* valid) {
-    VarMetrics m;
-    Acc acc;
+    MetricsAcc acc;
     for (int64_t t = 0; t < n; t++) {
         const int64_t i = t * stride;
         if (truth[i] < 0 || truth[i] >= C || rank[i] < 0 || (valid && !valid[t])) continue;
         const float l = truth_logp[i];
         const double r = std::isnan(l) ? C - 1 : rank[i];
-        acc.add(m, r, r == 0, l);
+        acc.add(r, r == 0, l);
     }
-    acc.finish(m, C, log_prior);
-    return m;
+    return acc.finish(C, log_prior);
 }
 
 double chanceLog2Rank(int32_t C) {

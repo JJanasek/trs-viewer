@@ -67,6 +67,9 @@ private:
 bool accumulate(const Dataset& ds, const VariableSet& vs, ClassStats& stats, int64_t mem_budget,
                 const std::function<bool(int64_t, int64_t)>& progress, DropCounts& drops, std::string& err);
 
+// Positions (into ds.traces) of the traces with every label known.
+std::vector<int64_t> knownRows(const VariableSet& vs, size_t n);
+
 // Streams the traces with every label known (at least min_traces of them) to
 // sink(rows, nb, classes): nb rows of ds.L samples and their nb × V classes.
 bool streamKnown(const Dataset& ds, const VariableSet& vs, size_t min_traces, int64_t mem_budget,

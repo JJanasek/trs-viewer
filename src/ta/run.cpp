@@ -92,10 +92,11 @@ std::function<bool(int64_t, int64_t)> stage(const Progress& progress, const char
     return [&progress, name](int64_t d, int64_t t) { return !progress || progress(name, d, t); };
 }
 
-// The data opened and its targets' labels built, within the run's budget.
+// The data opened (with each target's window in it, `range`) and the targets'
+// labels built, within the run's budget.
 bool openLabelled(const DataSpec& spec, const std::vector<std::string>& targets, int64_t budget,
-                  Dataset& ds, VariableSet& vs, std::string& err) {
-    return openDataset(spec, ds, err) && labelsFit(targets, ds, budget, err)
+                  Dataset& ds, std::vector<std::pair<int64_t, int64_t>>& range, VariableSet& vs, std::string& err) {
+    return openDatasetFor(spec, targets, ds, range, err) && labelsFit(targets, ds, budget, err)
         && buildVariables(targets, *ds.file, ds.traces, vs, err);
 }
 
@@ -121,8 +122,9 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
     if (step.targets.empty()) { err = "Give at least one --target."; return false; }
     const int64_t budget = memBudget(rs);
     Dataset ds;
+    std::vector<std::pair<int64_t, int64_t>> range;   // per target: its window in the dataset
     VariableSet vs;
-    if (!openLabelled(step.data, step.targets, budget, ds, vs, err)) return false;
+    if (!openLabelled(step.data, step.targets, budget, ds, range, vs, err)) return false;
 
     const int64_t need = ClassStats::bytes(vs.vars, ds.L);
     log("traces " + std::to_string(ds.traces.size()) + ", samples " + std::to_string(ds.L)
@@ -180,6 +182,8 @@ bool runPoi(const PoiStep& step, const RunSettings& rs, const Progress& progress
                 err = vs.vars[v].name + ": " + err;
                 return false;
             }
+            const auto& r = range[static_cast<size_t>(vs.vars[v].spec)];
+            keepRange(s, r.first, r.second);
             const auto top = topK(s, step.k, step.min_dist);
             std::copy(top.begin(), top.end(), pois.begin() + static_cast<int64_t>(v) * step.k);
             best[v] = top.empty() ? 0.0f : s[static_cast<size_t>(top[0])];
@@ -245,10 +249,12 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     if (step.model.empty()) { err = "Give --model, the file to write."; return false; }
     const int64_t budget = memBudget(rs);
     Dataset ds;
+    std::vector<std::pair<int64_t, int64_t>> range;   // per target: its window in the dataset
     VariableSet vs;
-    if (!openLabelled(step.data, step.targets, budget, ds, vs, err)) return false;
+    if (!openLabelled(step.data, step.targets, budget, ds, range, vs, err)) return false;
     const size_t V = vs.vars.size();
     const int64_t n = static_cast<int64_t>(ds.traces.size());
+    if (step.linear && step.fit.perClass()) { err = "a linear model has one noise covariance; leave --cov pooled"; return false; }
     if (step.linear)
         for (const Variable& v : vs.vars)
             if (!v.numeric) {
@@ -283,7 +289,12 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
         if (!accumulateLinear(ds, vs, st, budget - need,
                               stage(progress, "pass 1 (regression)"), drops, err))
             return false;
-        for (size_t v = 0; v < V; v++) pois[v] = topK(st.r2(v), step.k, step.min_dist);
+        for (size_t v = 0; v < V; v++) {
+            std::vector<float> r2 = st.r2(v);
+            const auto& r = range[static_cast<size_t>(vs.vars[v].spec)];
+            keepRange(r2, r.first, r.second);
+            pois[v] = topK(r2, step.k, step.min_dist);
+        }
     } else {
         const int64_t need = ClassStats::bytes(vs.vars, ds.L);
         log("profiling on " + std::to_string(n) + " traces, " + std::to_string(ds.L) + " samples, "
@@ -306,18 +317,20 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
                 err = vs.vars[v].name + ": " + err;
                 return false;
             }
+            const auto& r = range[static_cast<size_t>(vs.vars[v].spec)];
+            keepRange(s, r.first, r.second);
             pois[v] = topK(s, P, step.min_dist);
         }
         if (auto_pre_k) log("pre-k (points before " + std::string(reduceName(step.fit.reduce)) + "): " + std::to_string(auto_pre_k));
     }
 
     // Pass 2: class sums and scatter at the points → templates.
-    const int64_t need2 = PoiGram::bytes(vs.vars, pois);
+    const int64_t need2 = PoiGram::bytes(vs.vars, pois, step.fit.perClass());
     if (need2 > budget) {
         err = "The templates' statistics need " + formatBytes(need2) + "; lower --pre-k or --k, or raise --mem.";
         return false;
     }
-    PoiGram gram(vs.vars, pois);
+    PoiGram gram(vs.vars, pois, step.fit.perClass());
     DropCounts drops2;
     if (!accumulatePois(ds, vs, gram, budget - need2,
                         stage(progress, "pass 2 (templates)"), drops2, err))
@@ -382,6 +395,7 @@ bool runProfile(const ProfileStep& step, const RunSettings& rs, const Progress& 
     fit["prior"] = QString::fromStdString(step.fit.prior);
     fit["min_class_count"] = step.fit.min_class_count;
     fit["missing"] = QString::fromStdString(step.fit.missing);
+    fit["cov"] = QString::fromStdString(covName(step.fit.cov_pooled));
     meta["fit"] = fit;
     QJsonObject prof;
     prof["files"] = strings(step.data.files);
@@ -982,7 +996,8 @@ bool runCrossfit(const CrossfitStep& step, const RunSettings& rs, const Progress
     std::vector<int32_t> all;
     {
         Dataset ds;
-        if (!openDataset(step.profile.data, ds, err)) return false;
+        std::vector<std::pair<int64_t, int64_t>> range;
+        if (!openDatasetFor(step.profile.data, step.profile.targets, ds, range, err)) return false;
         all = ds.traces;
     }
     const int64_t n = static_cast<int64_t>(all.size());

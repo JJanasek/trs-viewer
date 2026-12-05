@@ -31,12 +31,24 @@ struct FitConfig {
     // with no trace gets the grand mean), or "exclude" them (probability 0).
     std::string missing = "shrink";
     double beta_ridge = 0;      // linear models: ridge on the regression (× tr/K), not the intercept
+    // Weight of the pooled covariance in each class's (Friedman's regularised
+    // discriminant analysis): 1 = one covariance for all classes (pooled,
+    // first order only), 0 = a covariance per class (quadratic: also sees
+    // class-dependent variances and covariances, i.e. second order within
+    // the points), in between = each class's shrunk towards the pooled one.
+    double cov_pooled = 1;
+    bool perClass() const { return cov_pooled < 1; }
 };
+
+// "pooled", "per-class" or "shrunk:ALPHA" (ALPHA: the pooled covariance's weight) → cov_pooled.
+bool parseCov(const std::string& s, double& cov_pooled, std::string& err);
+std::string covName(double cov_pooled);
 
 // Per variable: its points (indices into the window), class sums and scatter.
 class PoiGram {
 public:
-    PoiGram(const std::vector<Variable>& vars, std::vector<std::vector<int32_t>> pois);
+    // per_class: also each class's scatter (for per-class covariances).
+    PoiGram(const std::vector<Variable>& vars, std::vector<std::vector<int32_t>> pois, bool per_class = false);
     // nb rows of the whole window (ns samples each) and their classes (nb × vars).
     void add(const float* x, int64_t nb, int64_t ns, const uint16_t* classes);
 
@@ -47,14 +59,17 @@ public:
         Eigen::MatrixXd class_sum;           // C × P (of x − shift)
         Eigen::VectorXd class_n;             // C
         Eigen::MatrixXd gram;                // P × P: Σ (x − shift)(x − shift)ᵀ
+        std::vector<Eigen::MatrixXd> class_gram;   // per class, the same over its traces (per_class only)
         int64_t n = 0;
     };
     const Var& var(size_t v) const { return vars_[v]; }
-    static int64_t bytes(const std::vector<Variable>& vars, const std::vector<std::vector<int32_t>>& pois);
+    static int64_t bytes(const std::vector<Variable>& vars, const std::vector<std::vector<int32_t>>& pois,
+                         bool per_class = false);
 
 private:
     std::vector<std::vector<int32_t>> pois_;
     std::vector<Var> vars_;
+    bool per_class_ = false;
     bool have_shift_ = false;
 };
 
@@ -63,7 +78,10 @@ struct Template {
     Eigen::VectorXd center;         // P: subtracted before projecting
     Eigen::MatrixXd proj;           // P × d
     Eigen::MatrixXd means;          // C × d
-    Eigen::MatrixXd cov;            // d × d (after shrinkage)
+    Eigen::MatrixXd cov;            // d × d (after shrinkage): the pooled covariance
+    // Per-class covariances (d × d each, C of them); empty = pooled only. A
+    // class with too few traces for its own has the pooled one.
+    std::vector<Eigen::MatrixXd> class_cov;
     Eigen::VectorXd log_prior;      // C; −inf for classes without a template
     std::vector<int64_t> count;     // C
     double shrink_alpha = 0;
@@ -76,12 +94,16 @@ struct Template {
     int64_t value_offset = 0;
     std::string note;               // what fitting adjusted (dims clamped, classes shrunk)
     int32_t trained_classes = 0;    // with at least min_class_count traces
-    // logp(c | x) ∝ (z·A.col(c) + b(c)) / T + log_prior(c), z = projᵀ (x − center)
+    // Pooled: logp(c | x) ∝ (z·A.col(c) + b(c)) / T + log_prior(c), z = projᵀ (x − center).
+    // Per class: logp(c | x) ∝ (−½ |L_c⁻¹ (z − μ_c)|² − log|L_c|) / T + log_prior(c).
     Eigen::MatrixXd A;              // d × C
     Eigen::VectorXd b;              // C: the likelihood's constant, no prior
+    std::vector<Eigen::MatrixXd> class_chol;   // L_c, lower (per class only)
+    Eigen::VectorXd class_logdet_half;         // log|L_c|
+    bool perClass() const { return !class_cov.empty(); }
     int32_t classes() const { return static_cast<int32_t>(means.rows()); }
     int32_t dims() const { return static_cast<int32_t>(proj.cols()); }
-    // Recomputes A and b from means, cov and log_prior.
+    // Recomputes A and b (and the per-class factors) from means, cov, class_cov.
     bool finish(std::string& err);
     // Normalised log-probabilities of one trace's POI values (P) into out (C).
     void score(const float* x, double* out) const;

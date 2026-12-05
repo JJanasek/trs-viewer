@@ -7,8 +7,7 @@
 
 namespace ta {
 
-// Positions (into ds.traces) of the traces with every label known.
-static std::vector<int64_t> knownRows(const VariableSet& vs, size_t n) {
+std::vector<int64_t> knownRows(const VariableSet& vs, size_t n) {
     const size_t V = vs.vars.size();
     std::vector<int64_t> pos;
     pos.reserve(n);
