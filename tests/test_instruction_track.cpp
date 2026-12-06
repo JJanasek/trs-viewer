@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "figure.h"
 #include "plot_widget.h"
 
 #include <QApplication>
@@ -280,3 +281,47 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+// Export / Copy Figure carries the strip: the calls and instructions in view,
+// labelled as on screen, and drawn between the axes and the tick labels.
+TEST(InstructionTrack, FigureCarriesTheStrip) {
+    auto pw = makePlot(10);
+    pw->setViewRange(250, 750);
+    const FigureData d = pw->figureData(400);
+    ASSERT_EQ(d.track_fn.size(), 2u);
+    EXPECT_DOUBLE_EQ(d.track_fn[0].x0, 250);   // cut to the view
+    EXPECT_DOUBLE_EQ(d.track_fn[1].x1, 750);
+    EXPECT_EQ(d.track_fn[0].label, "fn");
+    ASSERT_EQ(d.track_ins.size(), 6u);         // i2 .. i7 overlap [250, 750)
+    EXPECT_EQ(d.track_ins.front().label, "i2");
+    EXPECT_EQ(d.track_ins.front().color, QColor(255, 0, 0));
+
+    // Drawn: red instruction spans under the plot, none above its bottom.
+    FigureStyle st;
+    const QImage img = renderFigureImage(d, st, 2.0);
+    int red_rows_low = 0, red_rows_high = 0;
+    for (int y = 0; y < img.height(); y++) {
+        bool red = false;
+        for (int x = 0; x < img.width() && !red; x++) {
+            const QColor c = img.pixelColor(x, y);
+            red = c.red() > 200 && c.green() < 60 && c.blue() < 60;
+        }
+        (y > img.height() * 2 / 3 ? red_rows_low : red_rows_high) += red;
+    }
+    EXPECT_GT(red_rows_low, 0);
+    EXPECT_EQ(red_rows_high, 0);
+}
+
+TEST(InstructionTrack, FigureLeavesOutRowsDenserThanItsColumns) {
+    auto pw = makePlot(1000);
+    const FigureData d = pw->figureData(400);
+    EXPECT_TRUE(d.track_ins.empty());
+    EXPECT_EQ(d.track_fn.size(), 2u);
+    // Time axis: the strip moves with the data.
+    FigureData t = d;
+    t.x_samples = true;
+    AxisUnits u; u.time = true; u.dt = 1e-6;
+    const FigureData o = applyAxisUnits(t, u, nullptr, nullptr);
+    EXPECT_NEAR(o.track_fn[1].x0 / o.x1, 0.5, 1e-9);
+}
+

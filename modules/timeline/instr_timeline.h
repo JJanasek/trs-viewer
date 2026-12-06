@@ -92,6 +92,13 @@ struct CaptureSetup {
 // key and PRNG state.
 bool readCaptureSetup(const QString& dir, CaptureSetup& out, QString& err, bool replay = false);
 
+// The trace `--trace N` in emulator arguments picks (-1: none, the first good
+// one), and the arguments with it replaced by `--trace trace` (trace < 0: just
+// removed). Only arguments that replay a capture (--capture) get one; the rest
+// of the text, quoting included, is kept as it was.
+int traceArg(const QString& args);
+QString withTraceArg(const QString& args, int trace);
+
 // Whether the ELF's loaded segments hold exactly the bytes of the Intel HEX
 // image (the same build, whatever the file names say).
 bool elfMatchesHex(const QString& elf, const QString& hex);

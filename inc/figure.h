@@ -33,6 +33,12 @@ struct FigureBand {          // labelled region, e.g. a pattern
     QColor  color;
 };
 
+struct FigureTrackSpan {     // a call or instruction of the instruction strip
+    double  x0 = 0, x1 = 0;
+    QString label;
+    QColor  color;
+};
+
 struct FigureData {
     QString title, x_label, y_label;
     double  x0 = 0, x1 = 1;  // axis range, in axis units
@@ -41,6 +47,9 @@ struct FigureData {
     double  thr_pos = 4.5, thr_neg = -4.5;
     std::vector<FigureSeries> series;
     std::vector<FigureBand>   bands;
+    // The instruction strip under the plot: calls above instructions (either
+    // may be empty; both empty = no strip).
+    std::vector<FigureTrackSpan> track_fn, track_ins;
 
     // Units, for the export dialog to offer Time / Voltage axes.
     bool    x_samples = false;   // x is a raw sample position

@@ -22,8 +22,8 @@ Window = `gate` (`call` for the `full` region), **Cycle 0 at sample** = the
 presamples and the sample rate.
 
 The arguments are `--capture <folder>`: the emulator then **replays one
-captured trace exactly** (the first one marked ok; add `--trace N` for
-another). It seeds the device PRNG with `dev_seed`, commits the key the
+captured trace exactly** (the first one marked ok; pick another with
+**Replay trace**, which keeps `--trace N` in the arguments in step). It seeds the device PRNG with `dev_seed`, commits the key the
 capture host drew (regenerated from `host_seed` with the host's
 `x25519_host.py`, found above the ELF, or in `SCASIM_HOST_DIR`), and runs
 the N scalar multiplications before trace N, because key update and the PRNG
@@ -198,6 +198,11 @@ anchors.
   tab-separated text for notes or a spreadsheet; **Save CSV…** writes it.
 - **Show on active plot** moves the strip to another tab; **Remove strip**
   takes it off.
+- **Export Figure… / Copy Figure** on a plot with the strip include it: the
+  calls and instructions in view, coloured and labelled as on screen, in a
+  band between the axes and the tick labels. A row with more spans than the
+  figure has columns (instructions, zoomed out) is left out; zoom in to get
+  it.
 
 ## File format
 

@@ -1984,5 +1984,26 @@ FigureData PlotWidget::figureData(int columns) {
     for (const auto& b : pattern_bands_)
         d.bands.push_back({labelOf(static_cast<double>(b.start)), labelOf(static_cast<double>(b.end)),
                            b.label, paperColor(b.color)});
+
+    // The instruction strip, as on screen. A row with more spans than the
+    // figure has columns would print as noise: it is left out.
+    if (track_) {
+        const double vs = static_cast<double>(view_start_), ve = static_cast<double>(view_end_);
+        auto rowOf = [&](const std::vector<TrackSpan>& list, const std::vector<float>& heat, bool fn,
+                         std::vector<FigureTrackSpan>& out) {
+            const auto [a, b] = spansIn(list, vs, ve);
+            if (a == b || b - a > static_cast<size_t>(columns)) return;
+            const bool by_heat = heat.size() == list.size();
+            for (size_t i = a; i < b; i++) {
+                const TrackSpan& sp = list[i];
+                QColor c = sp.color < track_->palette.size() ? track_->palette[sp.color] : QColor(110, 110, 110);
+                if (by_heat) c = heatColour(heat[i], track_->heat_lo, track_->heat_hi, QColor(0xD8, 0xD8, 0xD8));
+                out.push_back({labelOf(std::max(sp.start, vs)), labelOf(std::min(sp.end, ve)),
+                               track_->label ? track_->label(sp, fn) : QString(), c});
+            }
+        };
+        rowOf(track_->functions, track_->heat_fn, true, d.track_fn);
+        rowOf(track_->instructions, track_->heat, false, d.track_ins);
+    }
     return d;
 }

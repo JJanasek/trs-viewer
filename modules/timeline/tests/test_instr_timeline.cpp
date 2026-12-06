@@ -243,6 +243,18 @@ TEST(CaptureSetup, ReplaysATraceWhenTheEmulatorCan) {
     EXPECT_EQ(c.window, "call");
 }
 
+TEST(CaptureSetup, TraceArgument) {
+    EXPECT_EQ(traceArg("--capture /d"), -1);
+    EXPECT_EQ(traceArg("--capture /d --trace 7"), 7);
+    EXPECT_EQ(traceArg("--trace=3 --capture /d --trace 9"), 9);
+    EXPECT_EQ(traceArg("--capture /d --trace x"), -1);
+    EXPECT_EQ(traceArg("--capture /d --traces 4"), -1);
+    EXPECT_EQ(withTraceArg("--capture \"/my d\"", 5), "--capture \"/my d\" --trace 5");
+    EXPECT_EQ(withTraceArg("--capture /d --trace 5 --max-replay 9", 12), "--capture /d --max-replay 9 --trace 12");
+    EXPECT_EQ(withTraceArg("--trace=5 --capture /d", -1), "--capture /d");
+    EXPECT_EQ(withTraceArg("--buf 32 --set a=1:1", 4), "--buf 32 --set a=1:1");   // not a replay
+}
+
 TEST(CaptureSetup, RefusesOtherFolders) {
     QTemporaryDir dir;
     CaptureSetup c;

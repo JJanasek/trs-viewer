@@ -263,6 +263,12 @@ void renderFigure(QPainter& p, const QRectF& page, const FigureData& d, const Fi
                   + (yf.exponent ? fh : 0);
     double right  = pad + fm.horizontalAdvance(tickText(xt.empty() ? 0 : xt.back(), xf)) * 0.5;
     if (xf.exponent) right = std::max(right, fm.horizontalAdvance("×10" + superscript(xf.exponent)) + pad);
+    // The instruction strip: one row per list, between the axes and the x tick labels.
+    const QFontMetricsF fms(small, p.device());
+    const int strip_rows = (d.track_fn.empty() ? 0 : 1) + (d.track_ins.empty() ? 0 : 1);
+    const double strip_row_h = fms.height() + 1;
+    const double strip_h = strip_rows ? strip_rows * strip_row_h + (strip_rows - 1) * 1.0 + 2.0 : 0.0;
+    bottom += strip_h;
     double legend_h = 0;
     if (legend == FigureStyle::Legend::Below) {
         legend_h = fh * 1.3;
@@ -361,6 +367,34 @@ void renderFigure(QPainter& p, const QRectF& page, const FigureData& d, const Fi
     }
     p.restore();
 
+    // ---- instruction strip ----
+    if (strip_rows) {
+        p.save();
+        p.setClipRect(QRectF(plot.left(), plot.bottom(), plot.width(), strip_h + 1));
+        p.setFont(small);
+        double y = plot.bottom() + 2;
+        auto row = [&](const std::vector<FigureTrackSpan>& list) {
+            if (list.empty()) return;
+            const QRectF r(plot.left(), y, plot.width(), strip_row_h);
+            for (const auto& sp : list) {
+                const double x1 = std::max(X(sp.x0), r.left()), x2 = std::min(X(sp.x1), r.right());
+                if (x2 <= x1) continue;
+                // a hairline gap between spans wide enough to show one
+                const double w = x2 - x1 > 2.5 ? x2 - x1 - 0.3 : x2 - x1;
+                p.fillRect(QRectF(x1, r.top(), w, r.height()), sp.color);
+                if (sp.label.isEmpty() || w < 8) continue;
+                const QString t = fms.elidedText(sp.label, Qt::ElideRight, w - 2);
+                if (t.isEmpty() || t == QStringLiteral("…")) continue;
+                p.setPen(sp.color.lightness() > 140 ? QColor(20, 20, 20) : QColor(250, 250, 250));
+                p.drawText(QRectF(x1 + 1, r.top(), w - 2, r.height()), Qt::AlignVCenter | Qt::AlignLeft, t);
+            }
+            y += strip_row_h + 1;
+        };
+        row(d.track_fn);
+        row(d.track_ins);
+        p.restore();
+    }
+
     // ---- axes ----
     p.setPen(QPen(ink, axis_w));
     p.drawLine(plot.bottomLeft(), plot.bottomRight());
@@ -375,7 +409,7 @@ void renderFigure(QPainter& p, const QRectF& page, const FigureData& d, const Fi
         const double x = X(v);
         p.drawLine(QPointF(x, plot.bottom()), QPointF(x, plot.bottom() - tick));
         if (s.box) p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.top() + tick));
-        p.drawText(QRectF(x - 40, plot.bottom() + 2, 80, fh),
+        p.drawText(QRectF(x - 40, plot.bottom() + strip_h + 2, 80, fh),
                    Qt::AlignHCenter | Qt::AlignTop, tickText(v, xf));
     }
     for (double v : yt) {
@@ -387,7 +421,7 @@ void renderFigure(QPainter& p, const QRectF& page, const FigureData& d, const Fi
                    Qt::AlignRight | Qt::AlignVCenter, tickText(v, yf));
     }
     if (xf.exponent)
-        p.drawText(QRectF(plot.right() - 60, plot.bottom() + 2 + fh, 60 + right, fh),
+        p.drawText(QRectF(plot.right() - 60, plot.bottom() + strip_h + 2 + fh, 60 + right, fh),
                    Qt::AlignRight | Qt::AlignTop, "×10" + superscript(xf.exponent));
     if (yf.exponent)
         p.drawText(QRectF(plot.left(), plot.top() - fh * 1.1, 80, fh),
@@ -395,7 +429,7 @@ void renderFigure(QPainter& p, const QRectF& page, const FigureData& d, const Fi
 
     // Axis labels
     if (!d.x_label.isEmpty())
-        p.drawText(QRectF(plot.left(), plot.bottom() + 2 + fh + 1, plot.width(), fh),
+        p.drawText(QRectF(plot.left(), plot.bottom() + strip_h + 2 + fh + 1, plot.width(), fh),
                    Qt::AlignHCenter | Qt::AlignTop, d.x_label);
     if (!d.y_label.isEmpty()) {
         p.save();
@@ -547,6 +581,8 @@ FigureData applyAxisUnits(const FigureData& d, const AxisUnits& u, QString* x_la
         conv(o.x0); conv(o.x1);
         for (auto& se : o.series) for (double& x : se.x) conv(x);
         for (auto& b : o.bands) { conv(b.x0); conv(b.x1); }
+        for (auto* list : {&o.track_fn, &o.track_ins})
+            for (auto& t : *list) { conv(t.x0); conv(t.x1); }
         if (x_label) *x_label = QString("Time [%1]").arg(unit);
     } else if (x_label && d.x_samples) {
         *x_label = "Sample index";

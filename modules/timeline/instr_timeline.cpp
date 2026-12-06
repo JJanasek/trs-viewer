@@ -11,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStringList>
 
@@ -717,6 +718,33 @@ QString replaySummary(const InstrTimeline& tl) {
         return QString("Trace %1 replayed%2: the firmware's labels match the capture's.").arg(r.value("trace").toInt()).arg(runs);
     if (match.isBool()) return QString("Trace %1 replayed%2, but its labels don't match.").arg(r.value("trace").toInt()).arg(runs);
     return QString("Trace %1 replayed%2, unchecked (the ELF records no labels).").arg(r.value("trace").toInt()).arg(runs);
+}
+
+namespace {
+const QRegularExpression& traceOption() {
+    static const QRegularExpression re(R"((?:^|\s)--trace(?:=|\s+)(\S+))");
+    return re;
+}
+}  // namespace
+
+int traceArg(const QString& args) {
+    int trace = -1;
+    auto it = traceOption().globalMatch(args);
+    while (it.hasNext()) {   // the last one wins, as with argparse
+        bool ok = false;
+        const int n = it.next().captured(1).toInt(&ok);
+        trace = ok && n >= 0 ? n : -1;
+    }
+    return trace;
+}
+
+QString withTraceArg(const QString& args, int trace) {
+    QString out = args;
+    out.remove(traceOption());
+    out = out.trimmed();
+    if (trace >= 0 && QRegularExpression(R"((?:^|\s)--capture(?:=|\s))").match(out).hasMatch())
+        out += QString(" --trace %1").arg(trace);
+    return out;
 }
 
 // --- Saved mappings ---

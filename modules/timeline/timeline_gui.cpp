@@ -20,6 +20,7 @@
 #include <QDir>
 #include <QDateTime>
 #include <QDoubleSpinBox>
+#include <QSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -92,6 +93,7 @@ private:
     QComboBox *cb_func_, *cb_target_, *cb_window_, *cb_rank_by_, *cb_period_, *cb_fit_on_, *cb_colour_;
     QPushButton *btn_emulate_, *btn_pin_p1_, *btn_fit_, *btn_undo_fit_;
     QLabel *lbl_status_, *lbl_warn_, *lbl_r_, *lbl_sel_;
+    QSpinBox* sp_trace_;
     QDoubleSpinBox *sp_clock_, *sp_rate_, *sp_origin_, *sp_pin_, *sp_lag_, *sp_thr_;
     QListWidget* lst_anchors_;
     QTableWidget* tbl_rank_;
@@ -115,6 +117,7 @@ private:
     QProcessEnvironment emulatorEnv() const;
     void listFunctions();
     void fillFromCapture();
+    void syncTraceSpin();   // the Replay trace spin follows --trace in the arguments
     QString findElfFor(const QString& hex) const;
     void emulate();
     void loadCsv(const QString& path);
@@ -168,6 +171,16 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     row_cap->addWidget(btn_capture);
     row_cap->addWidget(btn_fill);
     fl_src->addRow("Capture:", row_cap);
+    sp_trace_ = new QSpinBox;
+    sp_trace_->setRange(-1, 99999999);
+    sp_trace_->setSpecialValueText("first good");
+    sp_trace_->setToolTip("Which captured trace the emulator replays (--trace N): its key, PRNG seed and "
+                          "point, checked against labels.npz. \"first good\" is the first trace marked ok.\n"
+                          "Only for arguments that replay a capture (--capture).");
+    auto* row_trace = new QHBoxLayout;
+    row_trace->addWidget(sp_trace_);
+    row_trace->addStretch(1);
+    fl_src->addRow("Replay trace:", row_trace);
     le_elf_ = new QLineEdit(st.value(settingsKey("elf")).toString());
     le_elf_->setPlaceholderText("the firmware the device runs (.elf)");
     auto* btn_elf = new QPushButton("Browse…");
@@ -402,7 +415,11 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     connect(cb_colour_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { rebuild(); });
     connect(sp_lag_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, later);
     connect(sp_thr_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, later);
-    connect(le_args_, &QLineEdit::textChanged, this, [this] { checkWarnings(); });
+    connect(le_args_, &QLineEdit::textChanged, this, [this] { syncTraceSpin(); checkWarnings(); });
+    connect(sp_trace_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int v) {
+        const QString a = withTraceArg(le_args_->text(), v);
+        if (a != le_args_->text()) le_args_->setText(a);
+    });
     connect(cb_func_, &QComboBox::currentTextChanged, this, [this] { checkWarnings(); });
     connect(cb_window_, &QComboBox::currentTextChanged, this, [this] { checkWarnings(); });
 
@@ -501,6 +518,7 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
 
     resize(720, 860);
     attach(plot);
+    syncTraceSpin();
     followCapture();
     if (!le_elf_->text().isEmpty()) listFunctions();
 }
@@ -536,7 +554,7 @@ void TimelineDialog::followCapture() {
     le_capture_->setText(dir);
     // Fill in only over what was filled in before (or nothing): not over the user's own edits.
     const QString filled = appSettings().value(settingsKey("filled_args")).toString();
-    if (!le_args_->text().trimmed().isEmpty() && le_args_->text() != filled) {
+    if (!le_args_->text().trimmed().isEmpty() && withTraceArg(le_args_->text(), -1) != filled) {
         lbl_status_->setText("This tab is another capture: press Fill in to take its setup "
                              "(it replaces the arguments you edited).");
         return;
@@ -553,14 +571,15 @@ void TimelineDialog::fillFromCapture() {
         lbl_status_->setText(err);
         return;
     }
-    // Another capture: the anchors pinned for the last one don't apply.
-    if (QDir(expandHome(le_capture_->text())) != QDir(expandHome(appSettings().value(settingsKey("capture_filled")).toString()))
-        && !map_.anchors.empty()) {
+    // Another capture: the anchors pinned for the last one don't apply, nor its trace number.
+    const bool same = QDir(expandHome(le_capture_->text())) ==
+                      QDir(expandHome(appSettings().value(settingsKey("capture_filled")).toString()));
+    if (!same && !map_.anchors.empty()) {
         map_.anchors.clear();
         refreshAnchors();
     }
     cb_func_->setEditText(c.function);
-    le_args_->setText(c.args);
+    le_args_->setText(withTraceArg(c.args, same ? sp_trace_->value() : -1));
     cb_window_->setCurrentText(c.window);
     if (!std::isnan(c.origin)) sp_origin_->setValue(c.origin);
     if (!std::isnan(c.rate_msps)) sp_rate_->setValue(c.rate_msps);
@@ -591,6 +610,13 @@ void TimelineDialog::fillFromCapture() {
     appSettings().setValue(settingsKey("capture_filled"), le_capture_->text());
     appSettings().setValue(settingsKey("filled_args"), c.args);
     saveSettings();
+}
+
+void TimelineDialog::syncTraceSpin() {
+    const QString a = le_args_->text();
+    sp_trace_->setEnabled(withTraceArg(a, 0) != withTraceArg(a, -1));   // it replays a capture
+    const QSignalBlocker block(sp_trace_);
+    sp_trace_->setValue(traceArg(a));
 }
 
 QString TimelineDialog::findElfFor(const QString& hex) const {
