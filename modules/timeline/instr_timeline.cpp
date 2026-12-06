@@ -2,17 +2,24 @@
 
 #include "npz.h"
 
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QProcess>
+#include <QSaveFile>
 #include <QStringList>
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
 #include <map>
+#include <set>
+#include <unordered_map>
 
 InstrKind classifyMnemonic(const QString& mnemonic) {
     // Thumb-2 suffixes (".w", ".n") and condition codes don't change the kind.
@@ -56,6 +63,26 @@ std::vector<std::pair<int, int>> InstrTimeline::functionRuns() const {
         i = j;
     }
     return out;
+}
+
+int InstrTimeline::stepRow(int row, int delta, bool function) const {
+    const int n = static_cast<int>(rows.size());
+    if (n == 0) return -1;
+    if (row < 0 || row >= n) return delta > 0 ? 0 : n - 1;
+    if (!function) return std::clamp(row + delta, 0, n - 1);
+    auto same = [this](int a, int b) { return rows[a].function == rows[b].function && rows[a].call == rows[b].call; };
+    // Scanning only the runs passed, not the whole timeline: this runs per key press.
+    int start = row;
+    while (start > 0 && same(start - 1, row)) start--;
+    if (delta > 0) {
+        int next = row + 1;
+        while (next < n && same(next, row)) next++;
+        return next < n ? next : start;
+    }
+    if (start == 0) return 0;
+    int prev = start - 1;
+    while (prev > 0 && same(prev - 1, start - 1)) prev--;
+    return prev;
 }
 
 namespace {
@@ -260,7 +287,7 @@ QString findHex(const QDir& dir, const QJsonObject& meta, const QString& platfor
 
 }  // namespace
 
-bool readCaptureSetup(const QString& path, CaptureSetup& out, QString& err) {
+bool readCaptureSetup(const QString& path, CaptureSetup& out, QString& err, bool replay) {
     out = {};
     const QDir dir(QFileInfo(path).isDir() ? path : QFileInfo(path).absolutePath());
     QFile f(dir.filePath("meta.json"));
@@ -274,29 +301,39 @@ bool readCaptureSetup(const QString& path, CaptureSetup& out, QString& err) {
         err = QString("%1/meta.json has no trigger region this knows.").arg(dir.path());
         return false;
     }
-    out.function = "crypto_scalarmult_curve25519";
-    out.window = "gate";
+    // capture_pico.py runs the base point unless it set one ('g' flags bit 0)
+    const QString point_mode = meta.value("point_mode").toString("random");
+    const bool use_point = point_mode == "random" || point_mode == "fixed";
+    out.function = use_point ? "crypto_scalarmult_curve25519" : "crypto_scalarmult_base_curve25519";
+    out.window = region == 1 ? "call" : "gate";   // in 'full' the firmware never raises it itself
     out.platform = meta.value("platform").toString();
     if (meta.contains("presamples")) out.origin = meta.value("presamples").toDouble();
     if (meta.value("sample_rate").toDouble() > 0) out.rate_msps = meta.value("sample_rate").toDouble() / 1e6;
 
-    const QString point = firstPointHex(dir.filePath("labels.npz"));
-    QStringList args{"--buf", "32", "--buf", point.isEmpty() ? QString("32") : point,
-                     "--set", QString("g_sca_trig_region=%1:1").arg(region)};
     QString iters;
     if (meta.contains("iter_first")) {
-        const int first = meta.value("iter_first").toInt();
-        const int last = meta.value("iter_last").toInt(first);
-        args << "--set" << QString("g_sca_trig_first=%1:2").arg(first)
-             << "--set" << QString("g_sca_trig_last=%1:2").arg(last);
-        iters = QString(", iterations %1 to %2").arg(first).arg(last);
+        out.iter_first = meta.value("iter_first").toInt();
+        out.iter_last = meta.value("iter_last").toInt(out.iter_first);
+        iters = QString(", iterations %1 to %2").arg(out.iter_first).arg(out.iter_last);
     }
-    out.args = args.join(' ');
+    QString what;
+    if (replay) {
+        const QString d = dir.absolutePath();
+        out.args = "--capture " + (d.contains(' ') ? '"' + d + '"' : d);
+        what = ", replaying its first good trace (key, PRNG seed, point; add --trace N for another)";
+    } else {
+        const QString point = firstPointHex(dir.filePath("labels.npz"));
+        QStringList args{"--buf", "32", "--buf", point.isEmpty() ? QString("32") : point,
+                         "--set", QString("g_sca_trig_region=%1:1").arg(region)};
+        if (out.iter_first >= 0)
+            args << "--set" << QString("g_sca_trig_first=%1:2").arg(out.iter_first)
+                 << "--set" << QString("g_sca_trig_last=%1:2").arg(out.iter_last);
+        out.args = args.join(' ');
+        what = point.isEmpty() ? QString(", no point in labels.npz (zero point used)") : QString(", trace 0's point");
+    }
     out.hex = findHex(dir, meta, out.platform, out.hex_note);
     out.summary = QString("Capture: %1%2%3, trigger at sample %4.")
-                      .arg(meta.value("region").toString(), iters,
-                           point.isEmpty() ? QString(", no point in labels.npz (zero point used)")
-                                           : QString(", trace 0's point"))
+                      .arg(meta.value("region").toString(), iters, what)
                       .arg(std::isnan(out.origin) ? QString("?") : QString::number(out.origin));
     return true;
 }
@@ -356,4 +393,526 @@ bool readElfImage(const QString& path, Image& img) {
 bool elfMatchesHex(const QString& elf, const QString& hex) {
     Image a, b;
     return readIntelHex(hex, a) && readElfImage(elf, b) && !a.empty() && a == b;
+}
+
+// --- Scoring a result curve ---
+
+RowScores scoreRows(const InstrTimeline& tl, const TimelineMap& map, const float* curve, int64_t n,
+                    double raw_offset, double lag_cycles) {
+    const size_t nr = tl.rows.size();
+    RowScores out;
+    out.score.assign(nr, std::numeric_limits<float>::quiet_NaN());
+    out.peak.assign(nr, -1);
+    if (!curve || n <= 0 || nr == 0 || map.samples_per_cycle <= 0) return out;
+    const double c_first = static_cast<double>(tl.rows.front().cycle) + lag_cycles;
+    const double c_last = static_cast<double>(tl.total_cycles) + lag_cycles;
+    const int64_t s0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor(map.sampleOf(c_first) - raw_offset)));
+    const int64_t s1 = std::min<int64_t>(n, static_cast<int64_t>(std::ceil(map.sampleOf(c_last) - raw_offset)));
+    // Samples map to growing cycles, so the row only moves forward: a sweep,
+    // not a search per sample (timelines of a whole call have millions of rows).
+    size_t r = 0;
+    for (int64_t s = s0; s < s1; s++) {
+        const double c = map.cycleOf(static_cast<double>(s) + raw_offset) - lag_cycles;
+        while (r + 1 < nr && static_cast<double>(tl.rows[r + 1].cycle) <= c) r++;
+        const auto& row = tl.rows[r];
+        if (c < static_cast<double>(row.cycle) || c >= static_cast<double>(row.cycle + row.cycles)) continue;
+        const float v = std::fabs(curve[s]);
+        if (!std::isfinite(v)) continue;
+        if (out.peak[r] < 0 || v > out.score[r]) {
+            out.score[r] = v;
+            out.peak[r] = s + static_cast<int64_t>(std::llround(raw_offset));
+        }
+    }
+    return out;
+}
+
+std::vector<int> iterationOfRows(const InstrTimeline& tl, uint32_t period_fn, bool window_starts_iteration) {
+    const size_t nr = tl.rows.size();
+    std::vector<int> iter(nr, -1);
+    if (period_fn == 0) return iter;
+    // Rows that begin a call: a (function, call) not seen before. Returning
+    // into a function from a callee keeps its call number.
+    std::vector<char> starts_call(nr, 0);
+    std::set<std::pair<uint32_t, int32_t>> seen;
+    std::vector<size_t> heads;   // rows where a call of period_fn begins
+    for (size_t i = 0; i < nr; i++) {
+        const auto& r = tl.rows[i];
+        starts_call[i] = seen.insert({r.function, r.call}).second;
+        if (starts_call[i] && r.function == period_fn) heads.push_back(i);
+    }
+    if (heads.empty()) return iter;
+    std::vector<size_t> bounds = heads;
+    if (window_starts_iteration) {
+        auto cycle = [&tl](size_t i) { return tl.rows[i].cycle; };
+        int64_t spacing = std::numeric_limits<int64_t>::max();
+        for (size_t k = 1; k < heads.size(); k++) spacing = std::min(spacing, cycle(heads[k]) - cycle(heads[k - 1]));
+        const int64_t pre = cycle(heads[0]) - tl.rows.front().cycle;
+        if (pre < spacing) {   // else the window opens well before the loop: a prologue
+            // Each iteration's lead-in is about as long as the first one's, which
+            // also holds the trigger code: move the boundary on to where a call
+            // begins, so the call running across it stays in its own iteration.
+            bounds[0] = 0;
+            for (size_t k = 1; k < heads.size(); k++) {
+                const int64_t at = cycle(heads[k]) - pre;
+                size_t i = static_cast<size_t>(std::partition_point(tl.rows.begin(), tl.rows.end(),
+                               [at](const InstrTimeline::Row& r) { return r.cycle < at; }) - tl.rows.begin());
+                i = std::max(i, bounds[k - 1] + 1);
+                while (i < heads[k] && !starts_call[i]) i++;
+                bounds[k] = std::min(i, heads[k]);
+            }
+        }
+    }
+    size_t k = 0;   // boundaries passed
+    for (size_t i = 0; i < nr; i++) {
+        while (k < bounds.size() && bounds[k] <= i) k++;
+        iter[i] = static_cast<int>(k) - 1;
+    }
+    return iter;
+}
+
+std::vector<int> iterationHeads(const std::vector<int>& iter) {
+    std::vector<int> out;
+    for (size_t i = 0; i < iter.size(); i++)
+        if (iter[i] >= 0 && (i == 0 || iter[i] != iter[i - 1])) out.push_back(static_cast<int>(i));
+    return out;
+}
+
+uint32_t guessPeriodFunction(const InstrTimeline& tl, int expected) {
+    if (expected <= 0) return 0;
+    // Each call's extent, from its first row to the end of its last (callees included).
+    std::map<std::pair<uint32_t, int32_t>, std::pair<int64_t, int64_t>> calls;
+    for (const auto& r : tl.rows) {
+        if (r.function == 0) continue;
+        auto [it, fresh] = calls.try_emplace({r.function, r.call}, r.cycle, r.cycle + r.cycles);
+        if (!fresh) it->second.second = std::max(it->second.second, r.cycle + r.cycles);
+    }
+    std::map<uint32_t, std::pair<int, int64_t>> per_fn;   // calls, cycles covered
+    for (const auto& [k, ext] : calls) {
+        auto& f = per_fn[k.first];
+        f.first++;
+        f.second += ext.second - ext.first;
+    }
+    uint32_t best = 0;
+    int64_t best_cover = -1;
+    bool tie = false;
+    for (const auto& [fn, f] : per_fn) {
+        if (f.first != expected) continue;
+        if (f.second > best_cover) { best = fn; best_cover = f.second; tie = false; }
+        else if (f.second == best_cover) tie = true;
+    }
+    return tie ? 0 : best;
+}
+
+bool timelineIterations(const InstrTimeline& tl, int& first, int& last) {
+    bool have_first = false, have_last = false;
+    for (const auto& v : tl.meta.value("set").toArray()) {
+        const QString spec = v.toString();
+        const QString name = spec.section('=', 0, 0).trimmed();
+        bool ok = false;
+        const int value = spec.section('=', 1).section(':', 0, 0).toInt(&ok, 0);
+        if (!ok) continue;
+        if (name == "g_sca_trig_first") { first = value; have_first = true; }
+        if (name == "g_sca_trig_last") { last = value; have_last = true; }
+    }
+    if (have_first && !have_last) last = first;
+    const QJsonObject replay = tl.meta.value("replay").toObject();
+    if (!have_first && replay.contains("first")) {
+        first = replay.value("first").toInt();
+        last = replay.value("last").toInt(first);
+        return true;
+    }
+    return have_first;
+}
+
+std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, RankBy by,
+                                  const std::vector<int>& iter, int n_iter, float threshold) {
+    const bool have_pc = std::any_of(tl.rows.begin(), tl.rows.end(), [](const auto& r) { return r.pc != 0; });
+    // The kind of key in the top bits, so a pc never meets a row index or a line.
+    auto key = [&](size_t i) -> uint64_t {
+        const auto& r = tl.rows[i];
+        const uint64_t row = i, pc = uint64_t{1} << 62 | r.pc;
+        switch (by) {
+        case RankBy::Execution: return row;
+        case RankBy::Pc: return have_pc ? pc : row;
+        case RankBy::SourceLine:
+            if (r.line > 0) return uint64_t{2} << 62 | uint64_t{r.file} << 32 | static_cast<uint32_t>(r.line);
+            return have_pc ? pc : row;
+        case RankBy::Function: return uint64_t{3} << 62 | r.function;
+        }
+        return row;
+    };
+    std::unordered_map<uint64_t, size_t> index;
+    std::vector<RankGroup> groups;
+    const size_t nr = std::min(tl.rows.size(), s.score.size());
+    for (size_t i = 0; i < nr; i++) {
+        const float v = s.score[i];
+        if (!std::isfinite(v)) continue;
+        auto [it, fresh] = index.try_emplace(key(i), groups.size());
+        if (fresh) {
+            groups.emplace_back();
+            groups.back().per_iter.assign(static_cast<size_t>(std::max(n_iter, 0)),
+                                          std::numeric_limits<float>::quiet_NaN());
+        }
+        RankGroup& g = groups[it->second];
+        g.runs++;
+        if (v >= threshold) g.above++;
+        if (g.best_row < 0 || v > g.best) {
+            g.best = v;
+            g.best_row = static_cast<int>(i);
+            g.peak = i < s.peak.size() ? s.peak[i] : -1;
+        }
+        const int k = i < iter.size() ? iter[i] : -1;
+        if (k >= 0 && k < n_iter) {
+            float& p = g.per_iter[static_cast<size_t>(k)];
+            if (std::isnan(p) || v > p) p = v;
+        }
+    }
+    std::stable_sort(groups.begin(), groups.end(), [](const RankGroup& a, const RankGroup& b) { return a.best > b.best; });
+    return groups;
+}
+
+// --- Checking a timeline against the setup ---
+
+QString fileSha256(const QString& path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    if (!h.addData(&f)) return {};
+    return QString::fromLatin1(h.result().toHex());
+}
+
+namespace {
+
+// An integer as the emulator reads it (Python's int(x, 0)), in decimal.
+QString normInt(const QString& v) {
+    bool ok = false;
+    const qlonglong x = v.trimmed().toLongLong(&ok, 0);
+    return ok ? QString::number(x) : v.trimmed().toLower();
+}
+
+// A --buf value as the bytes it passes, in hex: a count of fewer than six
+// digits is that many zero bytes (scasim.timeline.parse_run_arguments).
+QString normBuf(const QString& v) {
+    const QString t = v.trimmed();
+    bool digits = !t.isEmpty() && t.size() < 6;
+    for (const QChar c : t) digits = digits && c.isDigit();
+    return digits ? QString(2 * t.toInt(), '0') : t.toLower();
+}
+
+// --set SYMBOL=VALUE[:SIZE] by symbol, as "value:size".
+std::map<QString, QString> parseSets(const QStringList& specs) {
+    std::map<QString, QString> out;
+    for (const QString& spec : specs) {
+        const QString name = spec.section('=', 0, 0).trimmed();
+        const QString rest = spec.section('=', 1);
+        const QString size = rest.section(':', 1).trimmed();
+        out[name] = normInt(rest.section(':', 0, 0)) + ":" + (size.isEmpty() ? QString("4") : size);
+    }
+    return out;
+}
+
+QString shorten(const QString& s) { return s.size() > 16 ? s.left(16) + "…" : s; }
+
+}  // namespace
+
+QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, const QString& function,
+                          const QString& args_line, const QString& window, const TimelineMap& map,
+                          int64_t trace_samples, double raw_offset) {
+    QStringList w;
+    const QJsonObject& m = tl.meta;
+    if (!elf_sha256.isEmpty() && m.contains("elf_sha256") &&
+        m.value("elf_sha256").toString().compare(elf_sha256, Qt::CaseInsensitive) != 0)
+        w << "The timeline was made from another build of the firmware than the ELF set here.";
+    if (!function.isEmpty() && m.contains("entry") && m.value("entry").toString() != function)
+        w << QString("The timeline is of %1, not %2.").arg(m.value("entry").toString(), function);
+
+    QStringList ints, bufs, sets;
+    const QStringList tok = QProcess::splitCommand(args_line);
+    for (qsizetype i = 0; i + 1 < tok.size(); i++) {
+        if (tok[i] == "--arg") ints << normInt(tok[++i]);
+        else if (tok[i] == "--buf") bufs << normBuf(tok[++i]);
+        else if (tok[i] == "--set") sets << tok[++i];
+    }
+    if (m.contains("set")) {
+        QStringList tl_sets;
+        for (const auto& v : m.value("set").toArray()) tl_sets << v.toString();
+        const auto a = parseSets(tl_sets), b = parseSets(sets);
+        QStringList diff;
+        auto shown = [](const std::map<QString, QString>& s, const QString& k) {
+            const auto it = s.find(k);
+            return it == s.end() ? QString("not set") : it->second.section(':', 0, 0);
+        };
+        std::map<QString, QString> all = a;
+        all.insert(b.begin(), b.end());
+        for (const auto& kv : all) {
+            const QString& k = kv.first;
+            const auto ia = a.find(k), ib = b.find(k);
+            if (ia == a.end() || ib == b.end() || ia->second != ib->second)
+                diff << QString("%1: timeline %2, here %3").arg(k, shown(a, k), shown(b, k));
+        }
+        if (!diff.isEmpty()) w << "Other --set values: " + diff.join("; ") + ".";
+    }
+    if (m.contains("args")) {
+        QStringList tl_args;
+        for (const auto& v : m.value("args").toArray())
+            tl_args << (v.isDouble() ? QString::number(static_cast<qlonglong>(v.toDouble())) : v.toString().toLower());
+        const QStringList here = ints + bufs;
+        if (tl_args.size() != here.size()) {
+            w << QString("The timeline was emulated with %1 arguments, %2 are set here.").arg(tl_args.size()).arg(here.size());
+        } else {
+            for (qsizetype i = 0; i < here.size(); i++)
+                if (tl_args[i] != here[i]) {
+                    w << QString("Argument %1 differs (timeline %2, here %3).")
+                             .arg(i + 1).arg(shorten(tl_args[i]), shorten(here[i]));
+                    break;
+                }
+        }
+    }
+    const QJsonObject replay = m.value("replay").toObject();
+    if (!replay.isEmpty()) {
+        const qsizetype ci = tok.indexOf("--capture"), ti = tok.indexOf("--trace");
+        auto canon = [](const QString& p) {
+            const QFileInfo fi(p);
+            return fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+        };
+        const QString tl_cap = replay.value("capture").toString();
+        const int tl_trace = replay.value("trace").toInt();
+        if (ci >= 0 && ci + 1 < tok.size() && canon(tok[ci + 1]) != canon(tl_cap))
+            w << QString("The timeline replays a trace of %1, not of %2.").arg(tl_cap, tok[ci + 1]);
+        else if (ti >= 0 && ti + 1 < tok.size() && tok[ti + 1].toInt() != tl_trace)
+            w << QString("The timeline replays trace %1, --trace %2 is set here.").arg(tl_trace).arg(tok[ti + 1]);
+        if (replay.value("match").isBool() && !replay.value("match").toBool()) {
+            QStringList bad;
+            const QJsonObject labels = replay.value("labels").toObject();
+            for (auto it = labels.begin(); it != labels.end(); ++it)
+                if (!it.value().toBool()) bad << it.key();
+            w << QString("The replay didn't reproduce trace %1: its %2 differ from the capture's labels, so the "
+                         "emulated code may not be what the device ran.").arg(tl_trace).arg(bad.join(", "));
+        }
+    }
+    if (m.contains("gated") && !window.isEmpty() && m.value("gated").toBool() != (window == "gate"))
+        w << (m.value("gated").toBool() ? QString("The timeline was recorded with Window = gate, not %1.").arg(window)
+                                        : QString("The timeline was recorded without Window = gate."));
+    if (m.contains("instructions") && m.value("instructions").toInteger() != static_cast<qint64>(tl.rows.size()))
+        w << QString("The file holds %1 of the %2 instructions it was written with: it was cut short.")
+                 .arg(tl.rows.size()).arg(m.value("instructions").toInteger());
+    if (trace_samples > 0 && !tl.rows.empty()) {
+        const double end = map.sampleOf(static_cast<double>(tl.total_cycles));
+        const double last = raw_offset + static_cast<double>(trace_samples);
+        if (end > last)
+            w << QString("The timeline runs past the end of the plot (ends at sample %1 of %2): wrong region, "
+                         "iterations or clock?").arg(static_cast<qint64>(end)).arg(static_cast<qint64>(last));
+        if (map.sampleOf(static_cast<double>(tl.rows.front().cycle)) < 0)
+            w << "The timeline starts before sample 0: check Cycle 0 at sample.";
+    }
+    return w;
+}
+
+QString replaySummary(const InstrTimeline& tl) {
+    const QJsonObject r = tl.meta.value("replay").toObject();
+    if (r.isEmpty()) return {};
+    const QString runs = r.value("runs").toInt() > 1 ? QString(" (%1 runs)").arg(r.value("runs").toInt()) : QString();
+    const QJsonValue match = r.value("match");
+    if (match.isBool() && match.toBool())
+        return QString("Trace %1 replayed%2: the firmware's labels match the capture's.").arg(r.value("trace").toInt()).arg(runs);
+    if (match.isBool()) return QString("Trace %1 replayed%2, but its labels don't match.").arg(r.value("trace").toInt()).arg(runs);
+    return QString("Trace %1 replayed%2, unchecked (the ELF records no labels).").arg(r.value("trace").toInt()).arg(runs);
+}
+
+// --- Saved mappings ---
+
+QString mappingKey(const QString& capture_dir, const InstrTimeline& tl, const QString& csv_path) {
+    const QJsonObject& m = tl.meta;
+    const QFileInfo cap(capture_dir);
+    const QString dir = capture_dir.isEmpty() ? QString()
+                        : cap.canonicalFilePath().isEmpty() ? cap.absoluteFilePath() : cap.canonicalFilePath();
+    const QString build = m.contains("elf_sha256") ? m.value("elf_sha256").toString()
+                                                   : QFileInfo(csv_path).absoluteFilePath();
+    QJsonObject what{{"capture", dir}, {"build", build}, {"entry", m.value("entry")}, {"set", m.value("set")},
+                     {"args", m.value("args")}, {"cycle_model", m.value("cycle_model")},
+                     {"cycles", static_cast<qint64>(tl.total_cycles)}, {"rows", static_cast<qint64>(tl.rows.size())}};
+    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(what).toJson(QJsonDocument::Compact),
+                                                        QCryptographicHash::Sha1).toHex());
+}
+
+QJsonObject mappingToJson(const TimelineMap& map, double clock_mhz, double rate_msps) {
+    QJsonArray anchors;
+    for (const auto& [c, s] : map.anchors) anchors.append(QJsonArray{c, s});
+    return {{"origin", map.origin}, {"clock_mhz", clock_mhz}, {"rate_msps", rate_msps}, {"anchors", anchors},
+            {"saved", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
+}
+
+bool mappingFromJson(const QJsonObject& o, TimelineMap& map, double& clock_mhz, double& rate_msps, QString& err) {
+    auto number = [&o](const char* k) {
+        const QJsonValue v = o.value(QLatin1String(k));
+        return v.isDouble() ? v.toDouble() : std::numeric_limits<double>::quiet_NaN();
+    };
+    const double origin = number("origin"), clock = number("clock_mhz"), rate = number("rate_msps");
+    if (!std::isfinite(origin) || !std::isfinite(clock) || !std::isfinite(rate) || clock <= 0 || rate <= 0) {
+        err = "The saved mapping has no valid origin, clock or sample rate.";
+        return false;
+    }
+    TimelineMap m;
+    m.origin = origin;
+    m.samples_per_cycle = rate / clock;
+    for (const auto& a : o.value("anchors").toArray()) {
+        const QJsonArray p = a.toArray();
+        if (p.size() != 2 || !p[0].isDouble() || !p[1].isDouble() || !std::isfinite(p[0].toDouble()) ||
+            !std::isfinite(p[1].toDouble())) {
+            err = "The saved mapping has a broken anchor.";
+            return false;
+        }
+        if (!m.addAnchor(p[0].toDouble(), p[1].toDouble())) {
+            err = "The saved anchors put a later instruction before an earlier one.";
+            return false;
+        }
+    }
+    map = std::move(m);
+    clock_mhz = clock;
+    rate_msps = rate;
+    return true;
+}
+
+namespace {
+
+QJsonObject readMappings(const QString& file) {
+    QFile f(file);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.readAll()).object();
+}
+
+}  // namespace
+
+QJsonObject loadMapping(const QString& file, const QString& key) {
+    return readMappings(file).value(key).toObject();
+}
+
+bool saveMapping(const QString& file, const QString& key, QJsonObject mapping, int keep) {
+    QJsonObject all = readMappings(file);
+    if (!mapping.contains("saved")) mapping["saved"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    all[key] = mapping;
+    if (all.size() > keep) {
+        // ISO dates sort as text: drop the oldest.
+        std::vector<std::pair<QString, QString>> by_date;
+        for (auto it = all.begin(); it != all.end(); ++it)
+            by_date.emplace_back(it.value().toObject().value("saved").toString(), it.key());
+        std::sort(by_date.begin(), by_date.end());
+        for (size_t i = 0; i + static_cast<size_t>(std::max(keep, 0)) < by_date.size(); i++)
+            all.remove(by_date[i].second);
+    }
+    QDir().mkpath(QFileInfo(file).absolutePath());
+    QSaveFile f(file);
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    f.write(QJsonDocument(all).toJson(QJsonDocument::Indented));
+    return f.commit();
+}
+
+// --- Fitting the iterations ---
+
+std::vector<int64_t> callStartCycles(const InstrTimeline& tl, uint32_t fn) {
+    std::vector<int64_t> out;
+    std::set<int32_t> seen;
+    for (const auto& r : tl.rows)
+        if (r.function == fn && fn != 0 && seen.insert(r.call).second) out.push_back(r.cycle);
+    return out;
+}
+
+namespace {
+
+// Mean-removed normalised correlation of a[0, len) with b[0, len), where the
+// template a has mean ma and centred norm na (0 = flat: no correlation).
+double ncc(const float* a, double ma, double na, const float* b, int64_t len) {
+    if (na <= 0 || len <= 0) return 0;
+    double sb = 0;
+    for (int64_t i = 0; i < len; i++) sb += b[i];
+    const double mb = sb / static_cast<double>(len);
+    double sab = 0, sbb = 0;
+    for (int64_t i = 0; i < len; i++) {
+        const double x = a[i] - ma, y = b[i] - mb;
+        sab += x * y;
+        sbb += y * y;
+    }
+    return sbb > 0 ? sab / (na * std::sqrt(sbb)) : 0;
+}
+
+void meanNorm(const float* a, int64_t len, double& mean, double& norm) {
+    double s = 0;
+    for (int64_t i = 0; i < len; i++) s += a[i];
+    mean = len > 0 ? s / static_cast<double>(len) : 0;
+    double ss = 0;
+    for (int64_t i = 0; i < len; i++) ss += (a[i] - mean) * (a[i] - mean);
+    norm = std::sqrt(ss);
+}
+
+}  // namespace
+
+std::vector<RepeatFit> fitRepeats(const float* ref, int64_t n, double raw_offset, const TimelineMap& map,
+                                  const std::vector<int64_t>& head_cycles, int64_t template_cycles,
+                                  double search_frac) {
+    std::vector<RepeatFit> out;
+    if (head_cycles.size() < 2) return out;
+    for (size_t k = 1; k < head_cycles.size(); k++) {
+        RepeatFit f;
+        f.cycle = static_cast<double>(head_cycles[k]);
+        f.predicted = map.sampleOf(f.cycle);
+        out.push_back(f);
+    }
+    const double R = map.samples_per_cycle;
+    const auto h0 = static_cast<double>(head_cycles[0]);
+    const auto p0 = static_cast<int64_t>(std::llround(map.sampleOf(h0) - raw_offset));
+    const auto T = static_cast<int64_t>(std::llround(map.sampleOf(h0 + static_cast<double>(template_cycles)) -
+                                                     map.sampleOf(h0)));
+    if (!ref || R <= 0 || T < 2 || p0 < 0 || p0 + T > n) return out;
+
+    // Block means of d samples, in phase with the template's start.
+    const int64_t d = std::max<int64_t>(1, std::llround(R / 4));
+    const int64_t ph = p0 % d, nd = (n - ph) / d, td = T / d, j0 = (p0 - ph) / d;
+    if (td < 2) return out;
+    std::vector<float> dec(static_cast<size_t>(nd));
+    for (int64_t j = 0; j < nd; j++) {
+        double s = 0;
+        for (int64_t i = 0; i < d; i++) s += ref[ph + j * d + i];
+        dec[static_cast<size_t>(j)] = static_cast<float>(s / static_cast<double>(d));
+    }
+    double tm = 0, tn = 0, fm = 0, fn = 0;
+    meanNorm(dec.data() + j0, td, tm, tn);
+    meanNorm(ref + p0, T, fm, fn);
+
+    for (RepeatFit& f : out) {
+        const double pk = f.predicted - raw_offset;
+        const double half = std::max(search_frac * std::fabs(pk - static_cast<double>(p0)), 20 * R);
+        const int64_t lo = std::max<int64_t>(0, static_cast<int64_t>(std::floor((pk - half - static_cast<double>(ph)) / static_cast<double>(d))));
+        const int64_t hi = std::min<int64_t>(nd - td, static_cast<int64_t>(std::ceil((pk + half - static_cast<double>(ph)) / static_cast<double>(d))));
+        if (hi < lo) continue;   // the search window is off the curve
+        std::vector<double> c(static_cast<size_t>(hi - lo + 1));
+        int64_t best = lo;
+        for (int64_t j = lo; j <= hi; j++) {
+            c[static_cast<size_t>(j - lo)] = ncc(dec.data() + j0, tm, tn, dec.data() + j, td);
+            if (c[static_cast<size_t>(j - lo)] > c[static_cast<size_t>(best - lo)]) best = j;
+        }
+        f.coarse = c[static_cast<size_t>(best - lo)];
+        // The best match outside the main peak: the peak reaches as far as the
+        // correlation keeps falling either side of it (a fixed exclusion as wide
+        // as the template would leave little or nothing of the window to compare).
+        int64_t pl = best, pr = best;
+        while (pl > lo && c[static_cast<size_t>(pl - 1 - lo)] <= c[static_cast<size_t>(pl - lo)]) pl--;
+        while (pr < hi && c[static_cast<size_t>(pr + 1 - lo)] <= c[static_cast<size_t>(pr - lo)]) pr++;
+        f.second = std::numeric_limits<double>::quiet_NaN();   // nothing else to compare with
+        for (int64_t j = lo; j <= hi; j++)
+            if (j < pl || j > pr)
+                f.second = std::isnan(f.second) ? c[static_cast<size_t>(j - lo)] : std::max(f.second, c[static_cast<size_t>(j - lo)]);
+        // Full resolution, a block either side of the coarse peak.
+        const int64_t s_lo = std::max<int64_t>(0, ph + best * d - 2 * d);
+        const int64_t s_hi = std::min<int64_t>(n - T, ph + best * d + 2 * d);
+        if (s_hi < s_lo) continue;
+        double best_full = -2;
+        int64_t at = ph + best * d;
+        for (int64_t s = s_lo; s <= s_hi; s++) {
+            const double v = ncc(ref + p0, fm, fn, ref + s, T);
+            if (v > best_full) { best_full = v; at = s; }
+        }
+        f.ncc = std::max(best_full, 0.0);
+        f.sample = static_cast<double>(at) + raw_offset;
+    }
+    return out;
 }

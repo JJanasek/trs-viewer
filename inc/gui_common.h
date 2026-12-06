@@ -17,6 +17,7 @@
 #include <QAbstractButton>
 #include <QGroupBox>
 #include <QApplication>
+#include <QClipboard>
 #include <QElapsedTimer>
 #include <QByteArray>
 #include <QCheckBox>
@@ -25,6 +26,7 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -39,6 +41,7 @@
 #include <QSpinBox>
 #include <QString>
 #include <QStringList>
+#include <QTableWidget>
 #include <QVBoxLayout>
 
 #include <functional>
@@ -406,6 +409,51 @@ private:
     QElapsedTimer since_;
     bool cancelled_ = false;
 };
+
+// A table's visible text as CSV (RFC 4180: a cell with the separator, a
+// quote or a line break is quoted, quotes doubled), the header first. With
+// sep = '\t' it pastes into a spreadsheet or notes as columns.
+inline QString tableToCsv(const QTableWidget* t, bool header = true, QChar sep = ',') {
+    auto cell = [sep](QString v) {
+        if (v.contains(sep) || v.contains('"') || v.contains('\n') || v.contains('\r'))
+            v = '"' + v.replace('"', "\"\"") + '"';
+        return v;
+    };
+    QStringList lines, cells;
+    if (header) {
+        for (int c = 0; c < t->columnCount(); c++)
+            cells << cell(t->horizontalHeaderItem(c) ? t->horizontalHeaderItem(c)->text() : QString());
+        lines << cells.join(sep);
+    }
+    for (int r = 0; r < t->rowCount(); r++) {
+        cells.clear();
+        for (int c = 0; c < t->columnCount(); c++) cells << cell(t->item(r, c) ? t->item(r, c)->text() : QString());
+        lines << cells.join(sep);
+    }
+    return lines.join('\n') + '\n';
+}
+
+// "Copy" (tab-separated, for pasting into notes) and "Save CSV…" buttons
+// for a result table, in `bb`; `recent_key` is the recentDir() kind.
+inline void addTableExportButtons(QDialogButtonBox* bb, QTableWidget* t, QWidget* parent,
+                                  const QString& recent_key) {
+    auto* copy = bb->addButton("Copy", QDialogButtonBox::ActionRole);
+    copy->setToolTip("The table, tab-separated, to paste into a spreadsheet or notes.");
+    auto* save = bb->addButton("Save CSV…", QDialogButtonBox::ActionRole);
+    QObject::connect(copy, &QPushButton::clicked, parent, [t] {
+        QApplication::clipboard()->setText(tableToCsv(t, true, '\t'));
+    });
+    QObject::connect(save, &QPushButton::clicked, parent, [t, parent, recent_key] {
+        const QString p = QFileDialog::getSaveFileName(parent, "Save table", recentDir(recent_key) + "/table.csv",
+                                                       "CSV files (*.csv);;All files (*)");
+        if (p.isEmpty()) return;
+        updateRecentDir(recent_key, p);
+        QFile f(p);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text) ||
+            f.write(tableToCsv(t).toUtf8()) < 0)
+            QMessageBox::warning(parent, "Save table", "Could not write " + p + ": " + f.errorString());
+    });
+}
 
 // False, after telling the user, when no trace file is open: the first
 // check of every analysis dialog.

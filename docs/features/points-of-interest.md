@@ -37,9 +37,20 @@ button reopens it):
   distance apart, with classes of fewer traces than the minimum left out.
   The strongest are marked on the plot; the table lists them all, by score,
   with each one's rank within its variable. Click one to go to it.
-- **instruction** column: with the [instruction strip](instruction-timeline.md)
-  on this tab (Instruction Timeline → **Show on active plot**), the
-  instruction and function call under each point.
+- **instruction** and **function** columns: with the
+  [instruction strip](instruction-timeline.md) on this tab (Instruction
+  Timeline → **Show on active plot**), the instruction and the function call
+  under each point. With the Instruction Timeline open, a click on a point
+  also selects its instruction there (details, neighbours, **Pin**), and
+  Left/Right on the plot then walk from it.
+- **list:** *points*, or *instructions*: one row per instruction of the strip
+  with the points that fall in it (neighbouring samples of one peak, the bits
+  of one byte), by best score: the instruction, its call, the best score and
+  variable, how many points, the variables (up to 4) and the best point's raw
+  sample. Points between instructions share a "(no instruction)" row. Needs
+  the strip, with the result's samples the trace's raw samples.
+- **Copy** puts the table on the clipboard, tab-separated, for notes or a
+  spreadsheet; **Save CSV…** writes it as CSV.
 
 ## Files shared with trs-cli
 

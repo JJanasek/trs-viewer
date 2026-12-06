@@ -44,25 +44,18 @@ constexpr int64_t kMemBudget = int64_t(512) << 20;   // blocks of traces read at
 constexpr int kMaxRows = 500;                         // points listed
 constexpr int kMaxBands = 40;                         // points marked on the plot
 
-// The instruction (and function) under plot sample x, from the strip.
-QString instructionAt(const PlotWidget* plot, double x) {
-    if (!plot || !plot->instructionTrack()) return {};
-    const InstructionTrack& t = *plot->instructionTrack();
-    auto find = [x](const std::vector<InstructionTrack::Span>& v) -> const InstructionTrack::Span* {
-        auto it = std::partition_point(v.begin(), v.end(), [x](const auto& s) { return s.start <= x; });
-        if (it == v.begin()) return nullptr;
-        --it;
-        return x < it->end ? &*it : nullptr;
-    };
-    const auto* i = find(t.instructions);
-    if (!i || !t.label) return {};
-    const auto* f = find(t.functions);
-    return t.label(*i, false) + (f ? "  ·  " + t.label(*f, true) : QString());
+// The instruction and the call under plot sample x, from the strip's labels.
+std::pair<QString, QString> instructionAt(const PlotWidget* plot, double x) {
+    const auto& t = plot ? plot->instructionTrack() : nullptr;
+    if (!t || !t->label) return {};
+    const auto* i = plot->instructionSpanAt(x);
+    const auto* f = plot->instructionSpanAt(x, true);
+    return {i ? t->label(*i, false) : QString(), f ? t->label(*f, true) : QString()};
 }
 
 // What one scoring gives: the curve shown and the points, best first.
 struct Scored {
-    struct Point { size_t var; int32_t at; float score; };
+    using Point = PoiPoint;
     std::shared_ptr<std::vector<float>> curve;
     std::vector<Point> points;
     QStringList failed;
@@ -106,7 +99,7 @@ private:
     // Bumped by every recompute: a scoring still running for an older one is dropped.
     std::shared_ptr<std::atomic<int>> gen_ = std::make_shared<std::atomic<int>>(0);
 
-    QComboBox *cb_method_, *cb_var_;
+    QComboBox *cb_method_, *cb_var_, *cb_group_;
     QSpinBox *sp_k_, *sp_dist_, *sp_min_;
     QLabel* lbl_info_;
     QTableWidget* tbl_;
@@ -160,6 +153,9 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     mem_.bind(sp_k_, "k");
     mem_.bind(sp_dist_, "min_dist");
     mem_.bind(sp_min_, "min_count");
+    cb_group_ = new QComboBox;
+    cb_group_->addItems({"points", "instructions"});
+    mem_.bind(cb_group_, "group");
     mem_.restore();
     auto* row2 = new QHBoxLayout;
     row2->addWidget(new QLabel("k"));
@@ -168,6 +164,8 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     row2->addWidget(sp_dist_);
     row2->addWidget(new QLabel("min. traces per class"));
     row2->addWidget(sp_min_);
+    row2->addWidget(new QLabel("list"));
+    row2->addWidget(cb_group_);
     row2->addStretch(1);
     fl->addRow("Points:", row2);
 
@@ -176,16 +174,13 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     lbl_info_->setTextFormat(Qt::RichText);
     top->addWidget(lbl_info_);
 
-    tbl_ = new QTableWidget(0, 5);
-    tbl_->setHorizontalHeaderLabels({"variable", "raw sample", "score", "rank", "instruction"});
-    tbl_->horizontalHeaderItem(1)->setToolTip("The sample in the trace file (the plot's x axis counts from "
-                                              "the start of the computed window).");
-    tbl_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    tbl_ = new QTableWidget(0, 0);
     tbl_->verticalHeader()->setVisible(false);
     tbl_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tbl_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    tbl_->setToolTip("Click a point to go to it. The instruction column needs the instruction strip on "
-                     "this plot (Analyze › Instruction Timeline, Show on active plot).");
+    tbl_->setToolTip("Click a point to go to it, and to its instruction in the Instruction Timeline when "
+                     "that is open. The instruction columns need the instruction strip on this plot "
+                     "(Analyze › Instruction Timeline, Show on active plot).");
     top->addWidget(tbl_, 1);
 
     auto* bb = new QDialogButtonBox;
@@ -196,6 +191,7 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     btn_stats->setToolTip("The class statistics, as `trs-cli ta poi --stats-out` writes them: reopen "
                           "here, or merge more traces with --stats-in (when the tab had no pipeline).");
     btn_stats->setEnabled(r_->have_stats);
+    addTableExportButtons(bb, tbl_, this, "poi");
     bb->addButton(QDialogButtonBox::Close);
     top->addWidget(bb);
 
@@ -207,6 +203,7 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     connect(cb_method_, qOverload<int>(&QComboBox::currentIndexChanged), this, later);
     connect(cb_var_, qOverload<int>(&QComboBox::currentIndexChanged), this, later);
     for (QSpinBox* s : {sp_k_, sp_dist_, sp_min_}) connect(s, qOverload<int>(&QSpinBox::valueChanged), this, later);
+    connect(cb_group_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { fillTable(); });
 
     // The strip can be put on the plot after this opens: look for it now and then.
     auto* poll = new QTimer(this);
@@ -218,14 +215,19 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     poll->start();
 
     connect(tbl_, &QTableWidget::cellClicked, this, [this](int row, int) {
-        if (!plot_ || row < 0 || row >= static_cast<int>(points_.size())) return;
-        const int64_t at = points_[static_cast<size_t>(row)].at;
+        const QTableWidgetItem* it = tbl_->item(row, 0);
+        if (!plot_ || !it) return;
+        const int64_t at = it->data(Qt::UserRole).toLongLong();   // the row's (best) point, in plot samples
         const int64_t v0 = plot_->viewStart(), v1 = plot_->viewEnd();
         if (!(at > v0 && at < v1 && v1 - v0 <= 20000)) {
             const int64_t half = std::clamp<int64_t>((v1 - v0) / 2, 50, 2000);
             plot_->jumpToRange(std::max<int64_t>(0, at - half), at + half);
         }
         plot_->setHighlightBand(static_cast<double>(at), static_cast<double>(at + 1));
+        // An open Instruction Timeline takes this as a click on the strip: it
+        // selects the instruction (details, neighbours, Pin) and highlights
+        // it instead, a range that holds the point.
+        if (positionsMatch()) plot_->selectInstructionAt(static_cast<double>(at) + 0.5);
     });
     connect(btn_save, &QPushButton::clicked, this, [this] { savePoints(); });
     connect(btn_stats, &QPushButton::clicked, this, [this] { saveStats(); });
@@ -294,30 +296,81 @@ void PoiPanel::showScored(Scored s, ta::PoiMethod m, int sel) {
 
 void PoiPanel::fillTable() {
     seen_track_ = plot_ ? plot_->instructionTrack() : nullptr;
-    const bool instr = positionsMatch();
-    tbl_->horizontalHeaderItem(4)->setToolTip(
-        instr ? QString() : "Only when this result's samples are the trace's raw samples (no resampling pipeline).");
-    const int n = static_cast<int>(std::min<size_t>(points_.size(), kMaxRows));
-    tbl_->setSortingEnabled(false);
-    tbl_->setRowCount(n);
-    std::vector<int> rank_in_var(r_->vars.size(), 0);
-    for (int i = 0; i < n; i++) {
-        const auto& p = points_[static_cast<size_t>(i)];
-        const int rank = ++rank_in_var[p.var];
-        auto* at = new QTableWidgetItem;
-        at->setData(Qt::DisplayRole, static_cast<qlonglong>(rawOf(p.at)));
-        auto* sc = new QTableWidgetItem;
-        sc->setData(Qt::DisplayRole, static_cast<double>(p.score));
-        auto* rk = new QTableWidgetItem;
-        rk->setData(Qt::DisplayRole, rank);
-        tbl_->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(r_->vars[p.var].name)));
-        tbl_->setItem(i, 1, at);
-        tbl_->setItem(i, 2, sc);
-        tbl_->setItem(i, 3, rk);
-        tbl_->setItem(i, 4, new QTableWidgetItem(instr ? instructionAt(plot_, p.at + 0.5) : QString()));
+    const bool instr = positionsMatch() && seen_track_;
+    cb_group_->setEnabled(instr);
+    cb_group_->setToolTip(instr ? "instructions: one row per instruction of the strip, with the points in it "
+                                  "(neighbouring samples, the bits of a byte)."
+                                : "Listing by instruction needs the instruction strip on this plot, with the "
+                                  "trace's raw samples (no resampling pipeline).");
+    const bool by_instr = instr && cb_group_->currentIndex() == 1;
+    tbl_->clearContents();
+    auto number = [](auto v) {
+        auto* it = new QTableWidgetItem;
+        it->setData(Qt::DisplayRole, v);
+        return it;
+    };
+    // Column 0 keeps the plot sample of the row's point, for the click.
+    auto first = [](const QString& text, int32_t at) {
+        auto* it = new QTableWidgetItem(text);
+        it->setData(Qt::UserRole, static_cast<qlonglong>(at));
+        return it;
+    };
+    auto var = [this](size_t v) { return QString::fromStdString(r_->vars[v].name); };
+
+    if (by_instr) {
+        tbl_->setColumnCount(7);
+        tbl_->setHorizontalHeaderLabels({"instruction", "function", "best score", "best variable", "points",
+                                         "variables", "raw sample"});
+        std::vector<std::pair<double, double>> spans;
+        spans.reserve(seen_track_->instructions.size());
+        // Where each instruction's values show: its span, value_lag later (as instructionSpanAt).
+        const double lag = seen_track_->value_lag;
+        for (const auto& sp : seen_track_->instructions) spans.emplace_back(sp.start + lag, sp.end + lag);
+        const auto groups = groupPointsBySpan(points_, spans);
+        const int n = static_cast<int>(std::min<size_t>(groups.size(), kMaxRows));
+        tbl_->setRowCount(n);
+        for (int i = 0; i < n; i++) {
+            const PointGroup& g = groups[static_cast<size_t>(i)];
+            const auto& p = points_[g.best];
+            const auto [ins, fn] = instructionAt(plot_, p.at + 0.5);
+            QStringList names;
+            for (size_t k = 0; k < g.vars.size() && k < 4; k++) names << var(g.vars[k]);
+            if (g.vars.size() > 4) names << "…";
+            tbl_->setItem(i, 0, first(g.span < 0 ? QString("(no instruction)") : ins, p.at));
+            tbl_->setItem(i, 1, new QTableWidgetItem(fn));
+            tbl_->setItem(i, 2, number(static_cast<double>(p.score)));
+            tbl_->setItem(i, 3, new QTableWidgetItem(var(p.var)));
+            tbl_->setItem(i, 4, number(g.count));
+            tbl_->setItem(i, 5, new QTableWidgetItem(names.join(", ")));
+            tbl_->setItem(i, 6, number(static_cast<qlonglong>(rawOf(p.at))));
+        }
+    } else {
+        tbl_->setColumnCount(6);
+        tbl_->setHorizontalHeaderLabels({"variable", "raw sample", "score", "rank", "instruction", "function"});
+        const int n = static_cast<int>(std::min<size_t>(points_.size(), kMaxRows));
+        tbl_->setRowCount(n);
+        std::vector<int> rank_in_var(r_->vars.size(), 0);
+        for (int i = 0; i < n; i++) {
+            const auto& p = points_[static_cast<size_t>(i)];
+            const auto [ins, fn] = instr ? instructionAt(plot_, p.at + 0.5) : std::pair<QString, QString>();
+            tbl_->setItem(i, 0, first(var(p.var), p.at));
+            tbl_->setItem(i, 1, number(static_cast<qlonglong>(rawOf(p.at))));
+            tbl_->setItem(i, 2, number(static_cast<double>(p.score)));
+            tbl_->setItem(i, 3, number(++rank_in_var[p.var]));
+            tbl_->setItem(i, 4, new QTableWidgetItem(ins));
+            tbl_->setItem(i, 5, new QTableWidgetItem(fn));
+        }
     }
+    const int raw_col = by_instr ? 6 : 1;
+    tbl_->horizontalHeaderItem(raw_col)->setToolTip("The sample in the trace file (the plot's x axis counts from "
+                                                    "the start of the computed window).");
+    if (!instr)
+        for (int c : {4, 5})
+            tbl_->horizontalHeaderItem(c)->setToolTip(
+                "Only with the instruction strip on this plot, when this result's samples are the trace's raw "
+                "samples (no resampling pipeline).");
     tbl_->resizeColumnsToContents();
-    tbl_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    tbl_->horizontalHeader()->setSectionResizeMode(by_instr ? 0 : 4, QHeaderView::Stretch);
 }
 
 void PoiPanel::savePoints() {

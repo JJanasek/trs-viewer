@@ -123,7 +123,17 @@ struct InstructionTrack {
     std::vector<Span>   instructions;   // sorted by start, not overlapping
     std::vector<Span>   functions;      // one per call, sorted, not overlapping
     std::vector<QColor> palette;        // Span::color indexes it
+    // Optional leakage per span (parallel to instructions / functions; empty =
+    // colour by Span::color). Below heat_lo (or NaN) a span is drawn dim; from
+    // heat_lo to heat_hi on an amber -> red -> magenta ramp.
+    std::vector<float>  heat, heat_fn;
+    float heat_lo = 0, heat_hi = 1;
     std::vector<double> anchors;        // pinned positions, drawn as markers
+    // A value shows a little after the instruction that produces it: a curve
+    // value at sample x belongs to the instruction at x - value_lag (samples).
+    // The heat and the ranking use it; so must anything that names the
+    // instruction behind a value (instructionSpanAt), or they disagree.
+    double value_lag = 0;
     // Text inside a span (when it fits) and its tooltip; function = which list.
     std::function<QString(const Span&, bool function)> label;
     std::function<QString(const Span&, bool function)> tooltip;
@@ -274,6 +284,15 @@ public:
     void    setInstructionTrack(std::shared_ptr<const InstructionTrack> track);
     const std::shared_ptr<const InstructionTrack>& instructionTrack() const { return track_; }
     void    setHighlightBand(double start, double end);
+    double  highlightStart() const { return highlight_start_; }
+    bool    hasHighlight() const { return highlight_end_ > highlight_start_; }
+    // The span (instruction, or with `function` the call) a curve value at
+    // plot sample x belongs to: the one at x - value_lag. nullptr without a
+    // strip or outside every span.
+    const InstructionTrack::Span* instructionSpanAt(double x, bool function = false) const;
+    // As a click on that instruction (instructionClicked(row, false)), so
+    // the timeline dialog selects it; false, with no signal, if none is there.
+    bool    selectInstructionAt(double x);
 
     // Right-click on a plot: Export Figure… / Copy Figure (figure_dialog.h).
 
@@ -306,8 +325,11 @@ signals:
     // Connect to saveSnapshot() for undo support.
     void beforeViewChange();
     // A click on the instruction strip: the span's row, and whether it was
-    // a function span (zoomed out) or an instruction.
+    // on the function row or the instruction row.
     void instructionClicked(int row, bool function);
+    // Left/Right (delta -1/+1) on the plot while a span is highlighted: step
+    // to the neighbouring instruction, or with Shift (function) the call.
+    void instructionStep(int delta, bool function);
     // A curve was added, replaced or removed, or the axis meta changed: what
     // reads memTrace() or the axis (the instruction ranking) should look again.
     void dataChanged();
@@ -320,6 +342,7 @@ protected:
     void wheelEvent(QWheelEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
+    void leaveEvent(QEvent*) override;
     void contextMenuEvent(QContextMenuEvent* e) override;
 
 private:
@@ -394,13 +417,21 @@ private:
     // Instruction strip (InstructionTrack) and the highlighted band
     std::shared_ptr<const InstructionTrack> track_;
     double  highlight_start_ = 0, highlight_end_ = 0;
-    static constexpr int kTrackH = 30;
+    double  hover_start_ = 0, hover_end_ = 0;   // the span under the pointer
+    bool    hover_fn_ = false;
+    static constexpr int kTrackH = 40;
     int     trackH() const { return track_ ? kTrackH : 0; }
+    // The whole strip; with both lists, a function row on top of an
+    // instruction row, else the one list fills it.
     QRect   trackRect(const QRect& pr) const;
-    // Which track span is under x (pixel), and from which list; nullptr if none.
-    const InstructionTrack::Span* trackSpanAt(int x, const QRect& pr, bool& function) const;
-    bool    trackShowsFunctions(const QRect& pr) const;
+    QRect   trackFnRect(const QRect& pr) const;
+    QRect   trackInsRect(const QRect& pr) const;
+    // Which track span is under (x, y) (pixels), and from which row; nullptr if none.
+    const InstructionTrack::Span* trackSpanAt(int x, int y, const QRect& pr, bool& function) const;
     void    drawTrack(QPainter& p, const QRect& pr);
+    void    setHover(const InstructionTrack::Span* sp, bool function);
+    // The cursor of the interaction mode (crosshair for Measure, BoxZoom, CropSelect).
+    void    applyModeCursor();
 
     // Match-marker overlay (read-only, e.g. template-match hits)
     std::vector<std::pair<int64_t,int64_t>> match_markers_;

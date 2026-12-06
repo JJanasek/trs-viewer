@@ -76,3 +76,24 @@ bool savePoiStats(const std::string& path, const PoiResult& r, std::string& err)
 // Scores and points as `ta poi --out` writes them (score_<m>, pois_<m>, meta).
 bool savePoiFile(const std::string& path, const PoiResult& r, const std::vector<ta::PoiMethod>& methods, int k,
                  int min_dist, int min_count, std::string& err);
+
+// --- Points by the instruction they fall in ---
+
+// One chosen point: a variable's score at curve sample `at`.
+struct PoiPoint { size_t var = 0; int32_t at = 0; float score = 0; };
+
+// Points that fall in one span: `span` its index (-1: points in no span),
+// `best` the index into the points of the highest score, `count` how many,
+// `vars` the variables among them, best first, each once.
+struct PointGroup {
+    int span = -1;
+    size_t best = 0;
+    int count = 0;
+    std::vector<size_t> vars;
+};
+// The point at sample `at` covers [at, at + 1): it is in the span holding
+// at + 0.5. `spans` are [start, end) in the same units, sorted and not
+// overlapping (the instruction strip's). Groups come by best score, highest
+// first; the points need not be sorted.
+std::vector<PointGroup> groupPointsBySpan(const std::vector<PoiPoint>& points,
+                                          const std::vector<std::pair<double, double>>& spans);

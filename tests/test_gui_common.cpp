@@ -136,6 +136,16 @@ TEST(AlignmentGroup, FillsFromTheAlignmentAsItIsNow) {
     EXPECT_EQ(d.range.first->value(), 30);
 }
 
+TEST(TableToCsv, QuotesWhatNeedsIt) {
+    QTableWidget t(2, 2);
+    t.setHorizontalHeaderLabels({"name", "value, raw"});
+    t.setItem(0, 0, new QTableWidgetItem("ldr r3, [r1]"));
+    t.setItem(0, 1, new QTableWidgetItem("say \"hi\""));
+    t.setItem(1, 0, new QTableWidgetItem("two\nlines"));   // (1, 1) left empty
+    EXPECT_EQ(tableToCsv(&t), "name,\"value, raw\"\n\"ldr r3, [r1]\",\"say \"\"hi\"\"\"\n\"two\nlines\",\n");
+    EXPECT_EQ(tableToCsv(&t, false, '\t'), "ldr r3, [r1]\t\"say \"\"hi\"\"\"\n\"two\nlines\"\t\n");
+}
+
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);

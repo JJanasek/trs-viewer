@@ -267,3 +267,22 @@ TEST(PoiResult, WindowsSurviveSavingAndAConstantBitIsNotScored) {
     std::vector<float> s;
     EXPECT_FALSE(r.score(0, ta::PoiMethod::SNR, 2, s, err));
 }
+
+TEST(PoiGroups, ByInstruction) {
+    // Spans [0,10) [10,20) [25,30); a point at 22 falls in the gap.
+    const std::vector<std::pair<double, double>> spans{{0, 10}, {10, 20}, {25, 30}};
+    const std::vector<PoiPoint> pts{{0, 12, 3.0f}, {1, 11, 7.0f}, {0, 19, 5.0f}, {2, 3, 4.0f}, {1, 22, 9.0f}, {1, 13, 1.0f}};
+    const auto g = groupPointsBySpan(pts, spans);
+    ASSERT_EQ(g.size(), 3u);
+    EXPECT_EQ(g[0].span, -1);          // best score first: 9 at sample 22, in no span
+    EXPECT_EQ(g[0].best, 4u);
+    EXPECT_EQ(g[1].span, 1);           // four points in [10, 20), the best 7
+    EXPECT_EQ(g[1].best, 1u);
+    EXPECT_EQ(g[1].count, 4);
+    EXPECT_EQ(g[1].vars, (std::vector<size_t>{1, 0}));
+    EXPECT_EQ(g[2].span, 0);
+    EXPECT_EQ(g[2].count, 1);
+    EXPECT_TRUE(groupPointsBySpan({}, spans).empty());
+    EXPECT_EQ(groupPointsBySpan(pts, {}).size(), 1u);   // no strip: one group of everything
+}
+

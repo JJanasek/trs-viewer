@@ -318,3 +318,30 @@ bool savePoiFile(const std::string& path, const PoiResult& r, const std::vector<
     ta::addMeta(out, meta);
     return ta::writeNpz(path, out, err);
 }
+
+std::vector<PointGroup> groupPointsBySpan(const std::vector<PoiPoint>& points,
+                                          const std::vector<std::pair<double, double>>& spans) {
+    // Best first, so each group's first point is its best and its variables come in order.
+    std::vector<size_t> order(points.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return points[a].score > points[b].score; });
+    std::vector<PointGroup> out;
+    std::map<int, size_t> by_span;   // span -> its group in out
+    for (const size_t i : order) {
+        const double x = points[i].at + 0.5;
+        const auto it = std::partition_point(spans.begin(), spans.end(), [x](const auto& s) { return s.first <= x; });
+        int span = -1;
+        if (it != spans.begin() && x < (it - 1)->second) span = static_cast<int>(it - 1 - spans.begin());
+        auto [g, fresh] = by_span.emplace(span, out.size());
+        if (fresh) {
+            PointGroup pg;
+            pg.span = span;
+            pg.best = i;
+            out.push_back(pg);
+        }
+        PointGroup& pg = out[g->second];
+        pg.count++;
+        if (std::find(pg.vars.begin(), pg.vars.end(), points[i].var) == pg.vars.end()) pg.vars.push_back(points[i].var);
+    }
+    return out;
+}
