@@ -52,6 +52,17 @@ endfunction()
 # Every module's own tests: modules/<module>/tests/test_*.cpp, each its own
 # executable, found here without a line per test (docs/modules.md, Testing).
 file(GLOB TRS_MODULE_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/modules/*/tests/test_*.cpp)
+# Self-built modules (modules/<m>/module.cmake) bring their own
+# tests/tests.cmake, included only when the module was found (TRS_<M>_FOUND).
+foreach(_mc ${TRS_SELF_MODULES})
+    get_filename_component(_md ${_mc} DIRECTORY)
+    get_filename_component(_mn ${_md} NAME)
+    list(FILTER TRS_MODULE_TESTS EXCLUDE REGEX "/modules/${_mn}/")
+    string(TOUPPER ${_mn} _MN)
+    if(TRS_${_MN}_FOUND AND EXISTS ${_md}/tests/tests.cmake)
+        include(${_md}/tests/tests.cmake)
+    endif()
+endforeach()
 foreach(src ${TRS_MODULE_TESTS})
     get_filename_component(name ${src} NAME_WE)
     get_filename_component(dir ${src} DIRECTORY)

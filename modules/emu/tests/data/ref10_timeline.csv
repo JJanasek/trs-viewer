@@ -1,0 +1,80 @@
+# scasim-timeline 1
+# {"format":"scasim-timeline","version":1,"elf":"/home/janek/sca/sca-sim-trace/firmware/cyclebench/cyclebench-CW308_SAM4S.elf","elf_sha256":"d77447935550509f3284d3b67d508e10f517c223f2e9e76658c76e3589f1a743","entry":"bench_core","target":"CW308-ATSAM4S","cycle_model":"cortex-m4","cycle_flags":{"refill_on_pc_write":false,"fetch_line_bytes":16,"flash_contention":false,"branch_compare_penalty":false,"skipped_cost":0},"window":"trigger","strict_window":true,"origin":"first instruction after the store that raises the trigger","instructions":77,"cycles":157,"created_utc":"2026-12-06T13:18:01Z","scasim":{"timeline_sha":"6c8435a43491"},"trigger":{"high_cycle":0,"low_cycle":157},"args":[106],"set":[],"gated":false,"argv":["firmware/cyclebench/cyclebench-CW308_SAM4S.elf","bench_core","--arg","106","--values"],"functions":[{"name":"pio_configure_pin","calls":1,"instructions":31,"cycles":61},{"name":"pio_set_output","calls":1,"instructions":14,"cycles":33},{"name":"t_it_skip4","calls":1,"instructions":11,"cycles":15},{"name":"trigger_high","calls":1,"instructions":5,"cycles":12},{"name":"bench_core","calls":1,"instructions":4,"cycles":12},{"name":"trigger_low","calls":1,"instructions":4,"cycles":11},{"name":"pio_set_pin_low","calls":1,"instructions":7,"cycles":9},{"name":"pio_set_pin_high","calls":1,"instructions":1,"cycles":4}],"key":"0a4e1badf03b82be29b3f83ace79a3659318de433c8052f4a49d8cbc802175d3","values":{"file":"ref10_cyclebench_itskip_auto.timeline.values.npz","sha256":"0215ed72a8317fa2a453c35e25e591158537b8fe56798add386856f7c4205fea","rows":77,"columns":["access","addr","beat_access","beat_addr","beat_data","beat_row","data","hd","hw","prev","prev2","reg","reg2","rw_prev","rw_reg","rw_row","rw_val","val","val2"],"reg_names":["lr","sp","r0","r1","r2","r3","r4","r5"]}}
+index,cycle,cycles,pc,mnemonic,operands,function,call,file,line
+0,0,4,0x00400810,bx,lr,pio_set_pin_high,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,717
+1,4,4,0x004006c4,pop.w,"{r4, lr}",trigger_high,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,91
+2,8,2,0x004006c8,ldr,"r3, [pc, #0xc]",trigger_high,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,90
+3,10,1,0x004006ca,mov.w,"r1, #0x38000000",trigger_high,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,90
+4,11,1,0x004006ce,movs,"r0, #7",trigger_high,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,90
+5,12,4,0x004006d0,bx,r3,trigger_high,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,90
+6,16,8,0x0040082c,push,"{r0, r1, r2, r4, r5, lr}",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,764
+7,24,1,0x0040082e,mov,"r4, r0",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,764
+8,25,2,0x00400830,lsrs,"r0, r0, #5",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+9,27,1,0x00400832,mov,"r5, r1",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,764
+10,28,1,0x00400834,add.w,"r0, r0, #0x200000",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+11,29,1,0x00400838,and,"r1, r1, #0x78000000",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,768
+12,30,1,0x0040083c,addw,"r0, r0, #0x707",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+13,31,2,0x00400840,cmp.w,"r1, #0x20000000",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,768
+14,33,1,0x00400844,lsl.w,"r0, r0, #9",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+15,34,1,0x00400848,beq,#0x40088a,pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,768
+16,35,3,0x0040084a,bhi,#0x400864,pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,768
+17,38,2,0x00400864,and,"r3, r5, #0x70000000",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,768
+18,40,1,0x00400868,cmp.w,"r3, #0x30000000",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,768
+19,41,3,0x0040086c,beq,#0x40089e,pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,768
+20,44,3,0x0040089e,and,"r2, r5, #0x38000000",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,799
+21,47,1,0x004008a2,add.w,"r1, r2, #-0x38000000",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+22,48,1,0x004008a6,rsbs,"r2, r1, #0",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+23,49,1,0x004008a8,and,"r3, r5, #1",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+24,50,1,0x004008ac,and,"r4, r4, #0x1f",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+25,51,2,0x004008b0,adcs,"r2, r1",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+26,53,1,0x004008b2,movs,"r1, #1",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+27,54,1,0x004008b4,str,"r3, [sp]",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+28,55,1,0x004008b6,lsls,"r1, r4",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+29,56,1,0x004008b8,ubfx,"r3, r5, #2, #1",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+30,57,2,0x004008bc,ldr,"r4, [pc, #0xc]",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+31,59,3,0x004008be,blx,r4,pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,798
+32,62,4,0x004007d6,push,"{r4, lr}",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,314
+33,66,2,0x004007d8,ldr,"r4, [sp, #8]",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,314
+34,68,1,0x004007da,str,"r1, [r0, #0x44]",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,591
+35,69,3,0x004007dc,cbz,"r4, #0x4007ee",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,73
+36,72,2,0x004007ee,str,"r1, [r0, #0x60]",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,76
+37,74,4,0x004007f0,b,#0x4007e0,pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,76
+38,78,4,0x004007e0,cbz,"r3, #0x4007f2",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,319
+39,82,2,0x004007f2,str,"r1, [r0, #0x54]",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,322
+40,84,3,0x004007f4,b,#0x4007e4,pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,322
+41,87,2,0x004007e4,cbz,"r2, #0x4007f6",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,326
+42,89,1,0x004007e6,str,"r1, [r0, #0x30]",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,327
+43,90,1,0x004007e8,str,"r1, [r0, #0x10]",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,333
+44,91,1,0x004007ea,str,"r1, [r0]",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,334
+45,92,3,0x004007ec,pop,"{r4, pc}",pio_set_output,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,335
+46,95,4,0x004008c0,b,#0x400886,pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,803
+47,99,2,0x00400886,movs,"r0, #1",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,809
+48,101,3,0x00400888,b,#0x400860,pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,809
+49,104,2,0x00400860,add,"sp, #0xc",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,810
+50,106,4,0x00400862,pop,"{r4, r5, pc}",pio_configure_pin,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,810
+51,110,3,0x0040018c,ldr,"r0, [pc, #0x1c]",bench_core,0,cyclebench.c,33
+52,113,3,0x0040018e,blx,r4,bench_core,0,cyclebench.c,33
+53,116,2,0x00401970,cmp,"r0, r0",t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,772
+54,118,1,0x00401972,mov,"r2, r3",t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,773
+55,119,1,0x00401974,it,ne,t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,775
+56,120,1,0x00401978,mov,"r2, r3",t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,777
+57,121,1,0x0040197a,it,ne,t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,775
+58,122,1,0x0040197e,mov,"r2, r3",t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,777
+59,123,2,0x00401980,it,ne,t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,775
+60,125,1,0x00401984,mov,"r2, r3",t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,777
+61,126,1,0x00401986,it,ne,t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,775
+62,127,1,0x0040198a,mov,"r2, r3",t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,777
+63,128,3,0x0040198c,bx,lr,t_it_skip4,0,/home/janek/sca/sca-sim-trace/firmware/cyclebench/snippets.S,779
+64,131,3,0x00400190,ldr,"r3, [pc, #0x28]",bench_core,0,cyclebench.c,34
+65,134,3,0x00400192,blx,r3,bench_core,0,cyclebench.c,34
+66,137,4,0x0040069c,push,"{r4, lr}",trigger_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,82
+67,141,2,0x0040069e,ldr,"r3, [pc, #0x14]",trigger_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,83
+68,143,2,0x004006a0,movs,"r0, #7",trigger_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,83
+69,145,3,0x004006a2,blx,r3,trigger_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/sam4s_hal.c,83
+70,148,2,0x00400812,lsrs,"r3, r0, #5",pio_set_pin_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+71,150,1,0x00400814,add.w,"r3, r3, #0x200000",pio_set_pin_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+72,151,1,0x00400818,addw,"r3, r3, #0x707",pio_set_pin_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+73,152,1,0x0040081c,lsls,"r3, r3, #9",pio_set_pin_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,967
+74,153,2,0x0040081e,and,"r0, r0, #0x1f",pio_set_pin_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,731
+75,155,1,0x00400822,movs,"r2, #1",pio_set_pin_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,731
+76,156,1,0x00400824,lsls,"r2, r0",pio_set_pin_low,0,/home/janek/chipwhisperer/firmware/mcu/hal//sam4s/pio.c,731

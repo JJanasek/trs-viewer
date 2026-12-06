@@ -1,0 +1,44 @@
+{
+ "format": "trs-emu-cyclebench-summary",
+ "version": 1,
+ "source": "gen_cyclebench_ref.py (ref9_cyclebench_models.json), scasim timeline_sha 6c8435a43491",
+ "elf_sha256": "d77447935550509f3284d3b67d508e10f517c223f2e9e76658c76e3589f1a743",
+ "variants": {
+  "sam4s": {
+   "total": 111092,
+   "snippets": 482,
+   "rows": 55649,
+   "sha256": "67e8b0235e4536326682ff90d8a9c0e61a63f30c11b60ea3e5c58d98ee5b34dd"
+  },
+  "sam4s-refill": {
+   "total": 113594,
+   "snippets": 482,
+   "rows": 55649,
+   "sha256": "b8506671d2afadbb1c3adc9a265602bb959f3aa241f63385957e2958f9e95785"
+  },
+  "sam4s-legacy": {
+   "total": 111574,
+   "snippets": 482,
+   "rows": 56131,
+   "sha256": "4781723272324484efcadf0c8072ee982f34653edcf024cefa80ccb3aea1dd09"
+  },
+  "sam4s-skipcost1": {
+   "total": 111127,
+   "snippets": 482,
+   "rows": 55649,
+   "sha256": "0d37e2180da80074c6e3428a79e1755b4f9dd176c2cc7124f187730da22cbe4c"
+  },
+  "measured-on-sam4s-map": {
+   "total": 95376,
+   "snippets": 482,
+   "rows": 55649,
+   "sha256": "8d4faf400233e941064c7078dfc868218600469ce919d9cf8a61b69b59c77891"
+  },
+  "table-m4-contention-on-sam4s-map": {
+   "total": 97914,
+   "snippets": 482,
+   "rows": 55649,
+   "sha256": "f2709b282dcf2f9ac9fdaa83567fb694d5510fc90e9cfae1227cc447277ea538"
+  }
+ }
+}

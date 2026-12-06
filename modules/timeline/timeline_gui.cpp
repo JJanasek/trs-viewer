@@ -5,6 +5,7 @@
 // cycles onto the sample axis.
 
 #include "instr_timeline.h"
+#include "timeline_native_gui.h"
 
 #include "analysis_registry.h"
 #include "gui_common.h"
@@ -455,6 +456,14 @@ private:
     QTimer* rebuild_timer_;
     QProcess* proc_ = nullptr;
     QPointer<QProcess> list_proc_;
+    // The native emulator's run (a workspace job), and its generation: a
+    // stopped run's completion is ignored.
+    QComboBox* cb_emulator_ = nullptr;   // Auto | Native | Python; null without the native emulator
+    int native_job_ = -1;
+    int native_gen_ = 0;
+    QString emulated_by_;   // " (native)" / " (Python)" for the timeline being loaded
+    QString emulated_out_;
+    bool emulating() const { return proc_ || native_job_ >= 0; }
     QString listed_elf_;              // path and mtime of the ELF whose functions are listed
     QDateTime listed_mtime_;
     QString rank_tip_;
@@ -611,6 +620,9 @@ private:
     void applyFit(const std::vector<float>& ref, double raw_offset, const std::vector<int64_t>& heads);
     void saveSettings() const;
     void stopProcess(QProcess* p);
+#ifdef TRS_HAVE_NATIVE_EMU
+    void emulateNative(const QStringList& args, const QString& out);
+#endif
 };
 
 QString settingsKey(const char* k) { return QString("timeline/") + k; }
@@ -707,6 +719,25 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
                             "--values): shown when hovering the strip, and used for the predicted "
                             "curve. About 40 bytes per instruction.");
     row_em->addWidget(chk_values_);
+#ifdef TRS_HAVE_NATIVE_EMU
+    {
+        cb_emulator_ = new QComboBox;
+        cb_emulator_->addItems({"Auto", "Native", "Python"});
+        cb_emulator_->setCurrentText(st.value(settingsKey("emulator"), "Auto").toString());
+        QString why;
+        if (nativeTimelineAvailable(&why)) {
+            cb_emulator_->setToolTip("Auto: the built-in emulator (the same timeline as sca-sim-trace's, "
+                                     "cycle for cycle) when it can do the run, else sca-sim-trace through "
+                                     "Python. Native: only the built-in one. Python: only sca-sim-trace.");
+        } else {
+            cb_emulator_->setCurrentText("Python");
+            cb_emulator_->setEnabled(false);
+            cb_emulator_->setToolTip("The built-in emulator can't run here: " + why);
+        }
+        row_em->addWidget(new QLabel("Emulator:"));
+        row_em->addWidget(cb_emulator_);
+    }
+#endif
     row_em->addWidget(lbl_status_, 1);
     fl_src->addRow(row_em);
     lbl_warn_ = new QLabel;
@@ -1127,7 +1158,7 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     });
     // The button stops a running emulation (a window that never closes can run for many minutes).
     connect(btn_emulate_, &QPushButton::clicked, this, [this] {
-        if (proc_) stopEmulation();
+        if (emulating()) stopEmulation();
         else emulate();
     });
     connect(btn_csv, &QPushButton::clicked, this, [this] {
@@ -1294,6 +1325,8 @@ TimelineDialog::~TimelineDialog() {
     removePredicted();
     for (QProcess* p : findChildren<QProcess*>()) stopProcess(p);
     proc_ = nullptr;
+    if (native_job_ >= 0) ws_.cancelJob(native_job_);   // its completion sees the dialog gone
+    native_job_ = -1;
 }
 
 void TimelineDialog::stopProcess(QProcess* p) {
@@ -1364,7 +1397,12 @@ void TimelineDialog::fillFromCapture() {
     CaptureSetup c;
     QString err;
     // An sca-sim-trace that can replay a captured trace gets --capture: the exact key, seed and point.
-    const bool replay = QFileInfo::exists(QDir(scasimDir()).filePath("src/scasim/replay.py"));
+    bool replay = QFileInfo::exists(QDir(scasimDir()).filePath("src/scasim/replay.py"));
+#ifdef TRS_HAVE_NATIVE_EMU
+    // the built-in emulator replays captures itself (targets/sca25519)
+    // (only when Native is chosen: Auto may fall back to a Python without replay.py)
+    if (cb_emulator_ && cb_emulator_->isEnabled() && cb_emulator_->currentText() == "Native") replay = true;
+#endif
     if (!readCaptureSetup(expandHome(le_capture_->text()), c, err, replay)) {
         lbl_status_->setText(err);
         return;
@@ -1531,14 +1569,40 @@ QProcessEnvironment TimelineDialog::emulatorEnv() const {
 
 void TimelineDialog::listFunctions() {
     const QString elf = expandHome(le_elf_->text());
-    if (elf.isEmpty() || !QFileInfo::exists(elf) || scasimDir().isEmpty()) return;
+    if (elf.isEmpty() || !QFileInfo::exists(elf)) return;
     const QDateTime mtime = QFileInfo(elf).lastModified();
     if (elf == listed_elf_ && mtime == listed_mtime_) return;   // already listed (focus changes call this too)
+    auto fill = [this, elf, mtime](QStringList names) {
+        names.sort(Qt::CaseInsensitive);
+        const QString keep = cb_func_->currentText();
+        cb_func_->clear();
+        cb_func_->addItems(names);
+        cb_func_->setEditText(keep);
+        cb_func_->setToolTip(QString("%1 functions in %2. The function to emulate, from the start of its "
+                                     "call.").arg(names.size()).arg(QFileInfo(elf).fileName()));
+        listed_elf_ = elf;
+        listed_mtime_ = mtime;
+    };
+#ifdef TRS_HAVE_NATIVE_EMU
+    // Only ELF reading: native whenever it is built in.
+    {
+        stopProcess(list_proc_);
+        QStringList names;
+        QString err;
+        if (!nativeListFunctions(elf, names, err)) {
+            lbl_status_->setText("Couldn't list the ELF's functions: " + err);
+            return;
+        }
+        fill(names);
+        return;
+    }
+#endif
+    if (scasimDir().isEmpty()) return;
     stopProcess(list_proc_);   // an older listing would overwrite this one
     auto* p = new QProcess(this);
     list_proc_ = p;
     p->setProcessEnvironment(emulatorEnv());
-    connect(p, &QProcess::finished, this, [this, p, elf, mtime](int code, QProcess::ExitStatus) {
+    connect(p, &QProcess::finished, this, [this, p, elf, fill](int code, QProcess::ExitStatus) {
         p->deleteLater();
         if (elf != expandHome(le_elf_->text())) return;   // the ELF changed meanwhile
         if (code != 0) {
@@ -1552,15 +1616,7 @@ void TimelineDialog::listFunctions() {
             const QJsonObject o = f.toObject();
             if (o.value("size").toInt() > 0) names << o.value("name").toString();
         }
-        names.sort(Qt::CaseInsensitive);
-        const QString keep = cb_func_->currentText();
-        cb_func_->clear();
-        cb_func_->addItems(names);
-        cb_func_->setEditText(keep);
-        cb_func_->setToolTip(QString("%1 functions in %2. The function to emulate, from the start of its "
-                                     "call.").arg(names.size()).arg(QFileInfo(elf).fileName()));
-        listed_elf_ = elf;
-        listed_mtime_ = mtime;
+        fill(names);
     });
     connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
         if (e != QProcess::FailedToStart) return;
@@ -1576,28 +1632,51 @@ void TimelineDialog::emulate() {
         QMessageBox::information(this, "Instruction Timeline", "Pick the firmware ELF and the function to run.");
         return;
     }
+    if (emulating()) return;
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/timelines";
+    // Named for what it emulates too, so two captures (other iterations) keep their own file.
+    auto outFor = [&](bool native) {
+        return timelineCacheFile(dir, elf, fn, le_args_->text(), cb_window_->currentText(),
+                                 cb_target_->currentText(), native);
+    };
+    QString python_why;   // why the native emulator doesn't do it (Auto falls back to Python)
+#ifdef TRS_HAVE_NATIVE_EMU
+    if (cb_emulator_ && cb_emulator_->isEnabled() && cb_emulator_->currentText() != "Python") {
+        const QString out = outFor(true);
+        // Native runs record values whenever asked: no sca-sim-trace to ask.
+        const QStringList args = timelineRunArgs(elf, fn, out, cb_window_->currentText(),
+                                                 cb_target_->currentText(), le_args_->text(),
+                                                 chk_values_->isChecked());
+        QString why;
+        if (nativeTimelineSupports(args, why)) {
+            QDir().mkpath(dir);
+            emulateNative(args, out);
+            saveSettings();
+            return;
+        }
+        if (cb_emulator_->currentText() == "Native") {
+            QMessageBox::information(this, "Instruction Timeline",
+                                     "The built-in emulator can't do this run: " + why +
+                                         "\nPick Emulator: Auto or Python to run it with sca-sim-trace.");
+            return;
+        }
+        python_why = why;
+    }
+#endif
     if (!QFileInfo::exists(QDir(scasimDir()).filePath("src/scasim/timeline.py"))) {
-        QMessageBox::information(this, "Instruction Timeline",
-                                 scasimDir().isEmpty()
-                                     ? QString("Set the sca-sim-trace folder: it does the emulation.")
-                                     : QString("%1 isn't a sca-sim-trace folder (no src/scasim/timeline.py).")
-                                           .arg(scasimDir()));
+        QString text = scasimDir().isEmpty()
+                           ? QString("Set the sca-sim-trace folder: it does the emulation.")
+                           : QString("%1 isn't a sca-sim-trace folder (no src/scasim/timeline.py).")
+                                 .arg(scasimDir());
+        if (!python_why.isEmpty()) text += "\n(The built-in emulator can't do this run: " + python_why + ")";
+        QMessageBox::information(this, "Instruction Timeline", text);
         return;
     }
-    if (proc_) return;
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/timelines";
     QDir().mkpath(dir);
-    // Named for what it emulates too, so two captures (other iterations) keep their own file.
-    const QByteArray what = (le_args_->text().simplified() + '|' + cb_window_->currentText() + '|' +
-                             cb_target_->currentText()).toUtf8();
-    const QString out = QString("%1/%2_%3_%4.timeline.csv")
-                            .arg(dir, QFileInfo(elf).completeBaseName(), fn,
-                                 QString::fromLatin1(QCryptographicHash::hash(what, QCryptographicHash::Sha1)
-                                                         .toHex().left(8)));
-    QStringList args{"-m", "scasim.timeline", elf, fn, "--out", out,
-                     "--window", cb_window_->currentText()};
-    if (cb_target_->currentText() != "auto") args << "--target" << cb_target_->currentText();
-    args << QProcess::splitCommand(le_args_->text());
+    const QString out = outFor(false);
+    QStringList args{"-m", "scasim.timeline"};
+    args << timelineRunArgs(elf, fn, out, cb_window_->currentText(), cb_target_->currentText(),
+                            le_args_->text(), false);
     if (chk_values_->isChecked()) {
         // An older sca-sim-trace would stop on an option it doesn't know.
         QFile py(QDir(scasimDir()).filePath("src/scasim/timeline.py"));
@@ -1614,7 +1693,8 @@ void TimelineDialog::emulate() {
     proc_->setProcessEnvironment(emulatorEnv());
     err_buf_.clear();
     btn_emulate_->setText("Stop");
-    lbl_status_->setText("Emulating…");
+    lbl_status_->setText(python_why.isEmpty() ? QString("Emulating…")
+                                              : "Emulating… (Python emulator: " + python_why + ")");
     // The emulator's progress lines, as they come.
     connect(proc_, &QProcess::readyReadStandardError, this, [this] {
         if (!proc_) return;
@@ -1636,6 +1716,8 @@ void TimelineDialog::emulate() {
             return;
         }
         lbl_status_->setText(errs.section('\n', -1));
+        emulated_by_ = cb_emulator_ ? " (Python)" : QString();
+        emulated_out_ = out;
         loadCsv(out);
     });
     connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
@@ -1648,6 +1730,65 @@ void TimelineDialog::emulate() {
     proc_->start(pythonPath(), args);
     saveSettings();
 }
+
+#ifdef TRS_HAVE_NATIVE_EMU
+// The native emulator, as a workspace job: the same arguments and the same
+// files as sca-sim-trace, its progress lines in the status, Stop cancels it
+// (no file is written then).
+void TimelineDialog::emulateNative(const QStringList& args, const QString& out) {
+    const int gen = ++native_gen_;
+    auto result = std::make_shared<NativeTimelineResult>();
+    QPointer<TimelineDialog> self(this);
+    btn_emulate_->setText("Stop");
+    lbl_status_->setText("Emulating… (native)");
+    native_job_ = ws_.submitJob(
+        "Timeline: native emulation",
+        [self, gen, args, result](JobContext& ctx) {
+            auto status = [self, gen](const QString& line) {
+                QMetaObject::invokeMethod(QCoreApplication::instance(), [self, gen, line] {
+                    if (!self || self->native_gen_ != gen) return;
+                    self->lbl_status_->setText("Emulating… " + line);
+                }, Qt::QueuedConnection);
+            };
+            auto progress = [&ctx](int64_t done, int64_t total) { ctx.setProgress(done, total); };
+            try {
+                *result = runNativeTimeline(args, &ctx.cancel, status, progress);
+            } catch (const std::bad_alloc&) {
+                result->code = 1;
+                result->errors = "Not enough memory to emulate this window: narrow it or lower --max-rows.";
+            } catch (const std::exception& e) {
+                result->code = 1;
+                result->errors = QString("The native emulator failed: %1").arg(e.what());
+            }
+            return result->code == 0;
+        },
+        [self, gen, out, result](bool ok) {
+            if (!self || self->native_gen_ != gen) return;   // stopped, or the dialog is gone
+            self->native_job_ = -1;
+            // A job that threw past the catches above never set code: not a success
+            // (loadCsv would read a stale file of an earlier run).
+            if (!ok && !result->cancelled && result->code == 0) {
+                result->code = 1;
+                if (result->errors.isEmpty()) result->errors = "The native emulation job failed.";
+            }
+            self->setEmulateText();
+            if (result->cancelled) {
+                self->lbl_status_->setText("Emulation stopped.");
+                return;
+            }
+            if (result->code != 0) {
+                self->lbl_status_->setText("Emulation failed.");
+                QMessageBox::warning(self, "Instruction Timeline",
+                                     emulatorFailureText(false, result->code, result->errors));
+                return;
+            }
+            self->lbl_status_->setText(result->summary + " (native)");
+            self->emulated_by_ = " (native)";
+            self->emulated_out_ = out;
+            self->loadCsv(out);
+        });
+}
+#endif
 
 void TimelineDialog::loadCsv(const QString& path) {
     // Reading a full 255-iteration timeline (millions of rows) takes seconds:
@@ -1719,11 +1860,12 @@ void TimelineDialog::showTimeline(const QString& path, std::shared_ptr<const Ins
     refreshAnchors();
     fillPeriods();
     const QJsonObject& m = tl_->meta;
-    lbl_status_->setText(QString("%1 instructions, %2 cycles%3%4.")
+    lbl_status_->setText(QString("%1 instructions, %2 cycles%3%4%5.")
                              .arg(tl_->rows.size()).arg(tl_->total_cycles)
                              .arg(m.contains("entry") ? ", " + m.value("entry").toString() : QString())
                              .arg(m.contains("cycle_model") ? " (" + m.value("cycle_model").toString() + ")"
-                                                            : QString()));
+                                                            : QString())
+                             .arg(path == emulated_out_ ? emulated_by_ : QString()));
     setAlignStatus((restored + lead_note).trimmed());
     if (const QString r = replaySummary(*tl_); !r.isEmpty()) lbl_status_->setText(lbl_status_->text() + " " + r);
     if (tl_->hasValues())
@@ -1921,7 +2063,7 @@ void TimelineDialog::checkWarnings() {
 }
 
 void TimelineDialog::setEmulateText() {
-    if (proc_) return;   // it is the Stop button while the emulator runs
+    if (emulating()) return;   // it is the Stop button while the emulator runs
     // A timeline made with another setup is one click from being remade; a
     // warning that emulating again can't change (a replay mismatch, the
     // mapping, a finding about the code) doesn't ask for it.
@@ -1929,6 +2071,11 @@ void TimelineDialog::setEmulateText() {
 }
 
 void TimelineDialog::stopEmulation() {
+    if (native_job_ >= 0) {
+        ws_.cancelJob(native_job_);   // it writes no file; its completion is ignored
+        native_job_ = -1;
+        ++native_gen_;
+    }
     QProcess* p = proc_;
     proc_ = nullptr;
     stopProcess(p);   // its handlers go first: no "Emulation failed" box
@@ -2916,6 +3063,7 @@ void TimelineDialog::saveSettings() const {
     st.setValue(settingsKey("thr_auto"), chk_thr_auto_->isChecked());
     st.setValue(settingsKey("score"), cb_score_->currentIndex());
     st.setValue(settingsKey("record_values"), chk_values_->isChecked());
+    if (cb_emulator_ && cb_emulator_->isEnabled()) st.setValue(settingsKey("emulator"), cb_emulator_->currentText());
     st.setValue(settingsKey("predicted"), cb_pred_->currentIndex());
 }
 

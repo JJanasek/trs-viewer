@@ -232,6 +232,15 @@ file(GLOB_RECURSE TRS_MODULE_SOURCES CONFIGURE_DEPENDS
      ${CMAKE_SOURCE_DIR}/modules/*.cpp ${CMAKE_SOURCE_DIR}/modules/*.h)
 # A module's own tests (modules/<m>/tests/) are built by tests/CMakeLists.txt.
 list(FILTER TRS_MODULE_SOURCES EXCLUDE REGEX "/modules/[^/]+/tests/")
+# A module with its own modules/<m>/module.cmake builds itself (optional
+# dependencies, its own targets): it is left out of the glob here and its
+# module.cmake is included below, once trs_link_gui_modules() exists.
+file(GLOB TRS_SELF_MODULES ${CMAKE_SOURCE_DIR}/modules/*/module.cmake)
+foreach(_mc ${TRS_SELF_MODULES})
+    get_filename_component(_md ${_mc} DIRECTORY)
+    get_filename_component(_mn ${_md} NAME)
+    list(FILTER TRS_MODULE_SOURCES EXCLUDE REGEX "/modules/${_mn}/")
+endforeach()
 set(TRS_MODULE_GUI_SOURCES ${TRS_MODULE_SOURCES})
 list(FILTER TRS_MODULE_GUI_SOURCES INCLUDE REGEX "_gui\\.(cpp|h)$")
 list(FILTER TRS_MODULE_SOURCES EXCLUDE REGEX "_gui\\.(cpp|h)$")
@@ -273,10 +282,19 @@ add_library(trs-modules-gui OBJECT ${TRS_MODULE_GUI_SOURCES})
 target_link_libraries(trs-modules-gui PUBLIC ${QT_LIBS} trs-core trs-python)
 target_include_directories(trs-modules-gui PUBLIC src inc)
 target_compile_options(trs-modules-gui PRIVATE ${TRS_OPT_FLAGS} -g -Wall -Wextra -Wno-unused-parameter)
+# Self-built modules (module.cmake) add their libraries to the global
+# property TRS_GUI_MODULE_LIBS; they are linked here too.
 function(trs_link_gui_modules target)
     trs_link_modules(${target})
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:trs-modules-gui>)
+    get_property(_libs GLOBAL PROPERTY TRS_GUI_MODULE_LIBS)
+    if(_libs)
+        target_link_libraries(${target} PRIVATE ${_libs})
+    endif()
 endfunction()
+foreach(_mc ${TRS_SELF_MODULES})
+    include(${_mc})
+endforeach()
 
 add_executable(trs-viewer src/main.cpp)
 target_link_libraries(trs-viewer PRIVATE trs-viewer-objs)

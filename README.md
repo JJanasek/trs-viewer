@@ -46,6 +46,16 @@ trs-viewer path/to/file.trs                   # open directly
 - **Plain CMake:** the Makefile only wraps `cmake -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build` and `cmake --install build`, which work as before.
 - **Package list:** `scripts/install-deps.sh --print` shows it without installing anything.
 
+## Licence of the native emulator
+
+trs-viewer is MIT. When the sca-sim-trace venv is found at configure time
+(`TRS_NATIVE_EMU=AUTO`, the default), the optional native emulator
+(`modules/emu`) links unicorn statically, and unicorn is GPLv2: such a binary
+is covered by the GPLv2. It also ships capstone (BSD-3,
+`modules/emu/third_party/capstone-LICENSE.TXT`). Configure with
+`-DTRS_NATIVE_EMU=OFF` for an MIT-only build; the timeline then runs
+sca-sim-trace through Python.
+
 ## Documentation
 
 Full documentation lives in [`docs/`](docs/index.md), and is published as a
