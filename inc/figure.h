@@ -37,6 +37,7 @@ struct FigureTrackSpan {     // a call or instruction of the instruction strip
     double  x0 = 0, x1 = 0;
     QString label;
     QColor  color;
+    QColor  dep_color;       // key-bit dependency underline; invalid = none
 };
 
 struct FigureData {

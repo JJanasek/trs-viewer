@@ -16,7 +16,8 @@ reading the traces again.
   are left out). A tiled alignment isn't offered. **Use the visible samples** takes the plot's
   zoom: statistics need two numbers per class and sample, so a whole 1.4 M
   sample trace with many variables is large (the memory needed is asked
-  before running).
+  before running; it is worked out from the tab's header, and for a file read
+  whole, such as an .npz, it includes the second copy the computation opens).
 - **Targets**, as trs-cli takes them, separated by spaces: `r_prep:bits`
   (every bit of the label), `r_prep[7]:bits` (one byte's bits),
   `itoh64[0]:byte`, `itoh64[0:4]:hw32`, `key[0]:low4`, `data[3]:hw`. Pick a
@@ -39,18 +40,56 @@ button reopens it):
   with each one's rank within its variable. Click one to go to it.
 - **instruction** and **function** columns: with the
   [instruction strip](instruction-timeline.md) on this tab (Instruction
-  Timeline → **Show on active plot**), the instruction and the function call
+  Timeline → **Move strip to active tab**), the instruction and the function call
   under each point. With the Instruction Timeline open, a click on a point
   also selects its instruction there (details, neighbours, **Pin**), and
   Left/Right on the plot then walk from it.
-- **list:** *points*, or *instructions*: one row per instruction of the strip
+- **list:** *points*, *instructions* or *code locations* (see
+  [Code locations](#code-locations)). *instructions*: one row per instruction of the strip
   with the points that fall in it (neighbouring samples of one peak, the bits
   of one byte), by best score: the instruction, its call, the best score and
   variable, how many points, the variables (up to 4) and the best point's raw
   sample. Points between instructions share a "(no instruction)" row. Needs
-  the strip, with the result's samples the trace's raw samples.
+  the strip, with the result's samples the trace's raw samples. With a
+  timeline emulated with `--dep-bits`, a **key dep** column says what flipping
+  a key bit changed in the instruction (*value*, *addr*, *control*, or *–*;
+  see [Key-bit dependency](instruction-timeline.md#key-bit-dependency)).
 - **Copy** puts the table on the clipboard, tab-separated, for notes or a
   spreadsheet; **Save CSV…** writes it as CSV.
+
+### Code locations
+
+*instructions* makes one row per executed instruction, so the same `ldr` in
+the ladder steps of bits 62, 61 and 60 shows as three unrelated rows. *code
+locations* folds them: one row per address, or per source line when the
+Instruction Timeline ranks by **Source line**, across all iterations (the
+iterations are those of **Iterations of** in the Instruction Timeline). It
+needs the strip as *instructions* does, from this version of the Instruction
+Timeline (an older strip has no code locations; the item is greyed out).
+
+- **code location** (file:line and the instruction, or the address and the
+  instruction), **function**, **best score**, **best variable**, and
+  **variables**: up to 6, each with its best score here.
+- One column per iteration when there are at most 8, headed **bit N** (the
+  scalar bit that iteration works on, from the timeline's or the capture's
+  iterations; **#k** when they don't say): that iteration's best point here
+  and its variable. Bold when the variable is that iteration's own bit
+  (`r_prep.b61` in the bit 61 column). Click the cell to go to that point,
+  and to that iteration's run in the Instruction Timeline.
+- **own/other**: the points of bit variables (names ending in `.bN`, as
+  `:bits` targets make them) in the iteration working on that bit / in an
+  iteration working on another bit. Empty when neither can be said.
+- A row whose best points per iteration all belong to another iteration's bit
+  gets an amber mark and the tooltip "Peaks outside its own iteration: state
+  carried over or misaligned": the variable leaks later, through state
+  carried into a following iteration (or the timeline is off by an
+  iteration), not where it is processed.
+- **raw sample** of the best point. Points between instructions share a
+  "(no instruction)" row.
+
+The Instruction Timeline's own ranking sees only the plot's first curve (the
+best of all variables), so it can say where something leaks but not which
+variable; this list joins the two.
 
 ## Files shared with trs-cli
 
@@ -65,7 +104,11 @@ button reopens it):
 - **Load Result → trs-cli Points / Statistics (.npz)…** opens either file. A
   statistics file scores every method; a poi.npz only has the scores of the
   methods it was written with. With the capture it came from open, a
-  statistics file takes its class values (for CORR) from it.
+  statistics file takes its class values (for CORR) from it. A statistics
+  file whose arrays don't fit together (a truncated copy, or one edited by
+  hand) or that lacks one (from an older trs-cli) is refused with the
+  array that is wrong or missing; save it again with
+  `trs-cli ta poi --stats-out` or the panel's Save statistics.
 
 The panel scores in the background; the table lists the first 500 points.
 Statistics of a variable with fewer than two classes of enough traces (a

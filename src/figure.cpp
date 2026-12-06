@@ -382,6 +382,10 @@ void renderFigure(QPainter& p, const QRectF& page, const FigureData& d, const Fi
                 // a hairline gap between spans wide enough to show one
                 const double w = x2 - x1 > 2.5 ? x2 - x1 - 0.3 : x2 - x1;
                 p.fillRect(QRectF(x1, r.top(), w, r.height()), sp.color);
+                // the key-bit dependency underline, as on screen
+                if (sp.dep_color.isValid())
+                    p.fillRect(QRectF(x1, r.bottom() - std::min(2.0, r.height() / 4), w,
+                                      std::min(2.0, r.height() / 4)), sp.dep_color);
                 if (sp.label.isEmpty() || w < 8) continue;
                 const QString t = fms.elidedText(sp.label, Qt::ElideRight, w - 2);
                 if (t.isEmpty() || t == QStringLiteral("…")) continue;

@@ -57,8 +57,12 @@ struct PoiRun {
 
 // Bytes the statistics of `run` will need (variables × the samples read,
 // target windows included), or -1 with err when the targets don't parse or
-// can't be used (a target window with a pipeline).
-int64_t poiStatsBytes(const PoiRun& run, std::string& err);
+// can't be used (a target window with a pipeline, past the traces' end, an
+// unknown label). Worked out from the tab's header `h` alone: reopening the
+// file here would read an in-memory format (.npz, .csv) whole a second time
+// on the GUI thread just to size the statistics. The require filter and the
+// shifts, which need the traces' data, are left to computePoi.
+int64_t poiStatsBytes(const PoiRun& run, const TrsHeader& h, std::string& err);
 
 // One pass over the traces into out.stats. threads: OpenMP threads. Fails
 // when fewer than 2 traces were left to read (all at an edge, say).
@@ -97,3 +101,53 @@ struct PointGroup {
 // first; the points need not be sorted.
 std::vector<PointGroup> groupPointsBySpan(const std::vector<PoiPoint>& points,
                                           const std::vector<std::pair<double, double>>& spans);
+
+// The span holding curve point `at` (the span holding at + 0.5), -1 if none.
+// `spans` as for groupPointsBySpan.
+int spanOf(const std::vector<std::pair<double, double>>& spans, int32_t at);
+
+// --- Points by code location, across the iterations of a ladder ---
+
+// The points of one code location (the same pc or file:line in every
+// iteration): best/best_span its best point and the span holding it, count
+// how many, vars the variables among them (best first, each once).
+// per_iter[k] = the best score in iteration k (NaN if none), per_iter_best[k]
+// that point's index (kNone if none). own_hits / other_hits: points of a bit
+// variable in an iteration working on that bit / on another bit (points of
+// other variables, or where a bit is unknown, are neither). best_own /
+// best_other: the same for the per_iter_best points only.
+struct SiteGroup {
+    static constexpr size_t kNone = static_cast<size_t>(-1);
+    uint64_t site = 0;
+    int best_span = -1;
+    size_t best = 0;
+    int count = 0;
+    std::vector<size_t> vars;
+    std::vector<float> var_best;          // parallel to vars: each one's best score here
+    std::vector<float> per_iter;
+    std::vector<size_t> per_iter_best;
+    int own_hits = 0, other_hits = 0;
+    int best_own = 0, best_other = 0;
+    // The location's best points all lean on a bit other than their
+    // iteration's: the leak is state carried over from an earlier iteration,
+    // or the timeline is misaligned.
+    bool peaksElsewhere() const { return best_other > 0 && best_own == 0; }
+};
+// Points folded by the site of the span they fall in (spanOf). `site` and
+// `iteration` run parallel to spans; a site of another size keys each span
+// by its index, an iteration of another size puts every span in none (-1).
+// Points in no span go to one group with site kNoSite and best_span -1.
+// n_iter: the iterations with a per_iter entry; var_bit: the bit of each
+// variable (-1: not a bit variable, see variableBits); iteration_bit[k]: the
+// bit iteration k works on (-1 or missing: unknown). Groups come by best
+// score, highest first.
+constexpr uint64_t kNoSite = static_cast<uint64_t>(-1);
+std::vector<SiteGroup> groupPointsBySite(const std::vector<PoiPoint>& points,
+                                         const std::vector<std::pair<double, double>>& spans,
+                                         const std::vector<uint64_t>& site, const std::vector<int16_t>& iteration,
+                                         int n_iter, const std::vector<int>& var_bit,
+                                         const std::vector<int>& iteration_bit);
+
+// Each variable's bit index (ta::bitIndexOfName: "r_prep.b61" -> 61), -1 for
+// variables that aren't one bit of a label.
+std::vector<int> variableBits(const PoiResult& r);

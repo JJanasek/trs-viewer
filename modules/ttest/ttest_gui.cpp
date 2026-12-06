@@ -664,7 +664,8 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             },
             [=](bool ok) {
                 if (jobFailed(ok, win, "T-test failed", out->err)) return;
-                showBitScanResult(*wsp, out->r, label, first_sample, fname);
+                showBitScanResult(*wsp, out->r, label, first_sample, fname, keepsSamplePositions(job_pipeline),
+                                  fileSampleInterval(job_file->header()));
             });
         return;
     }

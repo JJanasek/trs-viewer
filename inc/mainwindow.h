@@ -318,6 +318,10 @@ private:
     // the pipeline was when alignment was applied. No-op for file-backed or
     // unaligned/result tabs.
     void rebakeAlignedView();
+    // The main plot's axis meta (setAxisMeta) for what it shows: the file's
+    // traces from raw sample 0, or a baked aligned preview from
+    // baked_first_sample (unknown positions when the pipeline resamples).
+    void syncMainAxisMeta(Dataset& ds, int64_t baked_first_sample = 0);
     bool requireTraceFile(QWidget* parent, const QString& title);
     bool addAlignedTraces(PlotWidget* pw, TrsFile* file, const Pipeline& pipeline,
                           const std::vector<int32_t>& shifts, int32_t first_tr,

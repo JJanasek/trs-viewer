@@ -45,6 +45,36 @@ InstrKind classifyMnemonic(const QString& mnemonic) {
     return InstrKind::Other;
 }
 
+KeyDep keyDepOf(const QString& dep) {
+    KeyDep k = KeyDep::None;
+    for (const QString& t : dep.split(' ', Qt::SkipEmptyParts)) {
+        const QChar c = t.front();
+        const KeyDep d = c == 'c' ? KeyDep::Control : c == 'a' ? KeyDep::Address : c == 'v' ? KeyDep::Value : KeyDep::None;
+        k = std::max(k, d);
+    }
+    return k;
+}
+
+QString depBits(const QString& dep) {
+    QStringList parts;
+    for (const QString& t : dep.split(' ', Qt::SkipEmptyParts)) {
+        const QChar c = t.front();
+        const QString what = c == 'c' ? "control flow" : c == 'a' ? "address" : c == 'v' ? "value" : QString();
+        if (what.isEmpty()) continue;
+        parts << QString("bit %1 (%2)").arg(t.mid(1), what);
+    }
+    return parts.isEmpty() ? QString() : "depends on " + parts.join(", ");
+}
+
+bool InstrTimeline::depTested(size_t row) const {
+    if (!dep_column) return false;
+    if (row < rows.size() && rows[row].dep != 0) return true;   // marked: it was compared
+    if (dep_ranges.empty()) return !dep_rows_given;   // an old file that doesn't say: all of them
+    const auto r = static_cast<int64_t>(row);
+    return std::any_of(dep_ranges.begin(), dep_ranges.end(),
+                       [r](const auto& x) { return r >= x.first && r < x.second; });
+}
+
 int InstrTimeline::rowAtCycle(double cycle) const {
     if (rows.empty() || cycle < 0) return -1;
     const auto it = std::partition_point(rows.begin(), rows.end(),
@@ -136,9 +166,11 @@ bool loadTimeline(const QString& path, InstrTimeline& out, QString& err) {
         return id;
     };
 
-    enum Col { Cycle, Cycles, Pc, Mnemonic, Operands, Function, Call, File, Line, NCols };
+    // dep and inline are optional (sca-sim-trace --dep-bits, --inline): found by
+    // name like the rest, so they need no format change.
+    enum Col { Cycle, Cycles, Pc, Mnemonic, Operands, Function, Call, File, Line, Dep, Inline, NCols };
     static const char* kNames[NCols] = {"cycle", "cycles", "pc", "mnemonic", "operands",
-                                        "function", "call", "file", "line"};
+                                        "function", "call", "file", "line", "dep", "inline"};
     int col[NCols];
     std::fill(std::begin(col), std::end(col), -1);
     bool have_header = false;
@@ -161,6 +193,7 @@ bool loadTimeline(const QString& path, InstrTimeline& out, QString& err) {
                 return false;
             }
             have_header = true;
+            out.dep_column = col[Dep] >= 0;
             continue;
         }
         auto field = [&](int k) { return col[k] >= 0 && col[k] < c.size() ? c[col[k]] : QString(); };
@@ -181,6 +214,12 @@ bool loadTimeline(const QString& path, InstrTimeline& out, QString& err) {
         r.file = intern(field(File));
         r.line = field(Line).toInt();
         r.kind = classifyMnemonic(mn);
+        if (col[Inline] >= 0) r.inlined = intern(field(Inline));
+        if (col[Dep] >= 0) {
+            const QString d = field(Dep);
+            r.dep = intern(d);
+            r.dep_kind = keyDepOf(d);
+        }
         out.rows.push_back(r);
     }
     if (!have_header || out.rows.empty()) {
@@ -188,6 +227,21 @@ bool loadTimeline(const QString& path, InstrTimeline& out, QString& err) {
         return false;
     }
     out.total_cycles = out.rows.back().cycle + out.rows.back().cycles;
+    if (out.dep_column) {
+        const QJsonObject dep = out.meta.value("dep").toObject();
+        out.dep_rows_given = dep.contains("rows");
+        // A bit whose flip patched nothing (or whose replay failed) was not compared.
+        const QJsonArray bits = dep.value("bits").toArray(), patched = dep.value("patched").toArray();
+        std::set<QString> unpatched;
+        for (qsizetype k = 0; k < bits.size() && k < patched.size(); k++)
+            if (patched[k].toInt() == 0) unpatched.insert(QString::number(bits[k].toInt()));
+        const QJsonObject ranges = dep.value("rows").toObject();
+        for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+            if (unpatched.count(it.key())) continue;
+            const QJsonArray a = it.value().toArray();
+            if (a.size() == 2) out.dep_ranges.emplace_back(a[0].toInt(), a[1].toInt());
+        }
+    }
     return true;
 }
 
@@ -306,7 +360,11 @@ bool readCaptureSetup(const QString& path, CaptureSetup& out, QString& err, bool
     const QString point_mode = meta.value("point_mode").toString("random");
     const bool use_point = point_mode == "random" || point_mode == "fixed";
     out.function = use_point ? "crypto_scalarmult_curve25519" : "crypto_scalarmult_base_curve25519";
-    out.window = region == 1 ? "call" : "gate";   // in 'full' the firmware never raises it itself
+    // In 'full' the firmware's crypto code never raises the trigger: cmd_go raises it and then
+    // makes the call, so the whole call is emulated and cycle 0 (its entry) comes some cycles
+    // after the trigger edge (about 75 on the CW308 SAM4S build). A replay measures that lead-in
+    // (timeline meta lead_in) and cycle 0 is moved by it when the timeline loads.
+    out.window = region == 1 ? "call" : "gate";
     out.platform = meta.value("platform").toString();
     if (meta.contains("presamples")) out.origin = meta.value("presamples").toDouble();
     if (meta.value("sample_rate").toDouble() > 0) out.rate_msps = meta.value("sample_rate").toDouble() / 1e6;
@@ -336,6 +394,13 @@ bool readCaptureSetup(const QString& path, CaptureSetup& out, QString& err, bool
     out.summary = QString("Capture: %1%2%3, trigger at sample %4.")
                       .arg(meta.value("region").toString(), iters, what)
                       .arg(std::isnan(out.origin) ? QString("?") : QString::number(out.origin));
+    if (region == 1)
+        out.summary += replay ? QString(" In 'full' the trigger rises in cmd_go before the call, so the call "
+                                        "starts some cycles later (about 75 on the SAM4S); the emulator "
+                                        "measures this and cycle 0 moves by it when the timeline loads.")
+                              : QString(" In 'full' the trigger rises in cmd_go before the call, so the call "
+                                        "starts some cycles later (about 75 on the SAM4S): add them to "
+                                        "Trigger latency, or pin an anchor.");
     return true;
 }
 
@@ -427,10 +492,67 @@ RowScores scoreRows(const InstrTimeline& tl, const TimelineMap& map, const float
     return out;
 }
 
+namespace {
+
+// The rows of the exact iteration heads the emulator wrote (meta "iterations":
+// bit, row, cycle per iteration, sca-sim-trace with one marked function), and
+// that function (meta "marks_for"). False when the file has none, or they
+// don't fit its rows: out of order, another cycle than the row's, or not one
+// head before each call of the marked function and after the call before.
+bool exactIterationHeads(const InstrTimeline& tl, uint32_t& fn, std::vector<size_t>& heads) {
+    const QJsonArray its = tl.meta.value("iterations").toArray();
+    const QJsonArray marked = tl.meta.value("marks_for").toArray();
+    if (its.isEmpty() || marked.size() != 1) return false;
+    const QString name = marked[0].toString();
+    if (name.isEmpty()) return false;
+    const auto it = std::find(tl.strings.begin(), tl.strings.end(), name);
+    if (it == tl.strings.end()) return false;
+    fn = static_cast<uint32_t>(it - tl.strings.begin());
+    heads.clear();
+    for (const auto& v : its) {
+        const QJsonObject o = v.toObject();
+        const double row = o.value("row").toDouble(-1);
+        if (row < 0 || row >= static_cast<double>(tl.rows.size()) || row != std::floor(row)) return false;
+        const auto r = static_cast<size_t>(row);
+        if (!heads.empty() && r <= heads.back()) return false;
+        if (o.contains("cycle") && o.value("cycle").toDouble(-1) != static_cast<double>(tl.rows[r].cycle))
+            return false;
+        heads.push_back(r);
+    }
+    std::vector<size_t> calls;   // the first row of each call of fn
+    std::set<int32_t> seen;
+    for (size_t i = 0; i < tl.rows.size(); i++)
+        if (tl.rows[i].function == fn && seen.insert(tl.rows[i].call).second) calls.push_back(i);
+    if (calls.size() != heads.size()) return false;
+    for (size_t k = 0; k < heads.size(); k++)
+        if (heads[k] > calls[k] || (k > 0 && heads[k] <= calls[k - 1])) return false;
+    return true;
+}
+
+}  // namespace
+
 std::vector<int> iterationOfRows(const InstrTimeline& tl, uint32_t period_fn, bool window_starts_iteration) {
     const size_t nr = tl.rows.size();
     std::vector<int> iter(nr, -1);
     if (period_fn == 0) return iter;
+    auto number = [&iter, nr](const std::vector<size_t>& bounds) {
+        size_t k = 0;   // boundaries passed
+        for (size_t i = 0; i < nr; i++) {
+            while (k < bounds.size() && bounds[k] <= i) k++;
+            iter[i] = static_cast<int>(k) - 1;
+        }
+    };
+    // The emulator's own heads, where they are for this function: exact, with
+    // no guessing at how far into an iteration its call comes.
+    uint32_t exact_fn = 0;
+    std::vector<size_t> exact;
+    if (exactIterationHeads(tl, exact_fn, exact) && exact_fn == period_fn) {
+        // A window that opens in an iteration: the rows before its head (the
+        // rest of the trigger call) are that iteration's.
+        if (window_starts_iteration) exact[0] = 0;
+        number(exact);
+        return iter;
+    }
     // Rows that begin a call: a (function, call) not seen before. Returning
     // into a function from a callee keeps its call number.
     std::vector<char> starts_call(nr, 0);
@@ -463,11 +585,7 @@ std::vector<int> iterationOfRows(const InstrTimeline& tl, uint32_t period_fn, bo
             }
         }
     }
-    size_t k = 0;   // boundaries passed
-    for (size_t i = 0; i < nr; i++) {
-        while (k < bounds.size() && bounds[k] <= i) k++;
-        iter[i] = static_cast<int>(k) - 1;
-    }
+    number(bounds);
     return iter;
 }
 
@@ -480,6 +598,10 @@ std::vector<int> iterationHeads(const std::vector<int>& iter) {
 
 uint32_t guessPeriodFunction(const InstrTimeline& tl, int expected) {
     if (expected <= 0) return 0;
+    // The function the emulator found the exact heads for, when it ran that often.
+    uint32_t exact_fn = 0;
+    std::vector<size_t> exact;
+    if (exactIterationHeads(tl, exact_fn, exact) && exact.size() == static_cast<size_t>(expected)) return exact_fn;
     // Each call's extent, from its first row to the end of its last (callees included).
     std::map<std::pair<uint32_t, int32_t>, std::pair<int64_t, int64_t>> calls;
     for (const auto& r : tl.rows) {
@@ -525,37 +647,55 @@ bool timelineIterations(const InstrTimeline& tl, int& first, int& last) {
     return have_first;
 }
 
+uint64_t rankKey(const InstrTimeline& tl, size_t i, RankBy by, bool have_pc) {
+    const auto& r = tl.rows[i];
+    const uint64_t row = i, pc = uint64_t{1} << 62 | r.pc;
+    switch (by) {
+    case RankBy::Execution: return row;
+    case RankBy::Pc: return have_pc ? pc : row;
+    case RankBy::SourceLine:
+        if (r.line > 0) return uint64_t{2} << 62 | uint64_t{r.file} << 32 | static_cast<uint32_t>(r.line);
+        return have_pc ? pc : row;
+    case RankBy::Function: return uint64_t{3} << 62 | r.function;
+    }
+    return row;
+}
+
+bool timelineHasPc(const InstrTimeline& tl) {
+    return std::any_of(tl.rows.begin(), tl.rows.end(), [](const auto& r) { return r.pc != 0; });
+}
+
 std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, RankBy by,
-                                  const std::vector<int>& iter, int n_iter, float threshold) {
-    const bool have_pc = std::any_of(tl.rows.begin(), tl.rows.end(), [](const auto& r) { return r.pc != 0; });
-    // The kind of key in the top bits, so a pc never meets a row index or a line.
-    auto key = [&](size_t i) -> uint64_t {
-        const auto& r = tl.rows[i];
-        const uint64_t row = i, pc = uint64_t{1} << 62 | r.pc;
-        switch (by) {
-        case RankBy::Execution: return row;
-        case RankBy::Pc: return have_pc ? pc : row;
-        case RankBy::SourceLine:
-            if (r.line > 0) return uint64_t{2} << 62 | uint64_t{r.file} << 32 | static_cast<uint32_t>(r.line);
-            return have_pc ? pc : row;
-        case RankBy::Function: return uint64_t{3} << 62 | r.function;
-        }
-        return row;
-    };
+                                  const std::vector<int>& iter, int n_iter, float threshold, RankAgg agg) {
+    const bool have_pc = timelineHasPc(tl);
+    auto key = [&](size_t i) { return rankKey(tl, i, by, have_pc); };
     std::unordered_map<uint64_t, size_t> index;
     std::vector<RankGroup> groups;
     const size_t nr = std::min(tl.rows.size(), s.score.size());
     for (size_t i = 0; i < nr; i++) {
         const float v = s.score[i];
         if (!std::isfinite(v)) continue;
-        auto [it, fresh] = index.try_emplace(key(i), groups.size());
+        const uint64_t kk = key(i);
+        auto [it, fresh] = index.try_emplace(kk, groups.size());
         if (fresh) {
             groups.emplace_back();
-            groups.back().per_iter.assign(static_cast<size_t>(std::max(n_iter, 0)),
-                                          std::numeric_limits<float>::quiet_NaN());
+            // Each run is in one iteration only, so a per-iteration array for
+            // each would hold a single value; with a million rows and hundreds
+            // of iterations it would also take gigabytes. The same for the
+            // rows keyed by themselves (no pc in an old CSV): no kind bits.
+            if (kk >> 62 != 0) {
+                groups.back().per_iter.assign(static_cast<size_t>(std::max(n_iter, 0)),
+                                              std::numeric_limits<float>::quiet_NaN());
+                groups.back().per_iter_row.assign(static_cast<size_t>(std::max(n_iter, 0)), -1);
+            }
         }
         RankGroup& g = groups[it->second];
         g.runs++;
+        const KeyDep d = tl.rows[i].dep_kind;
+        g.dep_v |= d == KeyDep::Value;
+        g.dep_a |= d == KeyDep::Address;
+        g.dep_c |= d == KeyDep::Control;
+        g.dep_tested |= tl.depTested(i);
         if (v >= threshold) g.above++;
         if (g.best_row < 0 || v > g.best) {
             g.best = v;
@@ -563,13 +703,66 @@ std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, R
             g.peak = i < s.peak.size() ? s.peak[i] : -1;
         }
         const int k = i < iter.size() ? iter[i] : -1;
-        if (k >= 0 && k < n_iter) {
+        if (k >= 0 && k < n_iter && !g.per_iter.empty()) {
             float& p = g.per_iter[static_cast<size_t>(k)];
-            if (std::isnan(p) || v > p) p = v;
+            if (std::isnan(p) || v > p) {
+                p = v;
+                g.per_iter_row[static_cast<size_t>(k)] = static_cast<int>(i);
+            }
         }
     }
-    std::stable_sort(groups.begin(), groups.end(), [](const RankGroup& a, const RankGroup& b) { return a.best > b.best; });
+    std::vector<float> vals;
+    for (RankGroup& g : groups) {
+        g.agg = g.best;
+        if (n_iter < 2) continue;
+        vals.clear();
+        for (const float p : g.per_iter)
+            if (std::isfinite(p)) vals.push_back(p);
+        g.iters_run = static_cast<int>(vals.size());
+        g.iters_above = static_cast<int>(std::count_if(vals.begin(), vals.end(), [&](float p) { return p >= threshold; }));
+        // A group that ran in no iteration (code before the first call) keeps
+        // its best, so it still sorts among the others.
+        if (vals.empty()) continue;
+        switch (agg) {
+        case RankAgg::Best: break;
+        case RankAgg::Median: {
+            // The upper median for an even count: two iterations of 10 and 50
+            // read 50, as the best would; one bad of three doesn't.
+            auto mid = vals.begin() + static_cast<std::ptrdiff_t>(vals.size() / 2);
+            std::nth_element(vals.begin(), mid, vals.end());
+            g.agg = *mid;
+            break;
+        }
+        case RankAgg::Worst: g.agg = *std::min_element(vals.begin(), vals.end()); break;
+        }
+    }
+    std::stable_sort(groups.begin(), groups.end(), [](const RankGroup& a, const RankGroup& b) {
+        if (a.agg != b.agg) return a.agg > b.agg;
+        return a.best > b.best;
+    });
     return groups;
+}
+
+int siblingRow(const InstrTimeline& tl, const std::vector<int>& iter, int row, int delta, RankBy by) {
+    const int nr = static_cast<int>(std::min(tl.rows.size(), iter.size()));
+    if (row < 0 || row >= nr || iter[static_cast<size_t>(row)] < 0) return -1;
+    // A run's own row is no key to step by: step by its pc instead.
+    if (by == RankBy::Execution) by = RankBy::Pc;
+    const bool have_pc = timelineHasPc(tl);
+    if (by == RankBy::Pc && !have_pc) return -1;
+    const uint64_t kk = rankKey(tl, static_cast<size_t>(row), by, have_pc);
+    const int from = iter[static_cast<size_t>(row)], to = from + delta;
+    if (to < 0) return -1;
+    // Rows of one iteration are contiguous, in order: count the earlier runs
+    // of the same code in this iteration, then find as many in the other.
+    int nth = 0;
+    for (int i = row - 1; i >= 0 && iter[static_cast<size_t>(i)] == from; i--)
+        if (rankKey(tl, static_cast<size_t>(i), by, have_pc) == kk) nth++;
+    for (int i = 0; i < nr; i++) {
+        if (iter[static_cast<size_t>(i)] != to) continue;
+        if (rankKey(tl, static_cast<size_t>(i), by, have_pc) == kk && nth-- == 0) return i;
+    }
+    return -1;
 }
 
 // --- Checking a timeline against the setup ---
@@ -616,9 +809,27 @@ QString shorten(const QString& s) { return s.size() > 16 ? s.left(16) + "…" : 
 
 }  // namespace
 
+double leadInCycles(const InstrTimeline& tl) {
+    const QJsonObject& m = tl.meta;
+    if (m.value("window").toString() != "call") return 0;
+    const double c = m.value("lead_in").toObject().value("cycles").toDouble(0);
+    return std::isfinite(c) && c > 0 ? c : 0;
+}
+
+bool refillModel(const InstrTimeline& tl) {
+    return tl.meta.value("cycle_flags").toObject().value("refill_on_pc_write").toBool();
+}
+
+QString axisPositionWarning(bool positions_known) {
+    if (positions_known) return {};
+    return "This tab doesn't say which raw sample its first point is (a resampling pipeline, joined "
+           "patterns, a cut curve, or an older result), so the strip is placed as if it were sample 0. "
+           "It may be shifted by the start of the analysed window.";
+}
+
 QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, const QString& function,
                           const QString& args_line, const QString& window, const TimelineMap& map,
-                          int64_t trace_samples, double raw_offset) {
+                          int64_t trace_samples, double raw_offset, const QString& target) {
     QStringList w;
     const QJsonObject& m = tl.meta;
     if (!elf_sha256.isEmpty() && m.contains("elf_sha256") &&
@@ -691,6 +902,36 @@ QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, co
                          "emulated code may not be what the device ran.").arg(tl_trace).arg(bad.join(", "));
         }
     }
+    if (tl.hasDep()) {
+        // The first row each bit changes the control flow at: the emulator
+        // stops comparing there, so there is one per bit at most.
+        std::map<int, size_t> control;   // by bit number, so 9 comes before 10
+        for (size_t i = 0; i < tl.rows.size(); i++) {
+            if (tl.rows[i].dep_kind != KeyDep::Control) continue;
+            for (const QString& t : tl.str(tl.rows[i].dep).split(' ', Qt::SkipEmptyParts))
+                if (t.startsWith('c')) control.try_emplace(t.mid(1).toInt(), i);
+        }
+        for (const auto& [bit, row] : control)
+            w << QString("Control flow depends on key bit %1 from row %2: not constant-time.").arg(bit).arg(row);
+        const QJsonObject dep = m.value("dep").toObject();
+        const QJsonArray bits = dep.value("bits").toArray(), patched = dep.value("patched").toArray();
+        QStringList none;
+        for (qsizetype k = 0; k < patched.size(); k++)
+            if (patched[k].toInt() == 0)
+                none << (k < bits.size() ? QString::number(bits[k].toInt()) : QString("#%1").arg(k + 1));
+        if (!none.isEmpty())
+            w << QString("The flip of key bit %1 found nothing in memory to patch: the dep column says nothing "
+                         "about %2.").arg(none.join(", "), none.size() > 1 ? "them" : "it");
+    }
+    if (const QJsonObject cf = m.value("cycle_flags").toObject();
+        !target.isEmpty() && cf.contains("refill_on_pc_write")) {
+        const bool here = target.endsWith("-refill") || tok.contains("--refill");
+        if (here != refillModel(tl))
+            w << (refillModel(tl) ? QString("The timeline was emulated with the pipeline refill on returns, the "
+                                            "target here (%1) leaves it out.").arg(target)
+                                  : QString("The timeline was emulated without the pipeline refill on returns, the "
+                                            "target here (%1) charges it.").arg(target));
+    }
     if (m.contains("gated") && !window.isEmpty() && m.value("gated").toBool() != (window == "gate"))
         w << (m.value("gated").toBool() ? QString("The timeline was recorded with Window = gate, not %1.").arg(window)
                                         : QString("The timeline was recorded without Window = gate."));
@@ -738,6 +979,23 @@ int traceArg(const QString& args) {
     return trace;
 }
 
+QString emulatorFailureText(bool crashed, int code, const QString& errs) {
+    const QString e = errs.trimmed();
+    if (crashed) {
+        // stderr is then empty, or only the replay's setup lines: no reason in it.
+        // Only SIGKILL (the OOM killer, or Stop) points at memory; a crash is the emulator's own.
+        QString msg = code == 9
+            ? QString("The emulator was killed (signal 9), probably because it ran out of memory.\n\n"
+                      "Emulate a smaller window: a gate, fewer iterations, or a lower --max-rows in Arguments.")
+            : QString("The emulator crashed (signal %1). Check the sca-sim-trace install and Python, and run "
+                      "the same command in a terminal to see why.").arg(code);
+        if (!e.isEmpty()) msg += "\n\nLast output:\n" + e.right(800);
+        return msg;
+    }
+    return "The emulator stopped with an error:\n\n" +
+           (e.isEmpty() ? QString("(no error output; exit code %1)").arg(code) : e.right(1500));
+}
+
 QString withTraceArg(const QString& args, int trace) {
     QString out = args;
     out.remove(traceOption());
@@ -749,28 +1007,45 @@ QString withTraceArg(const QString& args, int trace) {
 
 // --- Saved mappings ---
 
+namespace {
+QString captureKeyDir(const QString& capture_dir) {
+    if (capture_dir.isEmpty()) return {};
+    const QFileInfo cap(capture_dir);
+    return cap.canonicalFilePath().isEmpty() ? cap.absoluteFilePath() : cap.canonicalFilePath();
+}
+}  // namespace
+
+bool sameCaptureDir(const QString& a, const QString& b) {
+    return captureKeyDir(a) == captureKeyDir(b);
+}
+
 QString mappingKey(const QString& capture_dir, const InstrTimeline& tl, const QString& csv_path) {
     const QJsonObject& m = tl.meta;
-    const QFileInfo cap(capture_dir);
-    const QString dir = capture_dir.isEmpty() ? QString()
-                        : cap.canonicalFilePath().isEmpty() ? cap.absoluteFilePath() : cap.canonicalFilePath();
+    const QString dir = captureKeyDir(capture_dir);
     const QString build = m.contains("elf_sha256") ? m.value("elf_sha256").toString()
                                                    : QFileInfo(csv_path).absoluteFilePath();
     QJsonObject what{{"capture", dir}, {"build", build}, {"entry", m.value("entry")}, {"set", m.value("set")},
                      {"args", m.value("args")}, {"cycle_model", m.value("cycle_model")},
                      {"cycles", static_cast<qint64>(tl.total_cycles)}, {"rows", static_cast<qint64>(tl.rows.size())}};
+    // The cycle model's switches, only when one that every older model had off
+    // is on: mappings saved for files without them (or with the historical
+    // model) keep their key.
+    const QJsonObject cf = m.value("cycle_flags").toObject();
+    if (cf.value("refill_on_pc_write").toBool() || cf.value("skipped_cost").toDouble() != 0) what["cycle_flags"] = cf;
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(what).toJson(QJsonDocument::Compact),
                                                         QCryptographicHash::Sha1).toHex());
 }
 
-QJsonObject mappingToJson(const TimelineMap& map, double clock_mhz, double rate_msps) {
+QJsonObject mappingToJson(const TimelineMap& map, double clock_mhz, double rate_msps, double latency_cycles) {
     QJsonArray anchors;
     for (const auto& [c, s] : map.anchors) anchors.append(QJsonArray{c, s});
     return {{"origin", map.origin}, {"clock_mhz", clock_mhz}, {"rate_msps", rate_msps}, {"anchors", anchors},
+            {"latency_cycles", latency_cycles},
             {"saved", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
 }
 
-bool mappingFromJson(const QJsonObject& o, TimelineMap& map, double& clock_mhz, double& rate_msps, QString& err) {
+bool mappingFromJson(const QJsonObject& o, TimelineMap& map, double& clock_mhz, double& rate_msps, QString& err,
+                     double* latency_cycles) {
     auto number = [&o](const char* k) {
         const QJsonValue v = o.value(QLatin1String(k));
         return v.isDouble() ? v.toDouble() : std::numeric_limits<double>::quiet_NaN();
@@ -798,6 +1073,10 @@ bool mappingFromJson(const QJsonObject& o, TimelineMap& map, double& clock_mhz, 
     map = std::move(m);
     clock_mhz = clock;
     rate_msps = rate;
+    if (latency_cycles) {
+        const double lat = o.value("latency_cycles").toDouble(0);
+        *latency_cycles = std::isfinite(lat) ? lat : 0;
+    }
     return true;
 }
 
@@ -872,12 +1151,41 @@ void meanNorm(const float* a, int64_t len, double& mean, double& norm) {
     norm = std::sqrt(ss);
 }
 
+// Head 0 placed from the fits (see fitRepeats): `rel0` is where the matches
+// took it to be (the template's start), so the fits are rel0 + their offset.
+void placeHead0(const TimelineMap& map, double h0, double rel0, std::vector<RepeatFit>& fits, RepeatFit& z) {
+    // The last anchor at or before head 0, else cycle 0 at the origin.
+    double c_ref = 0, s_ref = map.origin;
+    for (const auto& [c, s] : map.anchors)
+        if (c <= h0) { c_ref = c; s_ref = s; }
+    const RepeatFit* last = nullptr;
+    for (const RepeatFit& f : fits)
+        if (acceptFit(f) && f.cycle > h0 && f.sample > rel0) last = &f;
+    double s0 = z.predicted;
+    if (c_ref == h0) s0 = s_ref;   // pinned there
+    else if (last && c_ref < h0) s0 = s_ref + (h0 - c_ref) * (last->sample - rel0) / (last->cycle - h0);
+    else if (!last) return;        // nothing fitted: where the map has it
+    const double shift = s0 - rel0;
+    for (RepeatFit& f : fits)
+        if (!std::isnan(f.sample)) f.sample += shift;
+    z.sample = s0;
+    z.ncc = z.coarse = 1;
+    z.second = std::numeric_limits<double>::quiet_NaN();
+}
+
 }  // namespace
 
 std::vector<RepeatFit> fitRepeats(const float* ref, int64_t n, double raw_offset, const TimelineMap& map,
                                   const std::vector<int64_t>& head_cycles, int64_t template_cycles,
-                                  double search_frac) {
+                                  double search_frac, RepeatFit* head0) {
     std::vector<RepeatFit> out;
+    if (head0) {
+        *head0 = RepeatFit{};
+        if (!head_cycles.empty()) {
+            head0->cycle = static_cast<double>(head_cycles[0]);
+            head0->predicted = head0->sample = map.sampleOf(head0->cycle);
+        }
+    }
     if (head_cycles.size() < 2) return out;
     for (size_t k = 1; k < head_cycles.size(); k++) {
         RepeatFit f;
@@ -906,9 +1214,22 @@ std::vector<RepeatFit> fitRepeats(const float* ref, int64_t n, double raw_offset
     meanNorm(dec.data() + j0, td, tm, tn);
     meanNorm(ref + p0, T, fm, fn);
 
+    // The heads are fitted one after another, each predicted from the ones
+    // already found (a running map, pinned at head 0), with a window that
+    // grows with its distance from the last one found rather than from head 0.
+    // Grown from head 0, it covered the neighbouring iterations from about the
+    // 20th on: they run the same code, match as well, and every fit there was
+    // refused as not unique. The window is also kept under half the spacing
+    // of the heads, for the same reason.
+    int64_t spacing = std::numeric_limits<int64_t>::max();
+    for (size_t k = 1; k < head_cycles.size(); k++) spacing = std::min(spacing, head_cycles[k] - head_cycles[k - 1]);
+    const double cap = 0.45 * static_cast<double>(std::max<int64_t>(spacing, 1)) * R;
+    TimelineMap run = map;
+    run.addAnchor(h0, map.sampleOf(h0));
+    double p_last = static_cast<double>(p0);
     for (RepeatFit& f : out) {
-        const double pk = f.predicted - raw_offset;
-        const double half = std::max(search_frac * std::fabs(pk - static_cast<double>(p0)), 20 * R);
+        const double pk = run.sampleOf(f.cycle) - raw_offset;
+        const double half = std::min(cap, std::max(search_frac * std::fabs(pk - p_last), 20 * R));
         const int64_t lo = std::max<int64_t>(0, static_cast<int64_t>(std::floor((pk - half - static_cast<double>(ph)) / static_cast<double>(d))));
         const int64_t hi = std::min<int64_t>(nd - td, static_cast<int64_t>(std::ceil((pk + half - static_cast<double>(ph)) / static_cast<double>(d))));
         if (hi < lo) continue;   // the search window is off the curve
@@ -941,6 +1262,8 @@ std::vector<RepeatFit> fitRepeats(const float* ref, int64_t n, double raw_offset
         }
         f.ncc = std::max(best_full, 0.0);
         f.sample = static_cast<double>(at) + raw_offset;
+        if (acceptFit(f) && run.addAnchor(f.cycle, f.sample)) p_last = static_cast<double>(at);
     }
+    if (head0) placeHead0(map, h0, static_cast<double>(p0) + raw_offset, out, *head0);
     return out;
 }

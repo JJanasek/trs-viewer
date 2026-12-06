@@ -725,15 +725,7 @@ bool runEvaluate(const EvaluateStep& step, const RunSettings& rs, const Progress
     // Groups of variables (need every class's probability: dense posteriors).
     struct Group { std::string name; std::vector<int64_t> vars; };
     std::vector<Group> groups;
-    auto bitIndex = [](const std::string& name, std::string& src) -> int64_t {
-        const auto dot = name.rfind(".b");
-        if (dot == std::string::npos) return -1;
-        char* end = nullptr;
-        const long long i = std::strtoll(name.c_str() + dot + 2, &end, 10);
-        if (!end || *end) return -1;
-        src = name.substr(0, dot);
-        return i;
-    };
+    auto bitIndex = [](const std::string& name, std::string& src) { return bitIndexOfName(name, &src); };
     bool have_bits = false;
     for (const std::string& nm : names) { std::string src; have_bits = have_bits || bitIndex(nm, src) >= 0; }
     std::vector<std::string> kinds;

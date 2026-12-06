@@ -7,10 +7,13 @@
 #include "ta/poi.h"
 #include "ta/target.h"
 #include "ttest.h"
+#include "npy.h"
 
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <cmath>
+#include <functional>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -233,6 +236,97 @@ TEST(TaStats, SaveAndLoad) {
     EXPECT_EQ(m.value("note").toString(), "x");
     EXPECT_EQ(back.total(), 100);
     for (int32_t c = 0; c < 9; c++) EXPECT_EQ(back.mean(0, c, 11), st.mean(0, c, 11));
+}
+
+namespace {
+// Replaces one array of a saved .npz, as a truncated copy or another tool might.
+void rewriteEntry(const std::string& path, const std::string& name, std::vector<uint8_t> bytes) {
+    ta::NpzFile f;
+    std::string err;
+    ASSERT_TRUE(ta::readNpz(path, f, err)) << err;
+    f.entries[name] = std::move(bytes);
+    ta::NpzEntries e;
+    for (auto& [n, b] : f.entries) e.push_back({n + ".npy", b});
+    ASSERT_TRUE(ta::writeNpz(path, e, err)) << err;
+}
+
+template <class T>
+std::vector<uint8_t> npyOf(const char* dtype, const std::vector<int64_t>& shape, const std::vector<T>& v) {
+    return buildNpy(dtype, shape, v.data(), v.size() * sizeof(T));
+}
+}  // namespace
+
+// Every array fromRaw trusts is checked: sums() indexes them unchecked.
+TEST(TaStats, FromRawRefusesInconsistentArrays) {
+    Synthetic s(100);
+    ta::VariableSet vs;
+    std::string err;
+    // Bits first (one row each), then a 9-class variable, so row_of is not 0..V-1.
+    ASSERT_TRUE(ta::buildVariables({"lam[1]:bits", "lam[2]:hw"}, s.file, s.all(), vs, err)) << err;
+    const ta::ClassStats st = statsOf(s, vs, 100);
+    ta::ClassStats out;
+    ASSERT_TRUE(ta::ClassStats::fromRaw(st.raw(), out, err)) << err;
+
+    auto refuses = [&](const char* what, const std::function<void(ta::ClassStats::Raw&)>& spoil) {
+        ta::ClassStats::Raw r = st.raw();
+        spoil(r);
+        std::string e;
+        EXPECT_FALSE(ta::ClassStats::fromRaw(std::move(r), out, e)) << what;
+        EXPECT_NE(e.find(std::string("(") + what + ")"), std::string::npos) << e;
+        EXPECT_NE(e.find("--stats-out"), std::string::npos) << e;
+    };
+    refuses("n", [](auto& r) { r.n = -1; });
+    refuses("n_classes", [](auto& r) { r.n_classes[0] = 1; });
+    refuses("n_classes", [](auto& r) { r.n_classes[0] = -3; });
+    refuses("row_of", [](auto& r) { r.row_of.pop_back(); });
+    refuses("row_of", [](auto& r) { std::swap(r.row_of[7], r.row_of[8]); });
+    refuses("counts", [](auto& r) { r.counts.pop_back(); });
+    refuses("counts", [](auto& r) { r.counts[3] = -1; });
+    refuses("counts", [](auto& r) { r.counts[3] = r.n + 1; });
+    refuses("shift", [](auto& r) { r.shift.pop_back(); });
+    refuses("sum", [](auto& r) { r.sum.pop_back(); });
+    refuses("sumsq", [](auto& r) { r.sumsq.pop_back(); });
+    refuses("row_sum", [](auto& r) { r.row_sum.pop_back(); });
+    refuses("row_sumsq", [](auto& r) { r.row_sumsq.resize(r.row_sumsq.size() / 2); });
+}
+
+TEST(TaStats, LoadRefusesShortOrReorderedArrays) {
+    Synthetic s(100);
+    ta::VariableSet vs;
+    std::string err;
+    ASSERT_TRUE(ta::buildVariables({"lam[1]:bits", "lam[2]:hw"}, s.file, s.all(), vs, err)) << err;
+    const ta::ClassStats st = statsOf(s, vs, 100);
+    const ta::ClassStats::Raw raw = st.raw();
+    const int64_t rows = static_cast<int64_t>(raw.counts.size());
+    QTemporaryDir dir;
+    const std::string path = dir.filePath("s.npz").toStdString();
+    ta::ClassStats back;
+    QJsonObject m;
+
+    // A truncated row_sumsq (an interrupted copy).
+    ASSERT_TRUE(ta::saveStats(path, st, {}, err)) << err;
+    std::vector<double> short_sq(raw.row_sumsq.begin(), raw.row_sumsq.end() - 5);
+    rewriteEntry(path, "row_sumsq", npyOf("<f8", {static_cast<int64_t>(short_sq.size())}, short_sq));
+    EXPECT_FALSE(ta::loadStats(path, back, m, err));
+    EXPECT_NE(err.find("row_sumsq"), std::string::npos) << err;
+
+    // The right number of values, laid out samples × rows.
+    ASSERT_TRUE(ta::saveStats(path, st, {}, err)) << err;
+    rewriteEntry(path, "row_sum", npyOf("<f8", {raw.ns, rows}, raw.row_sum));
+    EXPECT_FALSE(ta::loadStats(path, back, m, err));
+    EXPECT_NE(err.find("row_sum shape"), std::string::npos) << err;
+
+    // row_of out of order: variables would read each other's rows.
+    ASSERT_TRUE(ta::saveStats(path, st, {}, err)) << err;
+    std::vector<int64_t> shuffled = raw.row_of;
+    std::reverse(shuffled.begin(), shuffled.end());
+    rewriteEntry(path, "row_of", npyOf("<i8", {static_cast<int64_t>(shuffled.size())}, shuffled));
+    EXPECT_FALSE(ta::loadStats(path, back, m, err));
+    EXPECT_NE(err.find("(row_of)"), std::string::npos) << err;
+
+    // Untouched, it still loads.
+    ASSERT_TRUE(ta::saveStats(path, st, {}, err)) << err;
+    EXPECT_TRUE(ta::loadStats(path, back, m, err)) << err;
 }
 
 TEST(TaPoi, ScoresAgreeWithReferences) {

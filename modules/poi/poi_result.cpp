@@ -9,7 +9,10 @@
 #include <QJsonArray>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <limits>
+#include <unordered_map>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -69,6 +72,9 @@ bool PoiResult::score(size_t v, ta::PoiMethod m, int min_count, std::vector<floa
 
 namespace {
 
+const char* const kWindowNeedsRaw =
+    "A target with its own window (@A:B) needs raw samples: clear the tab's pipeline, or drop the window.";
+
 // The dataset of `run` (files, traces, window, require), with the tab's
 // pipeline and shifts in place of the CLI's Chain and shifts file.
 bool openRun(const PoiRun& run, ta::Dataset& ds, std::vector<std::pair<int64_t, int64_t>>& range, std::string& err) {
@@ -76,7 +82,7 @@ bool openRun(const PoiRun& run, ta::Dataset& ds, std::vector<std::pair<int64_t, 
     const bool windows = anyTargetWindow(run.targets, err);
     if (!err.empty()) return false;
     if (windows && !run.pipeline.empty()) {
-        err = "A target with its own window (@A:B) needs raw samples: clear the tab's pipeline, or drop the window.";
+        err = kWindowNeedsRaw;
         return false;
     }
     ta::DataSpec spec;
@@ -115,13 +121,49 @@ bool openRun(const PoiRun& run, ta::Dataset& ds, std::vector<std::pair<int64_t, 
 
 }  // namespace
 
-int64_t poiStatsBytes(const PoiRun& run, std::string& err) {
-    ta::Dataset ds;
-    std::vector<std::pair<int64_t, int64_t>> range;
-    if (!openRun(run, ds, range, err)) return -1;
+int64_t poiStatsBytes(const PoiRun& run, const TrsHeader& h, std::string& err) {
+    err.clear();
+    if (run.targets.empty()) { err = "Give at least one target."; return -1; }
+    const bool windows = anyTargetWindow(run.targets, err);
+    if (!err.empty()) return -1;
+    if (windows && !run.pipeline.empty()) {
+        err = kWindowNeedsRaw;
+        return -1;
+    }
+    if (!run.require.empty() && !h.param_map.count(run.require)) {
+        err = "--require: no label named '" + run.require + "'";
+        return -1;
+    }
+    int64_t raw_ns = run.raw_ns;
+    if (windows) {
+        // The hull of the targets' windows, as ta::openDatasetFor reads it.
+        int64_t lo = INT64_MAX, hi = 0;
+        for (const std::string& t : run.targets) {
+            std::string spec;
+            ta::TargetWindow w;
+            if (!ta::splitTargetWindow(t, spec, w, err)) return -1;
+            const int64_t a = !w.given ? run.first_sample : w.relative ? run.first_sample + w.lo : w.lo;
+            const int64_t b = !w.given ? run.first_sample + run.raw_ns : w.relative ? run.first_sample + w.hi : w.hi;
+            if (a < 0 || b <= a) {   // openDataset refuses these later; say so before the estimate
+                err = "target '" + t + "': its window [" + std::to_string(a) + ", " + std::to_string(b)
+                    + ") is empty or starts before sample 0";
+                return -1;
+            }
+            if (b > h.num_samples) {
+                err = "target '" + t + "': its window ends at sample " + std::to_string(b)
+                    + ", after the end of the traces (" + std::to_string(h.num_samples) + " samples)";
+                return -1;
+            }
+            lo = std::min(lo, a);
+            hi = std::max(hi, b);
+        }
+        raw_ns = hi - lo;
+    }
+    const int64_t L = run.pipeline.empty() ? raw_ns : processedCountForRaw(run.pipeline, raw_ns);
+    if (L <= 0) { err = "No samples after the pipeline."; return -1; }
     ta::VariableSet vs;
-    if (!ta::describeVariables(run.targets, ds.file->header(), vs, err)) return -1;
-    return ta::ClassStats::bytes(vs.vars, ds.L);
+    if (!ta::describeVariables(run.targets, h, vs, err)) return -1;
+    return ta::ClassStats::bytes(vs.vars, L);
 }
 
 bool computePoi(const PoiRun& run, int threads, int64_t mem_budget,
@@ -190,16 +232,20 @@ bool computePoi(const PoiRun& run, int threads, int64_t mem_budget,
 }
 
 bool loadPoiFile(const std::string& path, const TrsHeader* h, PoiResult& out, std::string& err) {
-    // Statistics first: loadStats reads the archive once (they are the big files).
+    // One read of the archive (statistics are the big files), then the meta
+    // says what it is. A statistics file whose arrays don't load reports why
+    // (a missing entry, inconsistent sizes) rather than falling through to an
+    // empty ClassStats and a misleading "variables don't match".
     PoiResult r;
     ta::NpzFile f;
-    std::string stats_err;
-    if (ta::loadStats(path, r.stats, f.meta, stats_err)) {
+    if (!ta::readNpz(path, f, err)) return false;
+    const QString format = f.meta.value("format").toString();
+    if (format == "trs-ta-stats") {
+        if (!ta::loadStats(f, path, r.stats, err)) return false;
         r.have_stats = true;
-    } else if (!ta::readNpz(path, f, err)) {
-        return false;
+        // The decoded statistics hold their own copies; drop the raw bytes.
+        f.entries.clear();
     }
-    const QString format = r.have_stats ? QString("trs-ta-stats") : f.meta.value("format").toString();
     r.meta = f.meta;
     r.first_sample = static_cast<int64_t>(f.meta.value("first_sample").toDouble());
     r.raw_ns = static_cast<int64_t>(f.meta.value("raw_ns").toDouble());
@@ -226,6 +272,12 @@ bool loadPoiFile(const std::string& path, const TrsHeader* h, PoiResult& out, st
         for (size_t v = 0; v < r.stats.variables(); v++) {
             ta::Variable var;
             if (have_vars) {
+                // The class values index the statistics' rows, so the targets
+                // must give each variable the class count it was stored with.
+                if (described.vars[v].n_classes != r.stats.classes(v)) {
+                    err = path + ": its variables don't match its statistics";
+                    return false;
+                }
                 var = described.vars[v];
             } else {
                 var.n_classes = r.stats.classes(v);
@@ -319,6 +371,13 @@ bool savePoiFile(const std::string& path, const PoiResult& r, const std::vector<
     return ta::writeNpz(path, out, err);
 }
 
+int spanOf(const std::vector<std::pair<double, double>>& spans, int32_t at) {
+    const double x = at + 0.5;
+    const auto it = std::partition_point(spans.begin(), spans.end(), [x](const auto& s) { return s.first <= x; });
+    if (it != spans.begin() && x < (it - 1)->second) return static_cast<int>(it - 1 - spans.begin());
+    return -1;
+}
+
 std::vector<PointGroup> groupPointsBySpan(const std::vector<PoiPoint>& points,
                                           const std::vector<std::pair<double, double>>& spans) {
     // Best first, so each group's first point is its best and its variables come in order.
@@ -328,10 +387,7 @@ std::vector<PointGroup> groupPointsBySpan(const std::vector<PoiPoint>& points,
     std::vector<PointGroup> out;
     std::map<int, size_t> by_span;   // span -> its group in out
     for (const size_t i : order) {
-        const double x = points[i].at + 0.5;
-        const auto it = std::partition_point(spans.begin(), spans.end(), [x](const auto& s) { return s.first <= x; });
-        int span = -1;
-        if (it != spans.begin() && x < (it - 1)->second) span = static_cast<int>(it - 1 - spans.begin());
+        const int span = spanOf(spans, points[i].at);
         auto [g, fresh] = by_span.emplace(span, out.size());
         if (fresh) {
             PointGroup pg;
@@ -342,6 +398,72 @@ std::vector<PointGroup> groupPointsBySpan(const std::vector<PoiPoint>& points,
         PointGroup& pg = out[g->second];
         pg.count++;
         if (std::find(pg.vars.begin(), pg.vars.end(), points[i].var) == pg.vars.end()) pg.vars.push_back(points[i].var);
+    }
+    return out;
+}
+
+std::vector<SiteGroup> groupPointsBySite(const std::vector<PoiPoint>& points,
+                                         const std::vector<std::pair<double, double>>& spans,
+                                         const std::vector<uint64_t>& site, const std::vector<int16_t>& iteration,
+                                         int n_iter, const std::vector<int>& var_bit,
+                                         const std::vector<int>& iteration_bit) {
+    const bool have_site = site.size() == spans.size();
+    const bool have_iter = iteration.size() == spans.size();
+    n_iter = std::max(n_iter, 0);
+    std::vector<size_t> order(points.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return points[a].score > points[b].score; });
+    // Whether point i's variable is the bit its iteration works on: 1 own,
+    // -1 another bit, 0 can't say (not a bit variable, iteration or bit unknown).
+    auto own = [&](size_t i, int k) {
+        const size_t v = points[i].var;
+        const int vb = v < var_bit.size() ? var_bit[v] : -1;
+        const int ib = k >= 0 && static_cast<size_t>(k) < iteration_bit.size() ? iteration_bit[static_cast<size_t>(k)] : -1;
+        if (vb < 0 || ib < 0) return 0;
+        return vb == ib ? 1 : -1;
+    };
+    std::vector<SiteGroup> out;
+    std::unordered_map<uint64_t, size_t> by_site;   // site -> its group in out
+    for (const size_t i : order) {
+        const int span = spanOf(spans, points[i].at);
+        const uint64_t key = span < 0 ? kNoSite : have_site ? site[static_cast<size_t>(span)] : static_cast<uint64_t>(span);
+        const int k = span >= 0 && have_iter ? iteration[static_cast<size_t>(span)] : -1;
+        auto [g, fresh] = by_site.emplace(key, out.size());
+        if (fresh) {
+            SiteGroup sg;
+            sg.site = key;
+            sg.best_span = span;
+            sg.best = i;
+            sg.per_iter.assign(static_cast<size_t>(n_iter), std::numeric_limits<float>::quiet_NaN());
+            sg.per_iter_best.assign(static_cast<size_t>(n_iter), SiteGroup::kNone);
+            out.push_back(std::move(sg));
+        }
+        SiteGroup& sg = out[g->second];
+        sg.count++;
+        if (std::find(sg.vars.begin(), sg.vars.end(), points[i].var) == sg.vars.end()) {
+            sg.vars.push_back(points[i].var);
+            sg.var_best.push_back(points[i].score);
+        }
+        const int o = own(i, k);
+        sg.own_hits += o > 0;
+        sg.other_hits += o < 0;
+        // Best first: the first point seen in an iteration is its best.
+        if (k >= 0 && k < n_iter && sg.per_iter_best[static_cast<size_t>(k)] == SiteGroup::kNone) {
+            sg.per_iter[static_cast<size_t>(k)] = points[i].score;
+            sg.per_iter_best[static_cast<size_t>(k)] = i;
+            sg.best_own += o > 0;
+            sg.best_other += o < 0;
+        }
+    }
+    return out;   // in order of their first (best) point: by best score
+}
+
+std::vector<int> variableBits(const PoiResult& r) {
+    std::vector<int> out;
+    out.reserve(r.vars.size());
+    for (const ta::Variable& v : r.vars) {
+        const int64_t b = ta::bitIndexOfName(v.name);
+        out.push_back(b >= 0 && b <= INT_MAX ? static_cast<int>(b) : -1);
     }
     return out;
 }

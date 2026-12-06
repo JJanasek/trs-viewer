@@ -160,4 +160,8 @@ std::shared_ptr<LiveTTestView> createLiveTTestTab(Workspace& ws, const QString& 
 
 void applyLiveTTestSnapshot(Workspace& ws, LiveTTestView& v, const std::shared_ptr<const LiveTTestSnapshot>& snap);
 
-void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QString& label, int64_t col0, const QString& fname);
+// col0: the sample of column 0. raw_positions: whether the columns are raw
+// samples (the pipeline keeps positions), so a curve tab's axis is set from
+// col0 and dt (seconds per raw sample).
+void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QString& label, int64_t col0, const QString& fname,
+                       bool raw_positions = false, double dt = 0.0);

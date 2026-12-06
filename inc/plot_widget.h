@@ -128,6 +128,23 @@ struct InstructionTrack {
     // heat_lo to heat_hi on an amber -> red -> magenta ramp.
     std::vector<float>  heat, heat_fn;
     float heat_lo = 0, heat_hi = 1;
+    // Optional key-bit dependency per instruction, parallel to instructions
+    // (any other size counts as none): 0 none, 1 a value, 2 an address,
+    // 3 the control flow changes when a key bit is flipped. Drawn as an
+    // underline on the instruction row, in instructionDepColour().
+    std::vector<uint8_t> dep;
+    // Optional, parallel to instructions (any other size counts as none): the
+    // code location of each instruction (the same key for the same pc, or
+    // file:line, in every iteration; see rankKey in modules/timeline) and the
+    // ladder iteration it ran in (-1: none). iteration_bit[k] is the scalar
+    // bit iteration k works on (empty when unknown). The Points of Interest
+    // panel folds its points by them, per iteration.
+    std::vector<uint64_t> site;
+    std::vector<int16_t>  iteration;
+    std::vector<int>      iteration_bit;
+    // Optional: an instruction's code location as text ("file.S:118 ldr r3,
+    // [r1, #4]", or its address), for lists of sites; empty = use label.
+    std::function<QString(const Span&)> site_label;
     std::vector<double> anchors;        // pinned positions, drawn as markers
     // A value shows a little after the instruction that produces it: a curve
     // value at sample x belongs to the instruction at x - value_lag (samples).
@@ -138,6 +155,12 @@ struct InstructionTrack {
     std::function<QString(const Span&, bool function)> label;
     std::function<QString(const Span&, bool function)> tooltip;
 };
+// The underline colour of a key-bit dependency (InstructionTrack::dep).
+QColor instructionDepColour(uint8_t dep);
+// Whether the track's site / iteration run parallel to its instructions (a
+// list of another size counts as none, as for dep).
+bool instructionTrackHasSites(const InstructionTrack& t);
+bool instructionTrackHasIterations(const InstructionTrack& t);
 
 // ---------------------------------------------------------------------------
 // PlotWidget
@@ -268,23 +291,39 @@ public:
     std::shared_ptr<const std::vector<float>> memTrace(int idx) const {
         return idx >= 0 && idx < traceCount() ? traces_[static_cast<size_t>(idx)].mem_data : nullptr;
     }
+    // The trace that stands for this plot's result (what the instruction
+    // timeline scores and colours). 0 unless the tab says otherwise, e.g. the
+    // live t-test draws faded earlier snapshots first and the current curve
+    // last. Out-of-range values fall back to 0; clearTraces() resets it.
+    void setPrimaryTrace(int idx) { primary_trace_ = idx; }
+    int  primaryTrace() const {
+        return primary_trace_ >= 0 && primary_trace_ < traceCount() ? primary_trace_ : 0;
+    }
     double  axisSecondsPerSample() const { return meta_dt_; }
     int64_t axisRawOffset() const { return meta_raw_offset_; }
     // Whether setAxisMeta() was called: index + axisRawOffset() is then the
     // raw sample. False on result tabs whose x axis isn't raw samples (a
     // resampling pipeline, joined patterns), where the offset is just 0.
     bool    axisPositionsKnown() const { return meta_known_; }
+    // The index no longer maps to raw samples (a resampled or cut curve):
+    // axisPositionsKnown() turns false and the raw offset goes back to 0.
+    // The seconds per sample and the value scale are kept.
+    void    clearAxisPositions();
 
     // setViewRange() for a jump the user asked for (a click on a table row,
     // a function span), with an undo snapshot first, like a zoom gesture.
     void    jumpToRange(int64_t start, int64_t end);
 
     // The instruction strip (nullptr removes it) and a highlighted range
-    // across the plot (start >= end: none), in plot sample units.
+    // across the plot (start >= end: none), in plot sample units. The range
+    // is on the curve, so it holds the values of an instruction (its span
+    // shifted by value_lag); the strip outlines the instructions at
+    // range - value_lag, the ones those values belong to.
     void    setInstructionTrack(std::shared_ptr<const InstructionTrack> track);
     const std::shared_ptr<const InstructionTrack>& instructionTrack() const { return track_; }
     void    setHighlightBand(double start, double end);
     double  highlightStart() const { return highlight_start_; }
+    double  highlightEnd() const { return highlight_end_; }
     bool    hasHighlight() const { return highlight_end_ > highlight_start_; }
     // The span (instruction, or with `function` the call) a curve value at
     // plot sample x belongs to: the one at x - value_lag. nullptr without a
@@ -330,6 +369,9 @@ signals:
     // Left/Right (delta -1/+1) on the plot while a span is highlighted: step
     // to the neighbouring instruction, or with Shift (function) the call.
     void instructionStep(int delta, bool function);
+    // Alt+Left/Right (delta -1/+1) on the plot while the strip is shown: the
+    // same code in the previous or next iteration.
+    void instructionSibling(int delta);
     // A curve was added, replaced or removed, or the axis meta changed: what
     // reads memTrace() or the axis (the instruction ranking) should look again.
     void dataChanged();
@@ -439,6 +481,7 @@ private:
     double  meta_dt_ = 0.0, meta_y_scale_ = 0.0;
     int64_t meta_raw_offset_ = 0;
     bool    meta_known_ = false;
+    int     primary_trace_ = 0;   // see setPrimaryTrace()
     QString meta_y_unit_;
 
     // Pending cut selection (CropSelect mode: drag sets this, Enter confirms it)

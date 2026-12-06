@@ -230,6 +230,9 @@ void applyLiveTTestSnapshot(Workspace& ws, LiveTTestView& v,
         }
         pw->addTrace(cur, themeTraceColor(0),
                      QString("after %1 traces").arg(l.toString(static_cast<qlonglong>(s.done))));
+        // The current curve is drawn last, over the overlays: it's the one the
+        // instruction timeline should score.
+        pw->setPrimaryTrace(pw->traceCount() - 1);
         if (!v.curve_started) pw->resetView();
         else                  pw->restoreViewState(vs);
         pw->setTitle(QString("Welch t after %1 of %2 traces")
@@ -739,7 +742,17 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
             .arg(current_ptr->size()).arg(n_full_tt));
     };
     auto skip_tt = std::make_shared<bool>(false);
+    // Where the untrimmed curve starts in raw samples, taken before the first
+    // trim or cut (the tab's axis is set after this toolbar is built). A trim
+    // keeps positions known (start + excluded samples); a cut loses them.
+    struct AxisBase { bool taken = false, known = false; double dt = 0.0; int64_t off = 0; };
+    auto axis_base = std::make_shared<AxisBase>();
+    auto take_axis_base = [=]() {
+        if (axis_base->taken) return;
+        *axis_base = {true, pw->axisPositionsKnown(), pw->axisSecondsPerSample(), pw->axisRawOffset()};
+    };
     auto do_trim_tt = [=]() {
+        take_axis_base();
         int ts = sp_excl_start->value(), te = sp_excl_end->value();
         int64_t s = ts, e = std::max<int64_t>(ts + 1, n_full_tt - te);
         *current_ptr = std::vector<float>(tstat_ptr->begin() + s, tstat_ptr->begin() + e);
@@ -748,6 +761,7 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
         *current_df = std::vector<double>(df_orig->begin() + ds, df_orig->begin() + de);
         *skip_tt = true; pw->clearCropRanges(); *skip_tt = false;
         pw->replaceMemTrace(0, current_ptr);
+        if (axis_base->known) pw->setAxisMeta(axis_base->dt, axis_base->off + s);
         pw->setPatternBands({});   // positions moved; pattern labels no longer line up
         upd_lbl_tt();
     };
@@ -755,6 +769,7 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
         if (*skip_tt) return;
         const auto& cr = pw->cropRanges();
         if (cr.empty()) return;
+        take_axis_base();
         std::vector<std::pair<int64_t,int64_t>> cuts(cr.begin(), cr.end());
         std::sort(cuts.begin(), cuts.end(),
                   [](const auto& a, const auto& b){ return a.first > b.first; });
@@ -807,7 +822,7 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
 
 // The window of a t-test on every bit of a label: heatmap, table, saving.
 void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QString& label,
-                                   int64_t col0, const QString& fname) {
+                                   int64_t col0, const QString& fname, bool raw_positions, double dt) {
     Workspace* const wsp = &ws;
     QWidget* const win = ws.window();
     const int32_t M = r->n_bits, NS = r->n_samples;
@@ -907,7 +922,7 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
         : QString("byte, bit, peak_t, peak_sample, n_over, n0, n1 per bit, and first_sample."));
     auto* btn_csv = new QPushButton("Save table (.csv)…");
 
-    auto showCurve = [wsp, win, r, tbl, rowName, col0, NS]() {
+    auto showCurve = [wsp, win, r, tbl, rowName, col0, NS, raw_positions, dt]() {
         if (!r->hasCurves() || tbl->currentRow() < 0) return;
         const int32_t k = tbl->item(tbl->currentRow(), 0)->data(Qt::UserRole).toInt();
         const size_t i = static_cast<size_t>(k);
@@ -921,6 +936,7 @@ void showBitScanResult(Workspace& ws, std::shared_ptr<BitScanResult> r, const QS
         pw->setAxisLabels("Sample Index", "t-value");
         pw->setThresholds(true, 4.5, -4.5);
         pw->setXScale(1.0, static_cast<double>(col0));
+        if (raw_positions) pw->setAxisMeta(dt, col0);   // the timeline places its strip from it
     };
     QObject::connect(btn_curve, &QPushButton::clicked, dlg, showCurve);
     QObject::connect(tbl, &QTableWidget::cellDoubleClicked, dlg, showCurve);

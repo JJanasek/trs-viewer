@@ -1848,11 +1848,7 @@ void MainWindow::showTraceSet(std::shared_ptr<TrsFile> f, const QString& display
 
     rebuildTransformList();
     plotWidget()->setTransforms(activeDs().pipeline);
-    {
-        const TrsHeader& fh = activeDs().file->header();
-        plotWidget()->setAxisMeta(fileSampleInterval(fh), 0, fileValueScale(fh),
-                                  QString::fromStdString(fh.label_y));
-    }
+    syncMainAxisMeta(activeDs());
 
     int n = activeDs().file->header().num_traces;
     spin_first_->setMaximum(std::max(0, n - 1));
@@ -2037,6 +2033,7 @@ void MainWindow::onApplyTraces() {
     // Mark plot as file-backed so drag-align updates alignment state.
     activeDs().plot_first_trace  = first;
     activeDs().plot_file_backed  = true;
+    syncMainAxisMeta(activeDs());   // back from a baked preview: index = raw sample again
 
     // Re-apply previously computed shifts to the freshly (re)loaded traces
     // so the preview still shows them aligned, same as after undo/redo.
@@ -2182,7 +2179,19 @@ void MainWindow::rebakeAlignedView() {
     saved_view.sticky_ymin =  std::numeric_limits<float>::infinity();
     saved_view.sticky_ymax = -std::numeric_limits<float>::infinity();
     plotWidget()->restoreViewState(saved_view);
+    syncMainAxisMeta(ds, out_start);
     preparePlot("Applying the pipeline…");
+}
+
+void MainWindow::syncMainAxisMeta(Dataset& ds, int64_t baked_first_sample) {
+    if (!ds.plot_widget || !ds.file) return;
+    const TrsHeader& fh = ds.file->header();
+    if (!ds.plot_file_backed && !keepsSamplePositions(ds.pipeline)) {
+        ds.plot_widget->clearAxisPositions();
+        return;
+    }
+    ds.plot_widget->setAxisMeta(fileSampleInterval(fh), ds.plot_file_backed ? 0 : baked_first_sample,
+                                fileValueScale(fh), QString::fromStdString(fh.label_y));
 }
 
 // Appends a finished transform to the active dataset's pipeline and brings
@@ -3007,6 +3016,7 @@ bool MainWindow::computeAndStoreAlignment(const std::vector<int32_t>& shifts, in
     ds.align_tile_size = tile_size;
     ds.align_baked_tile = tile_idx;
     ds.plot_file_backed = false;
+    syncMainAxisMeta(ds, resolved.first_sample);   // the preview starts at the window, not at 0
 
     // The preview already contains the processed samples.
     plotWidget()->setTransforms({});

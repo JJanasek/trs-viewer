@@ -9,6 +9,7 @@
 #include "align.h"
 #include "analysis_registry.h"
 #include "figure_dialog.h"
+#include "file_format.h"
 #include "gui_common.h"
 #include "plot_widget.h"
 #include "theme.h"
@@ -28,6 +29,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QTableWidget>
 #include <QThreadPool>
 #include <QTimer>
@@ -109,6 +111,8 @@ private:
     void recompute();
     void showScored(Scored s, ta::PoiMethod m, int sel);
     void fillTable();
+    // The "code locations" list (the strip has sites); returns the raw sample's column.
+    int fillSites();
     void savePoints();
     void saveStats();
     int64_t rawOf(int32_t at) const { return r_->keeps_positions ? r_->first_sample + at : at; }
@@ -154,7 +158,7 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     mem_.bind(sp_dist_, "min_dist");
     mem_.bind(sp_min_, "min_count");
     cb_group_ = new QComboBox;
-    cb_group_->addItems({"points", "instructions"});
+    cb_group_->addItems({"points", "instructions", "code locations"});
     mem_.bind(cb_group_, "group");
     mem_.restore();
     auto* row2 = new QHBoxLayout;
@@ -214,10 +218,13 @@ PoiPanel::PoiPanel(Workspace& ws, std::shared_ptr<PoiResult> r, PlotWidget* plot
     });
     poll->start();
 
-    connect(tbl_, &QTableWidget::cellClicked, this, [this](int row, int) {
-        const QTableWidgetItem* it = tbl_->item(row, 0);
+    connect(tbl_, &QTableWidget::cellClicked, this, [this](int row, int col) {
+        // A cell with a point of its own (an iteration's, in code locations)
+        // goes there; any other goes to the row's (best) point, in column 0.
+        const QTableWidgetItem* it = tbl_->item(row, col);
+        if (!it || !it->data(Qt::UserRole).isValid()) it = tbl_->item(row, 0);
         if (!plot_ || !it) return;
-        const int64_t at = it->data(Qt::UserRole).toLongLong();   // the row's (best) point, in plot samples
+        const int64_t at = it->data(Qt::UserRole).toLongLong();   // in plot samples
         const int64_t v0 = plot_->viewStart(), v1 = plot_->viewEnd();
         if (!(at > v0 && at < v1 && v1 - v0 <= 20000)) {
             const int64_t half = std::clamp<int64_t>((v1 - v0) / 2, 50, 2000);
@@ -297,11 +304,21 @@ void PoiPanel::showScored(Scored s, ta::PoiMethod m, int sel) {
 void PoiPanel::fillTable() {
     seen_track_ = plot_ ? plot_->instructionTrack() : nullptr;
     const bool instr = positionsMatch() && seen_track_;
+    // Code locations also need each instruction's site from the strip (a
+    // strip of another size than its instructions counts as none).
+    const bool sites = instr && instructionTrackHasSites(*seen_track_);
     cb_group_->setEnabled(instr);
-    cb_group_->setToolTip(instr ? "instructions: one row per instruction of the strip, with the points in it "
-                                  "(neighbouring samples, the bits of a byte)."
-                                : "Listing by instruction needs the instruction strip on this plot, with the "
-                                  "trace's raw samples (no resampling pipeline).");
+    if (auto* m = qobject_cast<QStandardItemModel*>(cb_group_->model()))
+        if (QStandardItem* item = m->item(2)) item->setEnabled(sites);
+    cb_group_->setToolTip(instr ? "points: every chosen point on its own.\n"
+                                  "instructions: one row per executed instruction of the strip, with the points "
+                                  "in it (neighbouring samples, the bits of a byte).\n"
+                                  "code locations: one row per address (or source line, when the Instruction "
+                                  "Timeline ranks by line) across all iterations, with a column per iteration and "
+                                  "whether each bit variable leaks in the iteration working on that bit."
+                                : "Listing by instruction or code location needs the instruction strip on this "
+                                  "plot, with the trace's raw samples (no resampling pipeline).");
+    const bool by_site = sites && cb_group_->currentIndex() == 2;
     const bool by_instr = instr && cb_group_->currentIndex() == 1;
     tbl_->clearContents();
     auto number = [](auto v) {
@@ -317,10 +334,19 @@ void PoiPanel::fillTable() {
     };
     auto var = [this](size_t v) { return QString::fromStdString(r_->vars[v].name); };
 
-    if (by_instr) {
-        tbl_->setColumnCount(7);
-        tbl_->setHorizontalHeaderLabels({"instruction", "function", "best score", "best variable", "points",
-                                         "variables", "raw sample"});
+    int raw_col = by_instr ? 6 : 1;
+    if (by_site) {
+        raw_col = fillSites();
+    } else if (by_instr) {
+        // With a timeline that says which instructions depend on a key bit
+        // (the strip's dep), a column for it: a strong point on an instruction
+        // with no dependency is suspect (lag, alignment), as in the ranking.
+        const bool dep = seen_track_->dep.size() == seen_track_->instructions.size() && !seen_track_->dep.empty();
+        QStringList hdr{"instruction", "function", "best score", "best variable", "points", "variables",
+                        "raw sample"};
+        if (dep) hdr << "key dep";
+        tbl_->setColumnCount(static_cast<int>(hdr.size()));
+        tbl_->setHorizontalHeaderLabels(hdr);
         std::vector<std::pair<double, double>> spans;
         spans.reserve(seen_track_->instructions.size());
         // Where each instruction's values show: its span, value_lag later (as instructionSpanAt).
@@ -343,6 +369,11 @@ void PoiPanel::fillTable() {
             tbl_->setItem(i, 4, number(g.count));
             tbl_->setItem(i, 5, new QTableWidgetItem(names.join(", ")));
             tbl_->setItem(i, 6, number(static_cast<qlonglong>(rawOf(p.at))));
+            if (dep) {
+                static const char* kDep[] = {"–", "value", "addr", "control"};
+                const uint8_t d = g.span >= 0 ? seen_track_->dep[static_cast<size_t>(g.span)] : 0;
+                tbl_->setItem(i, 7, new QTableWidgetItem(g.span < 0 ? QString() : QString(kDep[std::min<int>(d, 3)])));
+            }
         }
     } else {
         tbl_->setColumnCount(6);
@@ -361,7 +392,11 @@ void PoiPanel::fillTable() {
             tbl_->setItem(i, 5, new QTableWidgetItem(fn));
         }
     }
-    const int raw_col = by_instr ? 6 : 1;
+    if (by_instr && tbl_->columnCount() > 7)
+        tbl_->horizontalHeaderItem(7)->setToolTip(
+            "What flipping a key bit changed in the instruction, from the timeline's dep column: a value, an "
+            "address, or the control flow. – = nothing, or not compared (it ran outside the flipped bits' "
+            "iterations; the Instruction Timeline's ranking tells the two apart).");
     tbl_->horizontalHeaderItem(raw_col)->setToolTip("The sample in the trace file (the plot's x axis counts from "
                                                     "the start of the computed window).");
     if (!instr)
@@ -370,7 +405,108 @@ void PoiPanel::fillTable() {
                 "Only with the instruction strip on this plot, when this result's samples are the trace's raw "
                 "samples (no resampling pipeline).");
     tbl_->resizeColumnsToContents();
-    tbl_->horizontalHeader()->setSectionResizeMode(by_instr ? 0 : 4, QHeaderView::Stretch);
+    tbl_->horizontalHeader()->setSectionResizeMode(by_instr || by_site ? 0 : 4, QHeaderView::Stretch);
+}
+
+int PoiPanel::fillSites() {
+    const InstructionTrack& t = *seen_track_;
+    const size_t ni = t.instructions.size();
+    std::vector<std::pair<double, double>> spans;
+    spans.reserve(ni);
+    const double lag = t.value_lag;   // as in the instructions list
+    for (const auto& sp : t.instructions) spans.emplace_back(sp.start + lag, sp.end + lag);
+    int n_iter = 0;
+    if (instructionTrackHasIterations(t))
+        for (const int16_t k : t.iteration) n_iter = std::max(n_iter, k + 1);
+    // Per-iteration values for up to 1024 iterations (as the ranking): an
+    // array of each per group. Columns for 8 at most.
+    n_iter = std::min(n_iter, 1024);
+    const bool iter_cols = n_iter >= 1 && n_iter <= 8;
+    const std::vector<int> var_bit = variableBits(*r_);
+    const auto groups = groupPointsBySite(points_, spans, t.site, t.iteration, n_iter, var_bit, t.iteration_bit);
+    auto bitOf = [&t](int k) { return k >= 0 && static_cast<size_t>(k) < t.iteration_bit.size() ? t.iteration_bit[static_cast<size_t>(k)] : -1; };
+    auto var = [this](size_t v) { return QString::fromStdString(r_->vars[v].name); };
+    auto score = [](float v) { return QString::number(static_cast<double>(v), 'g', 4); };
+
+    QStringList hdr{"code location", "function", "best score", "best variable", "variables"};
+    const int first_iter = static_cast<int>(hdr.size());
+    if (iter_cols)
+        for (int k = 0; k < n_iter; k++) hdr << (bitOf(k) >= 0 ? QString("bit %1").arg(bitOf(k)) : QString("#%1").arg(k));
+    const int own_col = static_cast<int>(hdr.size());
+    hdr << "own/other" << "raw sample";
+    tbl_->setColumnCount(static_cast<int>(hdr.size()));
+    tbl_->setHorizontalHeaderLabels(hdr);
+    tbl_->horizontalHeaderItem(0)->setToolTip("The instruction (file:line and instruction when the timeline has "
+                                              "lines), the same in every iteration.");
+    if (iter_cols)
+        for (int k = 0; k < n_iter; k++)
+            tbl_->horizontalHeaderItem(first_iter + k)->setToolTip(
+                "The best point at this code location in this iteration, and its variable; bold when the "
+                "variable is this iteration's own bit. Click to go there.");
+    tbl_->horizontalHeaderItem(own_col)->setToolTip(
+        "Points of a bit variable in the iteration working on that bit (own) / in an iteration working on "
+        "another bit (other). A bit variable that leaks only in other iterations shows state carried over from "
+        "an earlier iteration, or a misaligned timeline. Needs \"x.bN\" variables and a timeline that says "
+        "which bits it ran.");
+
+    const QColor amber(255, 176, 0, 90);
+    const QString kElsewhere = "Peaks outside its own iteration: state carried over or misaligned.";
+    const int n = static_cast<int>(std::min<size_t>(groups.size(), kMaxRows));
+    tbl_->setRowCount(n);
+    for (int i = 0; i < n; i++) {
+        const SiteGroup& g = groups[static_cast<size_t>(i)];
+        const PoiPoint& p = points_[g.best];
+        QString where = "(no instruction)";
+        QString fn;
+        if (g.best_span >= 0) {
+            const auto& sp = t.instructions[static_cast<size_t>(g.best_span)];
+            where = t.site_label ? t.site_label(sp) : t.label ? t.label(sp, false) : QString();
+            fn = instructionAt(plot_, p.at + 0.5).second;
+        }
+        QStringList names;
+        for (size_t k = 0; k < g.vars.size() && k < 6; k++) names << var(g.vars[k]) + " " + score(g.var_best[k]);
+        if (g.vars.size() > 6) names << "…";
+        auto* c0 = new QTableWidgetItem(where);
+        c0->setData(Qt::UserRole, static_cast<qlonglong>(p.at));
+        tbl_->setItem(i, 0, c0);
+        tbl_->setItem(i, 1, new QTableWidgetItem(fn));
+        auto* sc = new QTableWidgetItem;
+        sc->setData(Qt::DisplayRole, static_cast<double>(p.score));
+        tbl_->setItem(i, 2, sc);
+        tbl_->setItem(i, 3, new QTableWidgetItem(var(p.var)));
+        tbl_->setItem(i, 4, new QTableWidgetItem(names.join(", ")));
+        if (iter_cols) {
+            for (int k = 0; k < n_iter; k++) {
+                const size_t b = g.per_iter_best[static_cast<size_t>(k)];
+                auto* it = new QTableWidgetItem;
+                if (b != SiteGroup::kNone) {
+                    const PoiPoint& q = points_[b];
+                    it->setText(score(q.score) + " " + var(q.var));
+                    // Its own point: a click goes to this iteration's run.
+                    it->setData(Qt::UserRole, static_cast<qlonglong>(q.at));
+                    const int vb = q.var < var_bit.size() ? var_bit[q.var] : -1;
+                    if (vb >= 0 && vb == bitOf(k)) {
+                        QFont f = it->font();
+                        f.setBold(true);
+                        it->setFont(f);
+                    }
+                }
+                tbl_->setItem(i, first_iter + k, it);
+            }
+        }
+        auto* own = new QTableWidgetItem(g.own_hits + g.other_hits > 0
+                                             ? QString("%1/%2").arg(g.own_hits).arg(g.other_hits) : QString());
+        tbl_->setItem(i, own_col, own);
+        auto* raw = new QTableWidgetItem;
+        raw->setData(Qt::DisplayRole, static_cast<qlonglong>(rawOf(p.at)));
+        tbl_->setItem(i, own_col + 1, raw);
+        if (g.peaksElsewhere())
+            for (QTableWidgetItem* it : {c0, own}) {
+                it->setBackground(amber);
+                it->setToolTip(kElsewhere);
+            }
+    }
+    return own_col + 1;
 }
 
 void PoiPanel::savePoints() {
@@ -500,7 +636,7 @@ void runPoiAnalysis(Workspace& ws) {
     // Start from what the plot shows, when it is a part of the trace.
     PlotWidget* tab_plot = ws.activePlot();
     auto* btn_view = new QPushButton("Use the visible samples");
-    btn_view->setEnabled(keepsSamplePositions(src.pipeline));
+    btn_view->setEnabled(keepsSamplePositions(src.pipeline) && tab_plot && tab_plot->axisPositionsKnown());
     btn_view->setToolTip("The sample range the plot shows now: statistics of a whole long trace are large.");
     fl->addRow("", btn_view);
     QObject::connect(btn_view, &QPushButton::clicked, &cfg, [=] {
@@ -547,12 +683,21 @@ void runPoiAnalysis(Workspace& ws) {
         }
     }
     std::string err;
-    const int64_t need = poiStatsBytes(run, err);
+    // From the tab's header: reopening the file just to size the statistics
+    // would read a .npz or .csv whole on the GUI thread.
+    const int64_t need = poiStatsBytes(run, h, err);
     if (need < 0) {
         QMessageBox::warning(win, "Points of Interest", QString::fromStdString(err));
         return;
     }
-    if (!confirmMemory(win, need + kMemBudget, "The class statistics",
+    // The job reopens the file: a format read whole (an .npz, a .trslist of
+    // them) holds a second copy of it while the tab keeps its own.
+    int64_t reopen = 0;
+    for (const auto& p : run.paths)
+        if (const FileFormatInfo* fmt = FileFormatRegistry::instance().forPath(QString::fromStdString(p));
+            fmt && fmt->open_memory)
+            reopen += fmt->open_memory(QString::fromStdString(p));
+    if (!confirmMemory(win, need + reopen + kMemBudget, "The class statistics",
                        "Fewer variables (one byte's bits instead of the whole label), or a narrower "
                        "sample range (Use the visible samples) need less."))
         return;

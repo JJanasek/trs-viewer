@@ -57,7 +57,11 @@ struct CpaRun {
     int32_t outside_alignment = 0;     // traces left out: not covered by the alignment
 };
 
-void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t col0);
+// col0: the raw sample of column 0. raw_positions: whether the columns are raw
+// samples (the pipeline keeps positions), so the curve tab's axis is set from
+// col0 and dt (seconds per raw sample).
+void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t col0,
+                   bool raw_positions = false, double dt = 0.0);
 
 // Leakage models CPA can start from for a file's byte-array labels.
 struct LabelModel { QString name; int32_t M; QString code; };
@@ -109,7 +113,9 @@ void runCpa(Workspace& ws, const CpaRun& run) {
     const int32_t n_hypotheses     = run.M;
     // Result columns are raw samples from First sample on, if the pipeline
     // keeps sample positions; otherwise pipeline output indices.
-    const int64_t col0 = keepsSamplePositions(run.pipeline) ? run.s_first : 0;
+    const bool raw_positions = keepsSamplePositions(run.pipeline);
+    const int64_t col0 = raw_positions ? run.s_first : 0;
+    const double dt = fileSampleInterval(run.file->header());
     if (run.outside_alignment > 0)
         wsp->showStatus(QString("CPA: %1 traces outside the alignment are left out.")
                                      .arg(run.outside_alignment), 10000);
@@ -212,16 +218,17 @@ void runCpa(Workspace& ws, const CpaRun& run) {
                                 ctx.progressFn(),
                                 out->err);
         },
-        [wsp, win, out, col0](bool ok) {
+        [wsp, win, out, col0, raw_positions, dt](bool ok) {
             if (jobFailed(ok, win, "CPA failed", out->err)) return;
-            showCpaResult(*wsp, std::make_shared<CpaResult>(std::move(out->result)), col0);
+            showCpaResult(*wsp, std::make_shared<CpaResult>(std::move(out->result)), col0, raw_positions, dt);
         });
 }
 
 // The CPA result window: every guess ranked by its peak |r|, and the curves
 // kept — as a guess × sample heatmap when there are all of them, as curves
 // when only the strongest are.
-void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t col0) {
+void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t col0,
+                   bool raw_positions, double dt) {
     Workspace* const wsp = &ws;      // by value into the lambdas
     QWidget* const win = ws.window();
 
@@ -280,6 +287,7 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
         }
         pw->setAxisLabels("Sample", "Correlation r");
         pw->setXScale(1.0, static_cast<double>(col0));
+        if (raw_positions) pw->setAxisMeta(dt, col0);   // the timeline places its strip from it
         pw->resetView();
         lbl_hover->setText(QString("The %1 strongest of %2 guesses (all %2 would need too much memory "
                                    "at %3 samples); the table ranks every guess.")
@@ -363,7 +371,7 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
 
     // Show correlation traces for each hypothesis
     // ... as curves in a result tab of their own, for the plot tools.
-    QObject::connect(btn_show_key, &QPushButton::clicked, dlg, [wsp, result_ptr, n_rows, curve, col0]() {
+    QObject::connect(btn_show_key, &QPushButton::clicked, dlg, [wsp, result_ptr, n_rows, curve, col0, raw_positions, dt]() {
         auto label = [&](int32_t j) { return QString("h%1").arg(result_ptr->curve_hyp[static_cast<size_t>(j)]); };
         PlotWidget* pw = wsp->addResultTab(*curve(0), "CPA — correlation per guess", themeTraceColor(0), label(0));
         for (int32_t j = 1; j < n_rows; j++) {
@@ -373,6 +381,7 @@ void showCpaResult(Workspace& ws, std::shared_ptr<CpaResult> result_ptr, int64_t
         }
         pw->setAxisLabels("Sample", "Correlation r");
         pw->setXScale(1.0, static_cast<double>(col0));
+        if (raw_positions) pw->setAxisMeta(dt, col0);   // so the instruction strip and figures know where it sits
         pw->resetView();
     });
 

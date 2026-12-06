@@ -34,6 +34,9 @@ bool getArray(const NpzFile& f, const std::string& name, std::vector<int64_t>& o
 
 bool saveStats(const std::string& path, const ClassStats& st, const QJsonObject& meta, std::string& err);
 bool loadStats(const std::string& path, ClassStats& st, QJsonObject& meta, std::string& err);
+// The same from an archive already read (`path` only names it in messages),
+// so a caller that has to look at the meta first reads the file once.
+bool loadStats(const NpzFile& f, const std::string& path, ClassStats& st, std::string& err);
 
 // A trained model: templates for each variable (unfitted ones have no POIs)
 // and meta describing how to read traces for it.

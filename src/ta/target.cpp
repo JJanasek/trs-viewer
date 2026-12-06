@@ -402,4 +402,19 @@ bool buildVariables(const std::vector<std::string>& specs, const TrsFile& file,
     return true;
 }
 
+int64_t bitIndexOfName(const std::string& name, std::string* src) {
+    const auto dot = name.rfind(".b");
+    if (dot == std::string::npos) return -1;
+    // Digits only, at least one: strtoll would read "x.b" as bit 0 and take a sign or spaces.
+    const size_t from = dot + 2;
+    if (from >= name.size() || name.size() - from > 18) return -1;
+    int64_t i = 0;
+    for (size_t k = from; k < name.size(); k++) {
+        if (name[k] < '0' || name[k] > '9') return -1;
+        i = i * 10 + (name[k] - '0');
+    }
+    if (src) *src = name.substr(0, dot);
+    return i;
+}
+
 }  // namespace ta

@@ -232,7 +232,10 @@ void PlotWidget::replaceMemTrace(int idx, std::shared_ptr<std::vector<float>> da
     auto& te = traces_[static_cast<size_t>(idx)];
     if (!te.mem_data) return;
     // A curve of another length (trimmed, cropped) no longer starts where the axis meta says.
-    if (data && data->size() != te.mem_data->size()) meta_known_ = false;
+    if (data && data->size() != te.mem_data->size()) {
+        meta_known_ = false;
+        meta_raw_offset_ = 0;   // stale: figures would label the curve from the old start
+    }
     te.mem_data    = std::move(data);
     te.cache.valid = false;
     total_samples_ = 0;
@@ -440,6 +443,7 @@ void PlotWidget::addTrace(std::shared_ptr<std::vector<float>> data,
 
 void PlotWidget::clearTraces() {
     traces_.clear();
+    primary_trace_ = 0;
     total_samples_ = view_start_ = view_end_ = 0;
     meas_count_ = 0;
     sticky_ymin_ =  std::numeric_limits<float>::infinity();
@@ -616,6 +620,30 @@ const TrackSpan* spanAt(const std::vector<TrackSpan>& v, double s) {
     const TrackSpan& x = *(it - 1);
     return s < x.end ? &x : nullptr;
 }
+// Zoomed out, a pixel column [c0, c1) of a heat-coloured row shows its
+// hottest span (NaN counts as none), and hover and click pick that span too.
+// Past this many spans in view the row is not pooled: each column shows, and
+// picks, the span at its centre.
+constexpr size_t kMaxPooledSpans = 2'000'000;
+bool poolsHeat(const std::vector<TrackSpan>& list, const std::vector<float>& heat, size_t in_view, int width) {
+    return !list.empty() && heat.size() == list.size() && static_cast<int64_t>(in_view) > width &&
+           in_view <= kMaxPooledSpans;
+}
+// The hottest span in [c0, c1), and its heat in `hottest` (-inf if none in it
+// has one). The span at the column centre wins a tie, and is the pick when no
+// span has a heat. Null if the column holds no span.
+const TrackSpan* hottestIn(const std::vector<TrackSpan>& list, const std::vector<float>& heat, double c0,
+                           double c1, float& hottest) {
+    const auto [i0, i1] = spansIn(list, c0, c1);
+    hottest = -std::numeric_limits<float>::infinity();
+    if (i0 == i1) return nullptr;
+    const TrackSpan* best = nullptr;
+    for (size_t i = i0; i < i1; i++)
+        if (!std::isnan(heat[i]) && heat[i] > hottest) { hottest = heat[i]; best = &list[i]; }
+    const TrackSpan* mid = spanAt(list, (c0 + c1) / 2);
+    if (mid && (!best || heat[static_cast<size_t>(mid - list.data())] == hottest)) return mid;
+    return best ? best : &list[i0];
+}
 // Leakage colour: `cold` below lo (and for NaN), then amber -> red -> magenta
 // up to hi. No green in it, so it reads with red-green colour blindness.
 QColor heatColour(float h, float lo, float hi, const QColor& cold) {
@@ -646,8 +674,36 @@ const InstructionTrack::Span* PlotWidget::trackSpanAt(int x, int y, const QRect&
     if (!track_ || pr.width() <= 0) return nullptr;
     // With both rows, everything above the instruction row (the hit margin too) is the function row.
     function = track_->instructions.empty() || (!track_->functions.empty() && y < trackInsRect(pr).top());
-    const double s = view_start_ + (x - pr.left() + 0.5) * static_cast<double>(view_end_ - view_start_) / pr.width();
-    return spanAt(function ? track_->functions : track_->instructions, s);
+    const auto& list = function ? track_->functions : track_->instructions;
+    const auto& heat = function ? track_->heat_fn : track_->heat;
+    const double vs = static_cast<double>(view_start_), len = static_cast<double>(view_end_ - view_start_);
+    const auto [a, b] = spansIn(list, vs, static_cast<double>(view_end_));
+    const int col = x - pr.left();
+    if (col >= 0 && col < pr.width() && poolsHeat(list, heat, b - a, pr.width())) {
+        // The column as drawTrack draws it: its hottest span.
+        float hottest;
+        return hottestIn(list, heat, vs + col * len / pr.width(), vs + (col + 1) * len / pr.width(), hottest);
+    }
+    return spanAt(list, vs + (col + 0.5) * len / pr.width());
+}
+
+bool instructionTrackHasSites(const InstructionTrack& t) {
+    return !t.site.empty() && t.site.size() == t.instructions.size();
+}
+
+bool instructionTrackHasIterations(const InstructionTrack& t) {
+    return !t.iteration.empty() && t.iteration.size() == t.instructions.size();
+}
+
+QColor instructionDepColour(uint8_t dep) {
+    // Blue for a value, magenta for an address, orange for control flow: apart
+    // from each other and from the heat ramp's amber and red on most spans.
+    switch (dep) {
+    case 1: return QColor(0x64, 0x8F, 0xFF);
+    case 2: return QColor(0xDC, 0x26, 0x7F);
+    case 3: return QColor(0xFE, 0x61, 0x00);
+    default: return {};
+    }
 }
 
 void PlotWidget::drawTrack(QPainter& p, const QRect& pr) {
@@ -680,14 +736,13 @@ void PlotWidget::drawTrack(QPainter& p, const QRect& pr) {
             // More spans than pixels: one column per pixel. By kind, the span at
             // its centre; by heat, the hottest span in it, so a one-cycle leak
             // stays visible zoomed out (unless that means walking millions).
-            const bool pool = by_heat && b - a <= 2'000'000;
+            // trackSpanAt picks the same span per column.
+            const bool pool = poolsHeat(list, heat, b - a, pr.width());
             for (int x = 0; x < pr.width(); x++) {
                 const double c0 = vs + x * len / pr.width(), c1 = vs + (x + 1) * len / pr.width();
                 if (pool) {
-                    const auto [i0, i1] = spansIn(list, c0, c1);
-                    if (i0 == i1) continue;
-                    float m = -std::numeric_limits<float>::infinity();
-                    for (size_t i = i0; i < i1; i++) m = std::max(m, std::isnan(heat[i]) ? m : heat[i]);
+                    float m;
+                    if (!hottestIn(list, heat, c0, c1, m)) continue;
                     p.fillRect(r.left() + x, r.top(), 1, r.height(),
                                heatColour(m, track_->heat_lo, track_->heat_hi, cold));
                 } else if (const TrackSpan* sp = spanAt(list, (c0 + c1) / 2)) {
@@ -720,12 +775,41 @@ void PlotWidget::drawTrack(QPainter& p, const QRect& pr) {
     p.setClipRect(tr);
     if (!fr.isNull()) drawRow(track_->functions, track_->heat_fn, fr, true, both ? 7 : 8);
     if (!ir.isNull()) drawRow(track_->instructions, track_->heat, ir, false, 8);
+    // Key-bit dependency: a 2 px underline on the instruction row; zoomed out,
+    // each pixel column shows the strongest in it, so a dependent instruction
+    // is not lost among the rest (unless that means walking millions).
+    if (!ir.isNull() && !track_->dep.empty() && track_->dep.size() == track_->instructions.size()) {
+        const auto& list = track_->instructions;
+        const auto& dep = track_->dep;
+        const QRect ul(ir.left(), ir.bottom() - 1, ir.width(), 2);
+        const auto [a, b] = spansIn(list, vs, static_cast<double>(view_end_));
+        if (static_cast<int64_t>(b - a) > pr.width()) {
+            if (b - a <= 2'000'000)
+                for (int x = 0; x < pr.width(); x++) {
+                    const auto [i0, i1] = spansIn(list, vs + x * len / pr.width(), vs + (x + 1) * len / pr.width());
+                    uint8_t m = 0;
+                    for (size_t i = i0; i < i1; i++) m = std::max(m, dep[i]);
+                    if (m) p.fillRect(ul.left() + x, ul.top(), 1, ul.height(), instructionDepColour(m));
+                }
+        } else {
+            for (size_t i = a; i < b; i++) {
+                if (!dep[i]) continue;
+                const double x1 = std::max(toX(list[i].start), static_cast<double>(ul.left()));
+                const double x2 = std::min(toX(list[i].end), static_cast<double>(ul.right() + 1));
+                p.fillRect(QRectF(x1, ul.top(), std::max(1.0, x2 - x1 - (x2 - x1 > 3 ? 1.0 : 0.0)), ul.height()),
+                           instructionDepColour(dep[i]));
+            }
+        }
+    }
     // The highlighted range, outlined on its row; with both rows, its call too.
+    // The band is on the curve (lagged); on the strip it outlines the
+    // instructions its values belong to, value_lag earlier.
     const QRect hr = ir.isNull() ? fr : ir;
     if (highlight_end_ > highlight_start_) {
-        outline(hr, highlight_start_, highlight_end_, QPen(QColor(255, 255, 255), 2));
+        const double lag = track_->value_lag;
+        outline(hr, highlight_start_ - lag, highlight_end_ - lag, QPen(QColor(255, 255, 255), 2));
         if (both)
-            if (const TrackSpan* c = spanAt(track_->functions, highlight_start_))
+            if (const TrackSpan* c = spanAt(track_->functions, highlight_start_ - lag))
                 outline(fr, c->start, c->end, QPen(QColor(255, 255, 255), 1));
     }
     // The span under the pointer.
@@ -1379,11 +1463,15 @@ void PlotWidget::paintEvent(QPaintEvent*) {
     }
     // The strip span under the pointer, faintly: which part of the curve it
     // covers is hard to tell from the strip alone at ~85 samples a cycle.
-    if (hover_end_ > hover_start_ && (hover_start_ != highlight_start_ || hover_end_ != highlight_end_)) {
+    // Its values show value_lag later, so the band is shifted by that, as the
+    // highlight band is (which is already on the curve).
+    const double hover_lag = track_ ? track_->value_lag : 0;
+    if (hover_end_ > hover_start_ &&
+        (hover_start_ + hover_lag != highlight_start_ || hover_end_ + hover_lag != highlight_end_)) {
         const double len = static_cast<double>(view_end_ - view_start_);
         if (len > 0) {
-            int x1 = pr.left() + static_cast<int>((hover_start_ - view_start_) * pr.width() / len);
-            int x2 = pr.left() + static_cast<int>(std::ceil((hover_end_ - view_start_) * pr.width() / len));
+            int x1 = pr.left() + static_cast<int>((hover_start_ + hover_lag - view_start_) * pr.width() / len);
+            int x2 = pr.left() + static_cast<int>(std::ceil((hover_end_ + hover_lag - view_start_) * pr.width() / len));
             if (x2 >= pr.left() && x1 <= pr.right()) {
                 x1 = std::clamp(x1, pr.left(), pr.right());
                 x2 = std::clamp(std::max(x2, x1 + 1), pr.left(), pr.right());
@@ -1840,6 +1928,13 @@ void PlotWidget::keyPressEvent(QKeyEvent* ev) {
             return;
         }
     }
+    // Before the plain arrows below, which would take Alt+arrow as a step too.
+    if (track_ && (ev->modifiers() & Qt::AltModifier) &&
+        (ev->key() == Qt::Key_Left || ev->key() == Qt::Key_Right)) {
+        emit instructionSibling(ev->key() == Qt::Key_Right ? 1 : -1);
+        ev->accept();
+        return;
+    }
     // Walking along the strip from the highlighted span, so the neighbours
     // of a peak are a key press away rather than a pixel-exact click.
     if (track_ && highlight_end_ > highlight_start_ &&
@@ -1879,6 +1974,13 @@ void PlotWidget::setAxisMeta(double seconds_per_sample, int64_t raw_offset,
     meta_y_scale_ = y_scale;
     meta_y_unit_ = y_unit;
     meta_known_ = true;
+    emit dataChanged();
+}
+
+void PlotWidget::clearAxisPositions() {
+    if (!meta_known_ && meta_raw_offset_ == 0) return;
+    meta_known_ = false;
+    meta_raw_offset_ = 0;
     emit dataChanged();
 }
 
@@ -1994,12 +2096,14 @@ FigureData PlotWidget::figureData(int columns) {
             const auto [a, b] = spansIn(list, vs, ve);
             if (a == b || b - a > static_cast<size_t>(columns)) return;
             const bool by_heat = heat.size() == list.size();
+            const bool by_dep = !fn && track_->dep.size() == list.size();
             for (size_t i = a; i < b; i++) {
                 const TrackSpan& sp = list[i];
                 QColor c = sp.color < track_->palette.size() ? track_->palette[sp.color] : QColor(110, 110, 110);
                 if (by_heat) c = heatColour(heat[i], track_->heat_lo, track_->heat_hi, QColor(0xD8, 0xD8, 0xD8));
                 out.push_back({labelOf(std::max(sp.start, vs)), labelOf(std::min(sp.end, ve)),
-                               track_->label ? track_->label(sp, fn) : QString(), c});
+                               track_->label ? track_->label(sp, fn) : QString(), c,
+                               by_dep ? instructionDepColour(track_->dep[i]) : QColor()});
             }
         };
         rowOf(track_->functions, track_->heat_fn, true, d.track_fn);

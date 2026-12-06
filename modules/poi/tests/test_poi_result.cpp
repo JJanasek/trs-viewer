@@ -8,7 +8,10 @@
 #include "npy.h"
 #include "npz.h"
 #include "ta/config.h"
+#include "ta/dataset.h"
+#include "ta/io.h"
 #include "ta/run.h"
+#include "ta/target.h"
 
 #include <QDir>
 #include <QFile>
@@ -181,6 +184,38 @@ TEST(PoiResult, RefusesBadInput) {
     EXPECT_FALSE(computePoi(run, 1, 64 << 20, nullptr, r, err));
     EXPECT_NE(err.find("nope"), std::string::npos);
     EXPECT_FALSE(loadPoiFile(tmp.filePath("missing.npz").toStdString(), nullptr, r, err));
+
+    // A statistics file with a truncated array says what is wrong with it,
+    // instead of loading (and reading past the array when scored).
+    PoiResult good;
+    err.clear();
+    ASSERT_TRUE(computePoi(runOf(cap), 1, 64 << 20, nullptr, good, err)) << err;
+    const std::string stats = tmp.filePath("s.npz").toStdString();
+    ASSERT_TRUE(savePoiStats(stats, good, err)) << err;
+    ta::NpzFile f;
+    ASSERT_TRUE(ta::readNpz(stats, f, err)) << err;
+    const std::vector<double> sq{1.0, 2.0, 3.0};
+    f.entries["row_sumsq"] = buildNpy("<f8", {3}, sq.data(), sq.size() * sizeof(double));
+    ta::NpzEntries e;
+    for (auto& [n, b] : f.entries) e.push_back({n + ".npy", b});
+    ASSERT_TRUE(ta::writeNpz(stats, e, err)) << err;
+    PoiResult bad;
+    EXPECT_FALSE(loadPoiFile(stats, nullptr, bad, err));
+    EXPECT_NE(err.find("inconsistent"), std::string::npos) << err;
+
+    // One without 'n' (an older trs-cli's) names the missing entry and how
+    // to get a good file, not "its variables don't match its statistics".
+    ASSERT_TRUE(savePoiStats(stats, good, err)) << err;
+    ASSERT_TRUE(ta::readNpz(stats, f, err)) << err;
+    f.entries.erase("n");
+    e.clear();
+    for (auto& [n, b] : f.entries) e.push_back({n + ".npy", b});
+    ASSERT_TRUE(ta::writeNpz(stats, e, err)) << err;
+    err.clear();
+    EXPECT_FALSE(loadPoiFile(stats, nullptr, bad, err));
+    EXPECT_NE(err.find("missing entry 'n'"), std::string::npos) << err;
+    EXPECT_NE(err.find("save it again"), std::string::npos) << err;
+    EXPECT_EQ(err.find("don't match"), std::string::npos) << err;
 }
 
 // Aligned statistics: the GUI's per-trace shifts and the CLI's shifts file
@@ -268,6 +303,55 @@ TEST(PoiResult, WindowsSurviveSavingAndAConstantBitIsNotScored) {
     EXPECT_FALSE(r.score(0, ta::PoiMethod::SNR, 2, s, err));
 }
 
+// The memory estimate comes from the tab's header without reopening the
+// file, and must be what computePoi then allocates.
+TEST(PoiResult, StatsBytesFromTheHeaderMatchTheJob) {
+    QTemporaryDir tmp;
+    const QString cap = writeCapture(tmp);
+    TrsFile f;
+    std::string err;
+    ASSERT_TRUE(ta::openTraces({cap.toStdString()}, f, err)) << err;
+    const TrsHeader& h = f.header();
+
+    auto check = [&](const PoiRun& run) {
+        std::string e;
+        const int64_t need = poiStatsBytes(run, h, e);
+        ASSERT_GT(need, 0) << e;
+        PoiResult r;
+        ASSERT_TRUE(computePoi(run, 1, 64 << 20, nullptr, r, e)) << e;
+        EXPECT_EQ(need, ta::ClassStats::bytes(r.vars, r.L));
+    };
+    PoiRun run = runOf(cap);
+    check(run);
+    run.first_sample = 20;
+    run.raw_ns = 100;
+    check(run);
+    run.targets = {"key[1]:bits@+10:+60", "key[0]:byte@200:250"};   // the hull, 30:250
+    check(run);
+    run = runOf(cap);
+    run.pipeline = {std::make_shared<StrideResampleTransform>(4)};
+    check(run);
+
+    // Refused as the job would refuse them, before anything is read.
+    run = runOf(cap);
+    run.targets = {"key[1]:bits@250:310"};
+    EXPECT_LT(poiStatsBytes(run, h, err), 0);
+    EXPECT_NE(err.find("after the end"), std::string::npos) << err;
+    run.targets = {"key[1]:bits@+10:+60"};
+    run.pipeline = {std::make_shared<StrideResampleTransform>(4)};
+    EXPECT_LT(poiStatsBytes(run, h, err), 0);
+    EXPECT_NE(err.find("raw samples"), std::string::npos) << err;
+    run = runOf(cap);
+    run.require = "nope";
+    EXPECT_LT(poiStatsBytes(run, h, err), 0);
+    EXPECT_NE(err.find("nope"), std::string::npos) << err;
+    run = runOf(cap);
+    run.targets = {"nope:bits"};
+    EXPECT_LT(poiStatsBytes(run, h, err), 0);
+    run.targets.clear();
+    EXPECT_LT(poiStatsBytes(run, h, err), 0);
+}
+
 TEST(PoiGroups, ByInstruction) {
     // Spans [0,10) [10,20) [25,30); a point at 22 falls in the gap.
     const std::vector<std::pair<double, double>> spans{{0, 10}, {10, 20}, {25, 30}};
@@ -286,3 +370,87 @@ TEST(PoiGroups, ByInstruction) {
     EXPECT_EQ(groupPointsBySpan(pts, {}).size(), 1u);   // no strip: one group of everything
 }
 
+
+TEST(PoiGroups, ByCodeLocationAcrossIterations) {
+    // Two code locations A and B run in each of 3 iterations working on bits
+    // 5, 4 and 3: spans A B | A B | A B, 10 samples each.
+    const std::vector<std::pair<double, double>> spans{{0, 10}, {10, 20}, {20, 30}, {30, 40}, {40, 50}, {50, 60}};
+    const uint64_t A = 0x40000000'00000100ull, B = 0x40000000'00000104ull;
+    const std::vector<uint64_t> site{A, B, A, B, A, B};
+    const std::vector<int16_t> iteration{0, 0, 1, 1, 2, 2};
+    const std::vector<int> iteration_bit{5, 4, 3};
+    const std::vector<int> var_bit{5, 4};   // x.b5, x.b4
+    const std::vector<PoiPoint> pts{
+        {0, 2, 9.0f},    // x.b5 at A in iteration 0 (bit 5): its own
+        {1, 5, 6.0f},    // x.b4 at A in iteration 0: another bit's
+        {1, 33, 7.0f},   // x.b4 at B in iteration 1 (bit 4): its own
+        {0, 70, 1.0f},   // in no span
+    };
+    const auto g = groupPointsBySite(pts, spans, site, iteration, 3, var_bit, iteration_bit);
+    ASSERT_EQ(g.size(), 3u);
+    EXPECT_EQ(g[0].site, A);           // best first: 9
+    EXPECT_EQ(g[0].best, 0u);
+    EXPECT_EQ(g[0].best_span, 0);
+    EXPECT_EQ(g[0].count, 2);
+    EXPECT_EQ(g[0].vars, (std::vector<size_t>{0, 1}));
+    EXPECT_EQ(g[0].var_best, (std::vector<float>{9.0f, 6.0f}));
+    ASSERT_EQ(g[0].per_iter.size(), 3u);
+    EXPECT_FLOAT_EQ(g[0].per_iter[0], 9.0f);
+    EXPECT_TRUE(std::isnan(g[0].per_iter[1]));
+    EXPECT_TRUE(std::isnan(g[0].per_iter[2]));
+    EXPECT_EQ(g[0].per_iter_best[0], 0u);
+    EXPECT_EQ(g[0].per_iter_best[1], SiteGroup::kNone);
+    EXPECT_EQ(g[0].own_hits, 1);
+    EXPECT_EQ(g[0].other_hits, 1);
+    EXPECT_FALSE(g[0].peaksElsewhere());   // iteration 0's best is x.b5, its own
+    EXPECT_EQ(g[1].site, B);
+    EXPECT_EQ(g[1].best_span, 3);
+    EXPECT_FLOAT_EQ(g[1].per_iter[1], 7.0f);
+    EXPECT_EQ(g[1].own_hits, 1);
+    EXPECT_EQ(g[1].other_hits, 0);
+    EXPECT_EQ(g[2].site, kNoSite);
+    EXPECT_EQ(g[2].best_span, -1);
+    EXPECT_EQ(g[2].count, 1);
+
+    // x.b5 seen only in iteration 1 (bit 4): it leaks outside its own iteration.
+    const auto late = groupPointsBySite({{0, 25, 4.0f}}, spans, site, iteration, 3, var_bit, iteration_bit);
+    ASSERT_EQ(late.size(), 1u);
+    EXPECT_EQ(late[0].other_hits, 1);
+    EXPECT_TRUE(late[0].peaksElsewhere());
+    // Bits unknown: neither own nor other.
+    const auto unk = groupPointsBySite(pts, spans, site, iteration, 3, var_bit, {});
+    EXPECT_EQ(unk[0].own_hits + unk[0].other_hits, 0);
+    EXPECT_FALSE(unk[0].peaksElsewhere());
+
+    // Site and iteration of another size than the spans: each span its own
+    // location, no iterations; no crash.
+    const auto bad = groupPointsBySite(pts, spans, {A}, {0, 1}, 3, var_bit, iteration_bit);
+    ASSERT_EQ(bad.size(), 3u);   // spans 0 and 3, and no span
+    EXPECT_EQ(bad[0].site, 0u);
+    EXPECT_EQ(bad[1].site, 3u);
+    for (const SiteGroup& s : bad) {
+        EXPECT_EQ(s.own_hits + s.other_hits, 0);
+        for (const size_t b : s.per_iter_best) EXPECT_EQ(b, SiteGroup::kNone);
+    }
+    EXPECT_TRUE(groupPointsBySite({}, spans, site, iteration, 3, var_bit, iteration_bit).empty());
+    EXPECT_EQ(spanOf(spans, 9), 0);
+    EXPECT_EQ(spanOf(spans, 60), -1);
+}
+
+TEST(PoiGroups, BitIndexOfName) {
+    std::string src;
+    EXPECT_EQ(ta::bitIndexOfName("r_prep.b61", &src), 61);
+    EXPECT_EQ(src, "r_prep");
+    EXPECT_EQ(ta::bitIndexOfName("r_prep.b"), -1);
+    EXPECT_EQ(ta::bitIndexOfName("r_prep"), -1);
+    EXPECT_EQ(ta::bitIndexOfName("x.b12y"), -1);
+    EXPECT_EQ(ta::bitIndexOfName("x.b-3"), -1);
+    EXPECT_EQ(ta::bitIndexOfName("a.b2.b7"), 7);
+
+    PoiResult r;
+    r.vars.resize(3);
+    r.vars[0].name = "r_prep.b61";
+    r.vars[1].name = "itoh64[0]";
+    r.vars[2].name = "k.b0";
+    EXPECT_EQ(variableBits(r), (std::vector<int>{61, -1, 0}));
+}

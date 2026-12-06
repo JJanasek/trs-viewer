@@ -103,6 +103,12 @@ bool saveStats(const std::string& path, const ClassStats& st, const QJsonObject&
 bool loadStats(const std::string& path, ClassStats& st, QJsonObject& meta, std::string& err) {
     NpzFile f;
     if (!readNpz(path, f, err)) return false;
+    if (!loadStats(f, path, st, err)) return false;
+    meta = f.meta;
+    return true;
+}
+
+bool loadStats(const NpzFile& f, const std::string& path, ClassStats& st, std::string& err) {
     if (f.meta.value("format").toString() != "trs-ta-stats") { err = path + ": not a trs-cli statistics file"; return false; }
     ClassStats::Raw r;
     std::vector<int64_t> sh, i64;
@@ -112,17 +118,31 @@ bool loadStats(const std::string& path, ClassStats& st, QJsonObject& meta, std::
         out.assign(i64.begin(), i64.end());
         return true;
     };
-    auto dbl = [&](const char* name, std::vector<double>& out) { return getArray(f, name, out, sh, err); };
-    std::vector<int64_t> n;
+    auto dbl = [&](const char* name, std::vector<double>& out, std::vector<int64_t>* shape = nullptr) {
+        return getArray(f, name, out, shape ? *shape : sh, err);
+    };
+    std::vector<int64_t> n, sh_sum, sh_sumsq;
     if (!ints("n_classes", r.n_classes) || !ints("row_of", r.row_of) || !ints("counts", r.counts) || !ints("n", n)
-        || !dbl("shift", r.shift) || !dbl("sum", r.sum) || !dbl("sumsq", r.sumsq) || !dbl("row_sum", r.row_sum)
-        || !dbl("row_sumsq", r.row_sumsq)) {
-        err = path + ": " + err;
+        || !dbl("shift", r.shift) || !dbl("sum", r.sum) || !dbl("sumsq", r.sumsq)
+        || !dbl("row_sum", r.row_sum, &sh_sum) || !dbl("row_sumsq", r.row_sumsq, &sh_sumsq)) {
+        // Usually a file from an older trs-cli (before 'n' was saved) or a
+        // damaged one; either way a fresh save is the way out.
+        err = path + ": " + err + "; save it again with trs-cli ta poi --stats-out or trs-viewer's Save statistics.";
         return false;
     }
     r.n = n.empty() ? 0 : n[0];
     r.ns = static_cast<int64_t>(r.shift.size());
-    meta = f.meta;
+    // The flat sizes are checked in fromRaw; the 2-D arrays must also be laid
+    // out rows × samples, or a transposed array of the right size would load.
+    const int64_t rows = static_cast<int64_t>(r.counts.size());
+    for (const auto& [name, shape] : {std::pair<const char*, const std::vector<int64_t>&>{"row_sum", sh_sum},
+                                      {"row_sumsq", sh_sumsq}}) {
+        if (shape != std::vector<int64_t>{rows, r.ns}) {
+            err = path + ": The statistics file is inconsistent (" + name
+                + " shape); save it again with trs-cli ta poi --stats-out.";
+            return false;
+        }
+    }
     if (!ClassStats::fromRaw(std::move(r), st, err)) { err = path + ": " + err; return false; }
     return true;
 }

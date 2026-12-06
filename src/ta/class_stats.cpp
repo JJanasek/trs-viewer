@@ -157,13 +157,33 @@ ClassStats::Raw ClassStats::raw() const {
 }
 
 bool ClassStats::fromRaw(Raw r, ClassStats& out, std::string& err) {
-    int64_t rows = 0;
-    for (int32_t nc : r.n_classes) rows += rowsFor(nc);
-    if (static_cast<int64_t>(r.counts.size()) != rows || static_cast<int64_t>(r.row_sum.size()) != rows * r.ns
-        || static_cast<int64_t>(r.shift.size()) != r.ns || r.row_of.size() != r.n_classes.size()) {
-        err = "The statistics file is inconsistent.";
+    // The arrays come straight from a file (possibly truncated, hand-edited or
+    // written by another tool), and sums() indexes them without bounds checks,
+    // so every size and the row layout must be checked before anything is used.
+    auto bad = [&](const char* what) {
+        err = std::string("The statistics file is inconsistent (") + what
+            + "); save it again with trs-cli ta poi --stats-out.";
         return false;
+    };
+    if (r.ns < 0 || r.n < 0) return bad("n");
+    for (int32_t nc : r.n_classes)
+        if (nc < 2) return bad("n_classes");
+    if (r.row_of.size() != r.n_classes.size()) return bad("row_of");
+    // row_of is redundant with n_classes; it must match the layout the
+    // accumulator uses, or a variable would read another one's rows.
+    int64_t rows = 0;
+    for (size_t v = 0; v < r.n_classes.size(); v++) {
+        if (r.row_of[v] != rows) return bad("row_of");
+        rows += rowsFor(r.n_classes[v]);
     }
+    if (static_cast<int64_t>(r.counts.size()) != rows) return bad("counts");
+    for (int64_t c : r.counts)
+        if (c < 0 || c > r.n) return bad("counts");
+    if (static_cast<int64_t>(r.shift.size()) != r.ns) return bad("shift");
+    if (static_cast<int64_t>(r.sum.size()) != r.ns) return bad("sum");
+    if (static_cast<int64_t>(r.sumsq.size()) != r.ns) return bad("sumsq");
+    if (static_cast<int64_t>(r.row_sum.size()) != rows * r.ns) return bad("row_sum");
+    if (static_cast<int64_t>(r.row_sumsq.size()) != rows * r.ns) return bad("row_sumsq");
     out = ClassStats{};
     out.ns_ = r.ns;
     out.n_ = r.n;

@@ -14,6 +14,7 @@
 #include <QMouseEvent>
 
 #include <functional>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -162,6 +163,33 @@ TEST(InstructionTrack, HoverBandsThePlot) {
     EXPECT_EQ(pw->cursor().shape(), Qt::PointingHandCursor);
 }
 
+// A curve value at x belongs to the instruction at x - value_lag: hovering
+// an instruction bands the part of the curve that holds its values.
+TEST(InstructionTrack, HoverBandFollowsTheValueLag) {
+    auto pw = makePlot(10, 1000, [](InstructionTrack& t) { t.value_lag = 100; });
+    const QImage before = pw->grab().toImage();
+    moveTo(*pw, xOfSample(350), kInsRowY);   // instruction 3, samples 300-400
+    const QImage after = pw->grab().toImage();
+    EXPECT_EQ(before.pixel(xOfSample(350), 100), after.pixel(xOfSample(350), 100));
+    EXPECT_NE(before.pixel(xOfSample(450), 100), after.pixel(xOfSample(450), 100));
+}
+
+// The highlight band is on the curve; the strip outlines the instruction its
+// values belong to, value_lag earlier, as it would without a lag.
+TEST(InstructionTrack, HighlightOutlineFollowsTheValueLag) {
+    auto lagged = makePlot(10, 1000, [](InstructionTrack& t) { t.value_lag = 100; });
+    lagged->setHighlightBand(400, 500);
+    auto plain = makePlot(10);
+    plain->setHighlightBand(300, 400);
+    const QImage a = lagged->grab().toImage(), b = plain->grab().toImage();
+    for (int y : {kFnRowY, kInsRowY - 9, kInsRowY, kInsRowY + 9})
+        for (int x = kPlotLeft; x < kPlotLeft + kPlotWidth; x++)
+            ASSERT_EQ(a.pixel(x, y), b.pixel(x, y)) << "x " << x << " y " << y;
+    // Across the plot the band is where the values are.
+    EXPECT_NE(a.pixel(xOfSample(450), 100), b.pixel(xOfSample(450), 100));
+    EXPECT_NE(a.pixel(xOfSample(350), 100), b.pixel(xOfSample(350), 100));
+}
+
 TEST(InstructionTrack, LeaveClearsHover) {
     auto pw = makePlot(10);
     const QImage before = pw->grab().toImage();
@@ -205,6 +233,23 @@ TEST(InstructionTrack, ArrowKeysStepOnlyWithASelection) {
     EXPECT_EQ(pressKey(*pw, Qt::Key_Right).count, 0);
 }
 
+TEST(InstructionTrack, AltArrowsStepToTheSiblingIteration) {
+    auto pw = makePlot(10);
+    int delta = 0, count = 0;
+    QObject::connect(pw.get(), &PlotWidget::instructionSibling, [&](int d) { delta = d; count++; });
+    // Not a plain step: Alt+arrow goes to the same code in another iteration.
+    EXPECT_EQ(pressKey(*pw, Qt::Key_Right, Qt::AltModifier).count, 0);
+    EXPECT_EQ(count, 1);
+    EXPECT_EQ(delta, 1);
+    pw->setHighlightBand(300, 400);
+    EXPECT_EQ(pressKey(*pw, Qt::Key_Left, Qt::AltModifier).count, 0);
+    EXPECT_EQ(count, 2);
+    EXPECT_EQ(delta, -1);
+    pw->setInstructionTrack(nullptr);
+    pressKey(*pw, Qt::Key_Right, Qt::AltModifier);
+    EXPECT_EQ(count, 2);
+}
+
 TEST(InstructionTrack, HeatColoursInstructions) {
     auto pw = makePlot(10, 1000, [](InstructionTrack& t) {
         t.heat.assign(10, 0.0f);
@@ -236,6 +281,38 @@ TEST(InstructionTrack, HeatMaxPoolsWhenZoomedOut) {
     EXPECT_LT(c.blue(), 60);
 }
 
+// The pooled column shows instruction 1502's heat, so hover and click pick
+// 1502, not 1500 at the column centre. By kind they pick the centre.
+TEST(InstructionTrack, HeatPoolPicksTheHottestSpan) {
+    int hovered = -1;
+    auto heated = [&hovered](InstructionTrack& t) {
+        t.heat.assign(t.instructions.size(), 0.0f);
+        t.heat[1502] = 10;
+        t.heat_lo = 4.5f;
+        t.heat_hi = 10;
+        t.tooltip = [&hovered](const InstructionTrack::Span& s, bool) {
+            hovered = static_cast<int>(s.row);
+            return QString("i%1").arg(s.row);
+        };
+    };
+    auto pw = makePlot(3000, 1000, heated);
+    const Click k = clickAt(*pw, xOfSample(500), kInsRowY);
+    EXPECT_EQ(k.count, 1);
+    EXPECT_FALSE(k.function);
+    EXPECT_EQ(k.row, 1502);
+    moveTo(*pw, xOfSample(500), kInsRowY);
+    EXPECT_EQ(hovered, 1502);
+
+    // A column with no heat at all (NaN) picks the span at its centre.
+    auto nan = makePlot(3000, 1000, [](InstructionTrack& t) {
+        t.heat.assign(t.instructions.size(), std::numeric_limits<float>::quiet_NaN());
+    });
+    EXPECT_EQ(clickAt(*nan, xOfSample(500), kInsRowY).row, 1500);
+
+    auto kind = makePlot(3000);
+    EXPECT_EQ(clickAt(*kind, xOfSample(500), kInsRowY).row, 1500);
+}
+
 TEST(InstructionTrack, HeatOnFunctions) {
     auto pw = makePlot(1000, 1000, [](InstructionTrack& t) {
         t.heat_fn = {0, 10};
@@ -246,6 +323,37 @@ TEST(InstructionTrack, HeatOnFunctions) {
     EXPECT_TRUE(isHot(img.pixelColor(xOfSample(750), kFnRowY)));
     EXPECT_FALSE(isHot(img.pixelColor(xOfSample(250), kFnRowY)));
     EXPECT_LT(img.pixelColor(xOfSample(250), kFnRowY).saturation(), 60);
+}
+
+// Key-bit dependency: an underline along the bottom of the instruction row,
+// in the dependency's colour; a dep list of the wrong size is ignored.
+TEST(InstructionTrack, DepUnderlinesInstructions) {
+    constexpr int kUnderY = kStripTop + 13 + 20;   // the instruction row's last pixel row
+    auto plain = makePlot(10);
+    auto dep = makePlot(10, 1000, [](InstructionTrack& t) {
+        t.dep.assign(10, 0);
+        t.dep[3] = 1;   // value
+        t.dep[5] = 2;   // address
+    });
+    auto wrong = makePlot(10, 1000, [](InstructionTrack& t) { t.dep.assign(9, 2); });
+    const QImage a = plain->grab().toImage(), b = dep->grab().toImage(), c = wrong->grab().toImage();
+    EXPECT_EQ(b.pixelColor(xOfSample(350), kUnderY), instructionDepColour(1));
+    EXPECT_EQ(b.pixelColor(xOfSample(550), kUnderY), instructionDepColour(2));
+    // Elsewhere, and above the underline, the strip is as without.
+    EXPECT_EQ(b.pixel(xOfSample(150), kUnderY), a.pixel(xOfSample(150), kUnderY));
+    EXPECT_EQ(b.pixel(xOfSample(350), kInsRowY), a.pixel(xOfSample(350), kInsRowY));
+    for (int x = 0; x < kW; x++)
+        ASSERT_EQ(c.pixel(x, kUnderY), a.pixel(x, kUnderY)) << "x " << x;
+}
+
+TEST(InstructionTrack, DepShowsZoomedOut) {
+    constexpr int kUnderY = kStripTop + 13 + 20;
+    // 3000 instructions on 723 px; one dependent instruction still shows.
+    auto pw = makePlot(3000, 3000, [](InstructionTrack& t) {
+        t.dep.assign(3000, 0);
+        t.dep[1500] = 3;
+    });
+    EXPECT_EQ(pw->grab().toImage().pixelColor(xOfSample(1500.5, 3000), kUnderY), instructionDepColour(3));
 }
 
 TEST(InstructionTrack, SelectInstructionAtEmitsTheRow) {
@@ -273,6 +381,47 @@ TEST(InstructionTrack, InstructionSpanAt) {
     EXPECT_EQ(pw->instructionSpanAt(1000), nullptr);
     pw->setInstructionTrack(nullptr);
     EXPECT_EQ(pw->instructionSpanAt(750), nullptr);
+}
+
+// The curve the instruction timeline scores: the first one unless the tab
+// marks another. A live t-test tab draws its faded earlier snapshots first
+// and the current curve last, and marks the last one.
+TEST(InstructionTrack, PrimaryTraceIsWhatTheTabMarks) {
+    auto pw = std::make_unique<PlotWidget>();
+    EXPECT_EQ(pw->primaryTrace(), 0);
+    EXPECT_EQ(pw->memTrace(pw->primaryTrace()), nullptr);   // no traces yet
+
+    auto first = std::make_shared<std::vector<float>>(100, 1.0f);
+    pw->addTrace(first, Qt::white, "first");
+    EXPECT_EQ(pw->memTrace(pw->primaryTrace()), first);
+
+    // Overlays (older snapshots) first, the current curve last.
+    std::vector<std::shared_ptr<std::vector<float>>> overlays;
+    for (int k = 0; k < 2; k++) {
+        overlays.push_back(std::make_shared<std::vector<float>>(100, 2.0f + k));
+        pw->addTrace(overlays.back(), Qt::gray, "earlier");
+    }
+    auto current = std::make_shared<std::vector<float>>(100, 9.0f);
+    pw->addTrace(current, Qt::white, "current");
+    EXPECT_EQ(pw->memTrace(pw->primaryTrace()), first);   // unmarked: still the first
+    pw->setPrimaryTrace(pw->traceCount() - 1);
+    EXPECT_EQ(pw->primaryTrace(), 3);
+    EXPECT_EQ(pw->memTrace(pw->primaryTrace()), current);
+
+    // Out of range (the overlays were removed): falls back to the first.
+    pw->removeTracesFrom(1);
+    EXPECT_EQ(pw->primaryTrace(), 0);
+    EXPECT_EQ(pw->memTrace(pw->primaryTrace()), first);
+
+    // A redraw starts again from the first curve.
+    pw->setPrimaryTrace(0);
+    pw->addTrace(current, Qt::white, "current");
+    pw->setPrimaryTrace(1);
+    pw->clearTraces();
+    pw->addTrace(current, Qt::white, "current");
+    pw->addTrace(first, Qt::gray, "other");
+    EXPECT_EQ(pw->primaryTrace(), 0);
+    EXPECT_EQ(pw->memTrace(pw->primaryTrace()), current);
 }
 
 int main(int argc, char** argv) {
@@ -312,6 +461,31 @@ TEST(InstructionTrack, FigureCarriesTheStrip) {
     EXPECT_EQ(red_rows_high, 0);
 }
 
+TEST(InstructionTrack, FigureCarriesTheDepUnderline) {
+    auto pw = makePlot(10, 1000, [](InstructionTrack& t) {
+        t.dep.assign(10, 0);
+        t.dep[4] = 2;
+    });
+    pw->setViewRange(250, 750);
+    const FigureData d = pw->figureData(400);
+    ASSERT_EQ(d.track_ins.size(), 6u);
+    EXPECT_FALSE(d.track_ins[0].dep_color.isValid());          // i2
+    EXPECT_EQ(d.track_ins[2].dep_color, instructionDepColour(2));   // i4
+    for (const auto& f : d.track_fn) EXPECT_FALSE(f.dep_color.isValid());
+    // Drawn: the address colour appears in the figure, and only with the dep.
+    auto has = [](const QImage& img, const QColor& want) {
+        for (int y = 0; y < img.height(); y++)
+            for (int x = 0; x < img.width(); x++)
+                if (img.pixelColor(x, y) == want) return true;
+        return false;
+    };
+    FigureStyle st;
+    EXPECT_TRUE(has(renderFigureImage(d, st, 2.0), instructionDepColour(2)));
+    FigureData none = d;
+    for (auto& sp : none.track_ins) sp.dep_color = QColor();
+    EXPECT_FALSE(has(renderFigureImage(none, st, 2.0), instructionDepColour(2)));
+}
+
 TEST(InstructionTrack, FigureLeavesOutRowsDenserThanItsColumns) {
     auto pw = makePlot(1000);
     const FigureData d = pw->figureData(400);
@@ -325,3 +499,70 @@ TEST(InstructionTrack, FigureLeavesOutRowsDenserThanItsColumns) {
     EXPECT_NEAR(o.track_fn[1].x0 / o.x1, 0.5, 1e-9);
 }
 
+
+// Code location and iteration per instruction (for the POI panel's "code
+// locations" list): lists of another size than the instructions count as
+// none, and the strip draws and exports as without them.
+TEST(InstructionTrack, SitesOfTheWrongSizeCountAsNone) {
+    auto good = makePlot(10, 1000, [](InstructionTrack& t) {
+        for (int i = 0; i < 10; i++) {
+            t.site.push_back(static_cast<uint64_t>(i % 5));
+            t.iteration.push_back(static_cast<int16_t>(i / 5));
+        }
+        t.iteration_bit = {7, 6};
+    });
+    ASSERT_TRUE(good->instructionTrack());
+    EXPECT_TRUE(instructionTrackHasSites(*good->instructionTrack()));
+    EXPECT_TRUE(instructionTrackHasIterations(*good->instructionTrack()));
+
+    auto wrong = makePlot(10, 1000, [](InstructionTrack& t) {
+        t.site.assign(9, 1);
+        t.iteration.assign(11, 0);
+        t.iteration_bit = {3};
+    });
+    EXPECT_FALSE(instructionTrackHasSites(*wrong->instructionTrack()));
+    EXPECT_FALSE(instructionTrackHasIterations(*wrong->instructionTrack()));
+    auto none = makePlot(10, 1000);
+    EXPECT_FALSE(instructionTrackHasSites(*none->instructionTrack()));
+    EXPECT_FALSE(instructionTrackHasIterations(*none->instructionTrack()));
+
+    // Drawn and exported the same as a strip without them.
+    EXPECT_EQ(wrong->grab().toImage(), none->grab().toImage());
+    wrong->setViewRange(250, 750);
+    none->setViewRange(250, 750);
+    EXPECT_EQ(wrong->figureData(400).track_ins.size(), none->figureData(400).track_ins.size());
+}
+
+// The axis meta the timeline places its strip from: a curve of another length
+// (a trim or a cut) or clearAxisPositions() leaves no stale raw offset behind.
+TEST(AxisMeta, ResizedOrClearedCurveForgetsTheRawOffset) {
+    auto pw = makePlot(10, 1000);
+    EXPECT_FALSE(pw->axisPositionsKnown());
+    pw->setAxisMeta(1e-9, 500);
+    EXPECT_TRUE(pw->axisPositionsKnown());
+    EXPECT_EQ(pw->axisRawOffset(), 500);
+
+    // Same length: positions still hold.
+    pw->replaceMemTrace(0, std::make_shared<std::vector<float>>(1000, 2.0f));
+    EXPECT_TRUE(pw->axisPositionsKnown());
+    EXPECT_EQ(pw->axisRawOffset(), 500);
+
+    // Shorter: unknown, and the offset no longer labels figures.
+    pw->replaceMemTrace(0, std::make_shared<std::vector<float>>(900, 2.0f));
+    EXPECT_FALSE(pw->axisPositionsKnown());
+    EXPECT_EQ(pw->axisRawOffset(), 0);
+    EXPECT_DOUBLE_EQ(pw->axisSecondsPerSample(), 1e-9);
+
+    // A trim that knows its new start sets it again.
+    pw->setAxisMeta(1e-9, 600);
+    EXPECT_EQ(pw->axisRawOffset(), 600);
+    int changed = 0;
+    QObject::connect(pw.get(), &PlotWidget::dataChanged, [&changed] { changed++; });
+    pw->clearAxisPositions();
+    EXPECT_FALSE(pw->axisPositionsKnown());
+    EXPECT_EQ(pw->axisRawOffset(), 0);
+    EXPECT_DOUBLE_EQ(pw->axisSecondsPerSample(), 1e-9);
+    EXPECT_EQ(changed, 1);
+    pw->clearAxisPositions();   // nothing left to clear: no signal
+    EXPECT_EQ(changed, 1);
+}

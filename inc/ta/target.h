@@ -86,4 +86,8 @@ bool describeVariables(const std::vector<std::string>& specs, const TrsHeader& h
 
 const char* priorName(Prior p);
 
+// The bit index of a ":bits" variable's name ("r_prep.b61" -> 61, and *src
+// = "r_prep" when given), -1 when the name doesn't end in ".b" and digits.
+int64_t bitIndexOfName(const std::string& name, std::string* src = nullptr);
+
 }  // namespace ta

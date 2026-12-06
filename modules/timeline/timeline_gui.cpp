@@ -53,7 +53,7 @@
 
 namespace {
 
-const char* kTargets[] = {"auto", "sam4s", "stm32f3", "stm32f3-table", "sim-m3"};
+const char* kTargets[] = {"auto", "sam4s", "sam4s-refill", "stm32f3", "stm32f3-table", "sim-m3"};
 const char* kWindows[] = {"auto", "trigger", "call", "gate"};
 
 // Palette: the InstrKind colours first, then colours for function spans.
@@ -82,19 +82,19 @@ public:
 private:
     Workspace& ws_;
     QPointer<PlotWidget> plot_;
-    QMetaObject::Connection click_conn_, meas_conn_, data_conn_, step_conn_;
+    QMetaObject::Connection click_conn_, meas_conn_, data_conn_, step_conn_, sibling_conn_;
     std::shared_ptr<const InstrTimeline> tl_;
     TimelineMap map_;
-    std::shared_ptr<const RowScores> scores_;   // the plot's first curve against the timeline, as last placed
+    std::shared_ptr<const RowScores> scores_;   // the plot's main curve against the timeline, as last placed
     int sel_ = -1;
     double p1_raw_ = std::nan("");
 
     QLineEdit *le_capture_, *le_csv_, *le_elf_, *le_args_, *le_python_, *le_scasim_;
-    QComboBox *cb_func_, *cb_target_, *cb_window_, *cb_rank_by_, *cb_period_, *cb_fit_on_, *cb_colour_;
+    QComboBox *cb_func_, *cb_target_, *cb_window_, *cb_rank_by_, *cb_rank_agg_, *cb_period_, *cb_fit_on_, *cb_colour_;
     QPushButton *btn_emulate_, *btn_pin_p1_, *btn_fit_, *btn_undo_fit_;
-    QLabel *lbl_status_, *lbl_warn_, *lbl_r_, *lbl_sel_;
+    QLabel *lbl_status_, *lbl_warn_, *lbl_axis_, *lbl_r_, *lbl_sel_, *lbl_scoring_;
     QSpinBox* sp_trace_;
-    QDoubleSpinBox *sp_clock_, *sp_rate_, *sp_origin_, *sp_pin_, *sp_lag_, *sp_thr_;
+    QDoubleSpinBox *sp_clock_, *sp_rate_, *sp_origin_, *sp_latency_, *sp_pin_, *sp_lag_, *sp_thr_;
     QListWidget* lst_anchors_;
     QTableWidget* tbl_rank_;
     QTimer* rebuild_timer_;
@@ -103,20 +103,48 @@ private:
     QString listed_elf_;              // path and mtime of the ELF whose functions are listed
     QDateTime listed_mtime_;
     QString rank_tip_;
+    // iterationOfRows for the timeline and Iterations of function they were
+    // worked out for (iterations() recomputes them when either changes).
+    std::vector<int> iter_;
+    std::weak_ptr<const InstrTimeline> iter_tl_;
+    uint32_t iter_fn_ = 0;
     QString sha_path_, sha_;          // the ELF's SHA-256, kept per path and mtime
     QDateTime sha_mtime_;
     bool mapping_dirty_ = false;      // the clock, rate or origin changed: save the mapping
+    double latency_ = 0;              // what the trigger latency was, for its change
+    double lead_ = 0;                 // the timeline's lead-in (leadInCycles) cycle 0 was moved by
     int capture_first_ = -1, capture_last_ = -1;   // iterations the capture says it recorded
+    QString mapped_capture_;          // the capture folder the anchors and mapping belong to
     std::vector<std::pair<double, double>> undo_anchors_;   // before the last fit
+    QString undo_key_;                                      // the mapping they were for
+    QString err_buf_;                                       // the emulator's stderr so far
+    // What select() last put in the pin box and the plot's band: a data update
+    // moves them along only while they are still that.
+    double last_pin_ = std::nan(""), last_band0_ = std::nan(""), last_band1_ = std::nan("");
     std::shared_ptr<const std::vector<float>> mean_;        // mean trace the fits ran on, per file and count
     QString mean_key_;
     int fit_job_ = -1;
 
     QString pythonPath() const;
     QString scasimDir() const;
+    // The value lag in samples: the curve shows an instruction's values this
+    // much after it (InstructionTrack::value_lag; scoreRows takes them there).
+    double valueLag() const { return sp_lag_->value() * map_.samples_per_cycle; }
+    // The raw sample of the plot's index 0; 0 when the plot doesn't know it
+    // (axisPositionsKnown() false: lbl_axis_ then warns that the strip may be off).
+    double rawOffset() const {
+        return plot_ && plot_->axisPositionsKnown() ? static_cast<double>(plot_->axisRawOffset()) : 0.0;
+    }
+    void showAxisWarning();
     QProcessEnvironment emulatorEnv() const;
     void listFunctions();
     void fillFromCapture();
+    // Puts `dir` in the capture box. When it is another capture than the one
+    // the anchors were pinned for, those go (after a pending change to the
+    // mapping is saved under the old capture), along with the undo of a fit
+    // and the capture's iteration range, and the new capture's saved mapping
+    // is restored. Returns restoreMapping()'s note, empty if nothing changed.
+    QString switchCapture(const QString& dir);
     void syncTraceSpin();   // the Replay trace spin follows --trace in the arguments
     QString findElfFor(const QString& hex) const;
     void emulate();
@@ -124,9 +152,22 @@ private:
     void readMapping();
     void rebuild();
     void rank();
+    const std::vector<int>& iterations();
+    // The row highlighted on the plot: the selection, or the instruction
+    // under another tool's band (a POI point) that has replaced it.
+    int highlightedRow() const;
+    void stepSibling(int delta);
     void fillPeriods();
     QString iterationLabel(int k) const;
+    // The scalar bit iteration k works on (as iterationLabel names it), -1
+    // when the timeline and the capture don't say which iterations they hold.
+    int iterationBit(int k) const;
     void select(int row, bool centre);
+    void refreshSelection();
+    void showSelection(int row, double s0, double s1);
+    void dropUndoFit();
+    void stopEmulation();
+    void setEmulateText();
     void zoomToRun(int row);
     void refreshAnchors();
     QString elfSha();
@@ -168,6 +209,7 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     auto* btn_fill = new QPushButton("Fill in");
     auto* row_cap = new QHBoxLayout;
     row_cap->addWidget(le_capture_, 1);
+    mapped_capture_ = expandHome(le_capture_->text());
     row_cap->addWidget(btn_capture);
     row_cap->addWidget(btn_fill);
     fl_src->addRow("Capture:", row_cap);
@@ -206,7 +248,9 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     cb_target_ = new QComboBox;
     for (const char* t : kTargets) cb_target_->addItem(t);
     cb_target_->setCurrentText(st.value(settingsKey("target"), "auto").toString());
-    cb_target_->setToolTip("Board and cycle model; auto picks it from where the ELF is linked.");
+    cb_target_->setToolTip("Board and cycle model; auto picks it from where the ELF is linked. sam4s-refill "
+                           "also charges the pipeline refill on every return by pop {..,pc} or ldr pc, as "
+                           "the SAM4S does: about 2 cycles per return.");
     cb_window_ = new QComboBox;
     for (const char* w : kWindows) cb_window_->addItem(w);
     cb_window_->setCurrentText(st.value(settingsKey("window"), "auto").toString());
@@ -231,6 +275,11 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     lbl_warn_->setStyleSheet("color: #b91c1c;");
     lbl_warn_->hide();
     fl_src->addRow(lbl_warn_);
+    lbl_axis_ = new QLabel;
+    lbl_axis_->setWordWrap(true);
+    lbl_axis_->setStyleSheet("color: #b45309;");
+    lbl_axis_->hide();
+    fl_src->addRow(lbl_axis_);
 
     le_csv_ = new QLineEdit;
     le_csv_->setReadOnly(true);
@@ -280,6 +329,19 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     sp_origin_->setToolTip("The sample (of the file) where the timeline's cycle 0 starts. The code "
                            "usually starts some cycles after the trigger.");
     fl_map->addRow("Cycle 0 at sample:", sp_origin_);
+    sp_latency_ = new QDoubleSpinBox;
+    sp_latency_->setRange(-100000, 100000);
+    sp_latency_->setDecimals(1);
+    sp_latency_->setSuffix(" cycles");
+    sp_latency_->setValue(st.value(settingsKey("latency_cycles"), 0.0).toDouble());
+    latency_ = sp_latency_->value();
+    lead_ = st.value(settingsKey("lead_cycles"), 0.0).toDouble();
+    sp_latency_->setToolTip("How many cycles after the scope's trigger point the timeline's cycle 0 "
+                            "really runs, the latency between the firmware raising the trigger pin and "
+                            "the scope's trigger (about 15 measured on the CW308 SAM4S). Filling in a capture puts cycle 0 at the "
+                            "presamples plus this many cycles; changing it moves cycle 0 (and the "
+                            "anchors) by the difference. Kept with the alignment of each capture.");
+    fl_map->addRow("Trigger latency:", sp_latency_);
 
     lst_anchors_ = new QListWidget;
     lst_anchors_->setMaximumHeight(70);
@@ -312,7 +374,9 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     btn_fit_ = new QPushButton("Fit iterations");
     btn_fit_->setToolTip("Finds each later iteration (see Iterations of) in the trace by matching the "
                          "first one, and pins it there: the emulator runs a few % short of the "
-                         "device. Iteration 0 stays where the mapping puts it: place it first.");
+                         "device. Iteration 0 is placed with the rate found, from cycle 0 (or the "
+                         "last anchor before it); an anchor on it keeps it where it is. Set the "
+                         "Trigger latency first: the matching can't see an offset of cycle 0.");
     btn_undo_fit_ = new QPushButton("Undo fit");
     btn_undo_fit_->setEnabled(false);
     auto* row_fit = new QHBoxLayout;
@@ -335,6 +399,13 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     cb_rank_by_->setToolTip("Each run: every executed instruction on its own. Address, source line, "
                             "function: their runs together (the same code in every iteration), with "
                             "the best of each iteration in its own column.");
+    cb_rank_agg_ = new QComboBox;
+    cb_rank_agg_->addItems({"best run", "median iteration", "worst iteration"});   // RankAgg's order
+    cb_rank_agg_->setCurrentIndex(std::clamp(st.value(settingsKey("rank_agg"), 0).toInt(), 0, 2));
+    cb_rank_agg_->setToolTip("What the grouped code is sorted by, over its best value in each iteration. "
+                             "best run: the largest, so a one-off spike or a badly fitted iteration can "
+                             "come first. median, worst iteration: a leak seen in every iteration is real, "
+                             "and these put it ahead of one that comes and goes.");
     sp_lag_ = new QDoubleSpinBox;
     sp_lag_->setRange(0, 4);
     sp_lag_->setDecimals(1);
@@ -354,16 +425,18 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     cb_colour_->addItems({"kind", "|value|"});
     cb_colour_->setCurrentIndex(std::clamp(st.value(settingsKey("colour"), 1).toInt(), 0, 1));
     cb_colour_->setToolTip("Colour of the strip. kind: loads, stores, multiplies… |value|: each "
-                           "instruction and call by the largest |value| of the plot's first curve on "
+                           "instruction and call by the largest |value| of the plot's main curve on "
                            "its samples (as ranked below): dim under Above, amber to magenta up to "
                            "the largest. Zoomed out, a pixel shows the hottest instruction in it.");
     cb_period_ = new QComboBox;
     cb_period_->setToolTip("The function called once per iteration (the ladder step): its calls split "
                            "the timeline into iterations. Guessed from the iterations the timeline "
-                           "was emulated with.");
+                           "was emulated with. When the timeline says where each iteration starts, "
+                           "those starts are used for its marked function.");
     auto* row_rank = new QHBoxLayout;
     row_rank->addWidget(new QLabel("Rank by:"));
     row_rank->addWidget(cb_rank_by_);
+    row_rank->addWidget(cb_rank_agg_);
     row_rank->addWidget(new QLabel("Lag:"));
     row_rank->addWidget(sp_lag_);
     row_rank->addWidget(new QLabel("Above:"));
@@ -373,18 +446,27 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     row_rank->addWidget(new QLabel("Iterations of:"));
     row_rank->addWidget(cb_period_, 1);
     top->addLayout(row_rank);
+    // Why the table is empty, or what it ranks: a tooltip alone isn't seen.
+    lbl_scoring_ = new QLabel;
+    lbl_scoring_->setWordWrap(true);
+    lbl_scoring_->hide();
+    top->addWidget(lbl_scoring_);
     tbl_rank_ = new QTableWidget(0, 0);
     tbl_rank_->verticalHeader()->setVisible(false);
     tbl_rank_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tbl_rank_->setSelectionBehavior(QAbstractItemView::SelectRows);
     tbl_rank_->setContextMenuPolicy(Qt::CustomContextMenu);
-    tbl_rank_->setToolTip("Code ranked by the largest |value| of the plot's first curve on its "
+    tbl_rank_->setToolTip("Code ranked by the largest |value| of the plot's main curve on its "
                           "samples, each sample credited to one instruction (see Lag). Click a row "
-                          "to show its best run; right-click to copy the table.");
+                          "to show its best run, or an iteration's cell to show its run in that "
+                          "iteration; right-click to copy the table. On the plot, Alt+Left/Right "
+                          "goes to the same code in the previous or next iteration.");
     top->addWidget(tbl_rank_, 1);
 
     auto* bb = new QDialogButtonBox;
-    auto* btn_attach = bb->addButton("Show on active plot", QDialogButtonBox::ActionRole);
+    auto* btn_attach = bb->addButton("Move strip to active tab", QDialogButtonBox::ActionRole);
+    btn_attach->setToolTip("Attach the strip to the active tab's plot; on a t-test, SNR or POI tab "
+                           "this also ranks the code.");
     auto* btn_remove = bb->addButton("Remove strip", QDialogButtonBox::ActionRole);
     addTableExportButtons(bb, tbl_rank_, this, "timeline");
     bb->addButton(QDialogButtonBox::Close);
@@ -410,8 +492,19 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
         if (!map_.anchors.empty()) refreshAnchors();
         moved();
     });
-    connect(cb_rank_by_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { rank(); });
-    connect(cb_period_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { rank(); });
+    // The latency moves cycle 0 by the difference (and the anchors with it, through the origin).
+    connect(sp_latency_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        const double d = v - latency_;
+        latency_ = v;
+        sp_origin_->setValue(sp_origin_->value() + d * sp_rate_->value() / sp_clock_->value());
+        mapping_dirty_ = true;
+        rebuild_timer_->start();
+    });
+    // The strip keeps each instruction's code key and iteration (for the POI
+    // panel), so these rebuild it; rebuild() ranks again too.
+    connect(cb_rank_by_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { rebuild(); });
+    connect(cb_rank_agg_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { rank(); });
+    connect(cb_period_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { rebuild(); });
     connect(cb_colour_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { rebuild(); });
     connect(sp_lag_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, later);
     connect(sp_thr_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, later);
@@ -422,6 +515,7 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     });
     connect(cb_func_, &QComboBox::currentTextChanged, this, [this] { checkWarnings(); });
     connect(cb_window_, &QComboBox::currentTextChanged, this, [this] { checkWarnings(); });
+    connect(cb_target_, &QComboBox::currentTextChanged, this, [this] { checkWarnings(); });
 
     connect(btn_elf, &QPushButton::clicked, this, [this] {
         const QString p = QFileDialog::getOpenFileName(this, "Firmware ELF", QFileInfo(le_elf_->text()).path(),
@@ -433,16 +527,30 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     connect(btn_capture, &QPushButton::clicked, this, [this] {
         const QString d = QFileDialog::getExistingDirectory(this, "Capture folder", expandHome(le_capture_->text()));
         if (d.isEmpty()) return;
-        le_capture_->setText(d);
+        switchCapture(d);
         fillFromCapture();
     });
     connect(btn_fill, &QPushButton::clicked, this, [this] { fillFromCapture(); });
+    // A capture typed in: its own anchors and saved mapping, not the last one's.
+    connect(le_capture_, &QLineEdit::editingFinished, this, [this] {
+        if (sameCaptureDir(expandHome(le_capture_->text()), mapped_capture_)) return;
+        const bool had = !map_.anchors.empty();
+        const QString restored = switchCapture(expandHome(le_capture_->text()));
+        QString status = "Another capture: press Fill in to take its setup.";
+        if (had) status += " The anchors pinned for the last capture don't apply to it.";
+        if (!restored.isEmpty()) status += " " + restored;
+        lbl_status_->setText(status);
+    });
     connect(le_elf_, &QLineEdit::editingFinished, this, [this] { listFunctions(); checkWarnings(); });
     connect(btn_scasim, &QPushButton::clicked, this, [this] {
         const QString d = QFileDialog::getExistingDirectory(this, "sca-sim-trace folder", le_scasim_->text());
         if (!d.isEmpty()) le_scasim_->setText(d);
     });
-    connect(btn_emulate_, &QPushButton::clicked, this, [this] { emulate(); });
+    // The button stops a running emulation (a window that never closes can run for many minutes).
+    connect(btn_emulate_, &QPushButton::clicked, this, [this] {
+        if (proc_) stopEmulation();
+        else emulate();
+    });
     connect(btn_csv, &QPushButton::clicked, this, [this] {
         const QString p = QFileDialog::getOpenFileName(this, "Instruction timeline", recentDir("timeline"),
                                                        "Timelines (*.csv);;All files (*)");
@@ -480,26 +588,44 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     connect(btn_clear_anchors, &QPushButton::clicked, this, [this] {
         if (map_.anchors.empty()) return;
         map_.anchors.clear();
+        dropUndoFit();
         refreshAnchors();
         saveMappingNow();
         rebuild();
     });
     connect(btn_fit_, &QPushButton::clicked, this, [this] { fitIterations(); });
     connect(btn_undo_fit_, &QPushButton::clicked, this, [this] {
+        // Only onto the timeline and capture they were taken from: another's
+        // anchors would be saved as its alignment.
+        if (!tl_ || undo_key_ != mappingKey(expandHome(le_capture_->text()), *tl_, le_csv_->text())) {
+            dropUndoFit();
+            lbl_status_->setText("Nothing to undo: the fit was made on another timeline or capture.");
+            return;
+        }
         map_.anchors = undo_anchors_;
-        btn_undo_fit_->setEnabled(false);
+        dropUndoFit();
         refreshAnchors();
         saveMappingNow();
         rebuild();
         lbl_status_->setText("The anchors are back as they were before the fit.");
     });
-    connect(tbl_rank_, &QTableWidget::cellClicked, this, [this](int r, int) {
-        if (auto* it = tbl_rank_->item(r, 0)) select(it->data(Qt::UserRole).toInt(), true);
+    // The row a cell stands for: an iteration's cell holds the run in that
+    // iteration, the others (and an iteration it didn't run in) the best run.
+    auto rowOfCell = [this](int r, int c) {
+        if (auto* it = tbl_rank_->item(r, c); it && it->data(Qt::UserRole).isValid()) {
+            const int row = it->data(Qt::UserRole).toInt();
+            if (row >= 0) return row;
+        }
+        auto* it0 = tbl_rank_->item(r, 0);
+        return it0 ? it0->data(Qt::UserRole).toInt() : -1;
+    };
+    connect(tbl_rank_, &QTableWidget::cellClicked, this, [this, rowOfCell](int r, int c) {
+        select(rowOfCell(r, c), true);
     });
-    // The arrow keys in the table walk the peaks too.
-    connect(tbl_rank_, &QTableWidget::currentCellChanged, this, [this](int r, int, int prev, int) {
-        if (r == prev || r < 0) return;
-        if (auto* it = tbl_rank_->item(r, 0)) select(it->data(Qt::UserRole).toInt(), true);
+    // The arrow keys in the table walk the peaks too (and along a row, its iterations).
+    connect(tbl_rank_, &QTableWidget::currentCellChanged, this, [this, rowOfCell](int r, int c, int prev, int prev_c) {
+        if ((r == prev && c == prev_c) || r < 0) return;
+        select(rowOfCell(r, c), true);
     });
     connect(tbl_rank_, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         QMenu menu(this);
@@ -547,22 +673,57 @@ void TimelineDialog::followCapture() {
     const QFileInfo fi(QString::fromStdString(file->path()));
     const QString dir = fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath();
     if (!QFileInfo::exists(QDir(dir).filePath("meta.json"))) return;
+    const QString restored = switchCapture(dir);
     if (QDir(dir) == QDir(expandHome(appSettings().value(settingsKey("capture_filled")).toString()))) {
-        le_capture_->setText(dir);
+        if (!restored.isEmpty()) lbl_status_->setText(restored);
         return;
     }
-    le_capture_->setText(dir);
     // Fill in only over what was filled in before (or nothing): not over the user's own edits.
     const QString filled = appSettings().value(settingsKey("filled_args")).toString();
     if (!le_args_->text().trimmed().isEmpty() && withTraceArg(le_args_->text(), -1) != filled) {
         lbl_status_->setText("This tab is another capture: press Fill in to take its setup "
-                             "(it replaces the arguments you edited).");
+                             "(it replaces the arguments you edited)." +
+                             (restored.isEmpty() ? QString() : " " + restored));
         return;
     }
     fillFromCapture();
 }
 
+QString TimelineDialog::switchCapture(const QString& dir) {
+    if (le_capture_->text() != dir && expandHome(le_capture_->text()) != dir) le_capture_->setText(dir);
+    if (sameCaptureDir(dir, mapped_capture_)) return {};
+    // A change to the clock, rate or origin still waiting for the timer is the old capture's.
+    rebuild_timer_->stop();
+    if (mapping_dirty_ && tl_) {
+        readMapping();
+        saveMapping(mappingsFile(), mappingKey(mapped_capture_, *tl_, le_csv_->text()),
+                    mappingToJson(map_, sp_clock_->value(), sp_rate_->value(), sp_latency_->value()));
+    }
+    mapping_dirty_ = false;
+    mapped_capture_ = dir;
+    dropUndoFit();
+    map_.anchors.clear();
+    refreshAnchors();
+    capture_first_ = capture_last_ = -1;
+    {
+        CaptureSetup c;
+        QString err;
+        if (!dir.isEmpty() && readCaptureSetup(dir, c, err)) {
+            capture_first_ = c.iter_first;
+            capture_last_ = c.iter_last;
+        }
+    }
+    const QString restored = restoreMapping();
+    readMapping();
+    if (tl_) fillPeriods();   // the period guess follows the capture's iterations
+    rebuild();
+    mapping_dirty_ = false;
+    return restored;
+}
+
 void TimelineDialog::fillFromCapture() {
+    // A capture typed in but not yet taken (the box still has the focus) is switched to first.
+    switchCapture(expandHome(le_capture_->text()));
     CaptureSetup c;
     QString err;
     // An sca-sim-trace that can replay a captured trace gets --capture: the exact key, seed and point.
@@ -574,15 +735,22 @@ void TimelineDialog::fillFromCapture() {
     // Another capture: the anchors pinned for the last one don't apply, nor its trace number.
     const bool same = QDir(expandHome(le_capture_->text())) ==
                       QDir(expandHome(appSettings().value(settingsKey("capture_filled")).toString()));
-    if (!same && !map_.anchors.empty()) {
-        map_.anchors.clear();
-        refreshAnchors();
+    if (!same) {
+        dropUndoFit();
+        if (!map_.anchors.empty()) {
+            map_.anchors.clear();
+            refreshAnchors();
+        }
     }
     cb_func_->setEditText(c.function);
     le_args_->setText(withTraceArg(c.args, same ? sp_trace_->value() : -1));
     cb_window_->setCurrentText(c.window);
-    if (!std::isnan(c.origin)) sp_origin_->setValue(c.origin);
+    // The rate first: the latency is converted to samples with it.
     if (!std::isnan(c.rate_msps)) sp_rate_->setValue(c.rate_msps);
+    // And the loaded timeline's lead-in: a region 'full' call starts that long after the trigger.
+    if (!tl_) lead_ = 0;
+    if (!std::isnan(c.origin))
+        sp_origin_->setValue(c.origin + (sp_latency_->value() + lead_) * sp_rate_->value() / sp_clock_->value());
     QString status = c.summary;
     if (!c.hex.isEmpty()) {
         const QString elf = findElfFor(c.hex);
@@ -600,12 +768,17 @@ void TimelineDialog::fillFromCapture() {
     if (!c.hex_note.isEmpty()) status += " " + c.hex_note;
     capture_first_ = c.iter_first;
     capture_last_ = c.iter_last;
+    QString restored;
     if (tl_) {
-        const QString restored = restoreMapping();
+        restored = restoreMapping();
         if (!restored.isEmpty()) status += " " + restored;
         fillPeriods();
         rebuild();
     }
+    // meta.json has no clock, so the Clock stays whatever was last used; a saved mapping
+    // brings its own, otherwise say which one R is about to be computed from.
+    if (!restored.startsWith("Restored"))
+        status += QString(" Clock: %1 MHz (not in meta.json; check it).").arg(sp_clock_->value());
     lbl_status_->setText(status);
     appSettings().setValue(settingsKey("capture_filled"), le_capture_->text());
     appSettings().setValue(settingsKey("filled_args"), c.args);
@@ -632,12 +805,15 @@ QString TimelineDialog::findElfFor(const QString& hex) const {
 }
 
 void TimelineDialog::attach(PlotWidget* plot) {
+    const bool moved = plot_ != plot;
     if (plot_ && plot_ != plot) { plot_->setInstructionTrack(nullptr); plot_->setHighlightBand(0, 0); }
     disconnect(click_conn_);
     disconnect(meas_conn_);
     disconnect(data_conn_);
     disconnect(step_conn_);
+    disconnect(sibling_conn_);
     plot_ = plot;
+    showAxisWarning();
     if (!plot_) return;
     if (plot_->axisSecondsPerSample() > 0) {
         const QSignalBlocker b(sp_rate_);
@@ -653,22 +829,13 @@ void TimelineDialog::attach(PlotWidget* plot) {
         if (!tl_ || !plot_) return;
         // Step from what is highlighted: another tool's band (a POI point) can
         // have replaced this dialog's selection since it was made.
-        int from = sel_;
-        if (plot_->hasHighlight()) {
-            const double off = static_cast<double>(plot_->axisRawOffset());
-            const bool ours = sel_ >= 0 &&
-                std::fabs(map_.sampleOf(static_cast<double>(tl_->rows[static_cast<size_t>(sel_)].cycle)) - off -
-                          plot_->highlightStart()) < 0.5;
-            if (!ours) {
-                const int at = tl_->rowAtCycle(map_.cycleOf(plot_->highlightStart() + off));
-                if (at >= 0) from = at;
-            }
-        }
-        const int row = tl_->stepRow(from, delta, function);
+        const int row = tl_->stepRow(highlightedRow(), delta, function);
         if (row < 0) return;
         if (function) zoomToRun(row);
         select(row, !function);
     });
+    // Alt+Left/Right on the plot: the same code in the previous or next iteration.
+    sibling_conn_ = connect(plot_, &PlotWidget::instructionSibling, this, [this](int delta) { stepSibling(delta); });
     meas_conn_ = connect(plot_, &PlotWidget::measurementUpdated, this,
                          [this](int64_t s1, double, int64_t s2, double, bool has_p2) {
         if (!plot_) return;
@@ -678,7 +845,7 @@ void TimelineDialog::attach(PlotWidget* plot) {
             btn_pin_p1_->setText("Pin selected to P1");
             return;
         }
-        p1_raw_ = static_cast<double>(s1 + plot_->axisRawOffset());
+        p1_raw_ = static_cast<double>(s1) + rawOffset();
         btn_pin_p1_->setEnabled(true);
         btn_pin_p1_->setText(QString("Pin selected to P1 (%1)").arg(static_cast<qint64>(p1_raw_)));
     });
@@ -686,6 +853,14 @@ void TimelineDialog::attach(PlotWidget* plot) {
     data_conn_ = connect(plot_, &PlotWidget::dataChanged, this, [this] { rebuild_timer_->start(); });
     readMapping();
     rebuild();
+    // The selection's band goes along to the new plot (unless it has a band of its own).
+    if (moved && tl_ && sel_ >= 0 && !plot_->hasHighlight()) {
+        const auto& r = tl_->rows[static_cast<size_t>(sel_)];
+        const double off = rawOffset() - valueLag();
+        last_band0_ = map_.sampleOf(static_cast<double>(r.cycle)) - off;
+        last_band1_ = map_.sampleOf(static_cast<double>(r.cycle + r.cycles)) - off;
+        plot_->setHighlightBand(last_band0_, last_band1_);
+    }
 }
 
 QString TimelineDialog::scasimDir() const { return expandHome(le_scasim_->text()); }
@@ -778,17 +953,27 @@ void TimelineDialog::emulate() {
 
     proc_ = new QProcess(this);
     proc_->setProcessEnvironment(emulatorEnv());
-    btn_emulate_->setEnabled(false);
+    err_buf_.clear();
+    btn_emulate_->setText("Stop");
     lbl_status_->setText("Emulating…");
+    // The emulator's progress lines, as they come.
+    connect(proc_, &QProcess::readyReadStandardError, this, [this] {
+        if (!proc_) return;
+        err_buf_ += QString::fromUtf8(proc_->readAllStandardError());
+        const QString last = err_buf_.trimmed().section('\n', -1).trimmed();
+        if (!last.isEmpty()) lbl_status_->setText("Emulating… " + last);
+    });
     connect(proc_, &QProcess::finished, this, [this, out](int code, QProcess::ExitStatus status) {
-        const QString errs = QString::fromUtf8(proc_->readAllStandardError()).trimmed();
+        // The progress reads have taken the earlier output already.
+        const QString errs = (err_buf_ + QString::fromUtf8(proc_->readAllStandardError())).trimmed();
+        err_buf_.clear();
         proc_->deleteLater();
         proc_ = nullptr;
-        btn_emulate_->setEnabled(true);
+        setEmulateText();
         if (status != QProcess::NormalExit || code != 0) {
             lbl_status_->setText("Emulation failed.");
-            QMessageBox::warning(this, "Instruction Timeline", "The emulator stopped with an error:\n\n" +
-                                 errs.right(1500));
+            QMessageBox::warning(this, "Instruction Timeline", emulatorFailureText(status == QProcess::CrashExit,
+                                                                                   code, errs));
             return;
         }
         lbl_status_->setText(errs.section('\n', -1));
@@ -799,7 +984,7 @@ void TimelineDialog::emulate() {
         lbl_status_->setText("Couldn't start " + pythonPath() + ".");
         proc_->deleteLater();
         proc_ = nullptr;
-        btn_emulate_->setEnabled(true);
+        setEmulateText();
     });
     proc_->start(pythonPath(), args);
     saveSettings();
@@ -815,8 +1000,23 @@ void TimelineDialog::loadCsv(const QString& path) {
     tl_ = std::move(t);
     le_csv_->setText(path);
     map_.anchors.clear();
+    dropUndoFit();   // the anchors before a fit on another timeline
     sel_ = -1;
     const QString restored = restoreMapping();
+    // A call that starts after the trigger edge (region 'full': cmd_go raises it, then calls) puts
+    // cycle 0 that much later. A restored alignment already has it in its origin.
+    const double lead = leadInCycles(*tl_);
+    if (restored.startsWith("Restored")) {
+        lead_ = lead;
+    } else if (lead != lead_) {
+        const double d = lead - lead_;
+        lead_ = lead;
+        sp_origin_->setValue(sp_origin_->value() + d * sp_rate_->value() / sp_clock_->value());
+    }
+    const QString lead_note =
+        lead > 0 ? QString(" The call starts %1 cycles after the trigger (cmd_go raises it first): "
+                           "cycle 0 is placed that much after the trigger.").arg(lead)
+                 : QString();
     refreshAnchors();
     fillPeriods();
     const QJsonObject& m = tl_->meta;
@@ -825,7 +1025,7 @@ void TimelineDialog::loadCsv(const QString& path) {
                              .arg(m.contains("entry") ? ", " + m.value("entry").toString() : QString())
                              .arg(m.contains("cycle_model") ? " (" + m.value("cycle_model").toString() + ")"
                                                             : QString())
-                             .arg(restored.isEmpty() ? QString() : " " + restored));
+                             .arg(restored.isEmpty() ? QString() : " " + restored) + lead_note);
     if (const QString r = replaySummary(*tl_); !r.isEmpty()) lbl_status_->setText(lbl_status_->text() + " " + r);
     readMapping();
     rebuild();
@@ -844,6 +1044,12 @@ QString TimelineDialog::elfSha() {
     return sha_;
 }
 
+void TimelineDialog::showAxisWarning() {
+    const QString w = plot_ ? axisPositionWarning(plot_->axisPositionsKnown()) : QString();
+    lbl_axis_->setVisible(!w.isEmpty());
+    lbl_axis_->setText(w);
+}
+
 void TimelineDialog::checkWarnings() {
     QStringList w;
     if (tl_) {
@@ -851,13 +1057,27 @@ void TimelineDialog::checkWarnings() {
         const bool raw = plot_ && plot_->axisPositionsKnown();
         w = checkTimeline(*tl_, elfSha(), cb_func_->currentText().trimmed(), le_args_->text(),
                           cb_window_->currentText(), map_, raw ? plot_->totalSamples() : 0,
-                          raw ? static_cast<double>(plot_->axisRawOffset()) : 0.0);
+                          raw ? rawOffset() : 0.0, cb_target_->currentText());
     }
     lbl_warn_->setVisible(!w.isEmpty());
     lbl_warn_->setText(w.isEmpty() ? QString() : w.size() == 1 ? w[0] : QString("%1 (and %2 more)").arg(w[0]).arg(w.size() - 1));
     lbl_warn_->setToolTip(w.join('\n'));
+    setEmulateText();
+}
+
+void TimelineDialog::setEmulateText() {
+    if (proc_) return;   // it is the Stop button while the emulator runs
     // A timeline that doesn't match the setup is one click from being remade.
-    btn_emulate_->setText(w.isEmpty() ? "Emulate" : "Emulate again");
+    btn_emulate_->setText(lbl_warn_->text().isEmpty() ? "Emulate" : "Emulate again");
+}
+
+void TimelineDialog::stopEmulation() {
+    QProcess* p = proc_;
+    proc_ = nullptr;
+    stopProcess(p);   // its handlers go first: no "Emulation failed" box
+    err_buf_.clear();
+    setEmulateText();
+    lbl_status_->setText("Emulation stopped.");
 }
 
 QString TimelineDialog::mappingsFile() const {
@@ -868,7 +1088,7 @@ void TimelineDialog::saveMappingNow() {
     mapping_dirty_ = false;
     if (!tl_) return;
     saveMapping(mappingsFile(), mappingKey(expandHome(le_capture_->text()), *tl_, le_csv_->text()),
-                mappingToJson(map_, sp_clock_->value(), sp_rate_->value()));
+                mappingToJson(map_, sp_clock_->value(), sp_rate_->value(), sp_latency_->value()));
 }
 
 QString TimelineDialog::restoreMapping() {
@@ -876,15 +1096,17 @@ QString TimelineDialog::restoreMapping() {
     const QJsonObject o = loadMapping(mappingsFile(), mappingKey(expandHome(le_capture_->text()), *tl_, le_csv_->text()));
     if (o.isEmpty()) return {};
     TimelineMap m;
-    double clock = 0, rate = 0;
+    double clock = 0, rate = 0, latency = 0;
     QString err;
-    if (!mappingFromJson(o, m, clock, rate, err)) return "The saved alignment wasn't used: " + err;
+    if (!mappingFromJson(o, m, clock, rate, err, &latency)) return "The saved alignment wasn't used: " + err;
     {
         // Set together: the origin's handler would move the anchors along a second time.
-        const QSignalBlocker b1(sp_clock_), b2(sp_rate_), b3(sp_origin_);
+        const QSignalBlocker b1(sp_clock_), b2(sp_rate_), b3(sp_origin_), b4(sp_latency_);
         sp_clock_->setValue(clock);
         sp_rate_->setValue(rate);
         sp_origin_->setValue(m.origin);
+        sp_latency_->setValue(latency);
+        latency_ = sp_latency_->value();
     }
     map_ = m;
     refreshAnchors();
@@ -904,13 +1126,13 @@ void TimelineDialog::fitIterations() {
         return;
     }
     if (cb_fit_on_->currentIndex() == 1) {
-        const auto data = plot_ ? plot_->memTrace(0) : nullptr;
+        const auto data = plot_ ? plot_->memTrace(plot_->primaryTrace()) : nullptr;
         if (!data || data->empty() || !plot_->axisPositionsKnown()) {
             lbl_status_->setText("This tab has no curve in raw sample positions to fit on: open an Average "
                                  "of the capture, or fit on the mean of its traces.");
             return;
         }
-        applyFit(*data, static_cast<double>(plot_->axisRawOffset()), heads);
+        applyFit(*data, rawOffset(), heads);
         return;
     }
     const auto file = ws_.activeTraces().file;
@@ -959,11 +1181,12 @@ void TimelineDialog::fitIterations() {
 void TimelineDialog::applyFit(const std::vector<float>& ref, double raw_offset, const std::vector<int64_t>& heads) {
     int64_t spacing = std::numeric_limits<int64_t>::max();
     for (size_t k = 1; k < heads.size(); k++) spacing = std::min(spacing, heads[k] - heads[k - 1]);
+    // Iteration 0 is placed from the fitted rate (see fitRepeats) and pinned with the rest.
+    RepeatFit head0;
     const std::vector<RepeatFit> fits = fitRepeats(ref.data(), static_cast<int64_t>(ref.size()), raw_offset, map_,
-                                                   heads, std::min<int64_t>(800, spacing / 2));
-    // Iteration 0 is the reference: pin it where it is, so the fits don't move it.
+                                                   heads, std::min<int64_t>(800, spacing / 2), 0.05, &head0);
     const auto h0 = static_cast<double>(heads[0]);
-    const double s0 = map_.sampleOf(h0);
+    const double s0 = head0.sample;
     TimelineMap m = map_;
     m.addAnchor(h0, s0);
     QStringList nccs, missing;
@@ -983,18 +1206,31 @@ void TimelineDialog::applyFit(const std::vector<float>& ref, double raw_offset, 
         return;
     }
     undo_anchors_ = map_.anchors;
+    undo_key_ = mappingKey(expandHome(le_capture_->text()), *tl_, le_csv_->text());
     btn_undo_fit_->setEnabled(true);
     map_.anchors = m.anchors;
     refreshAnchors();
     saveMappingNow();
     rebuild();
-    const double stretch = (last->sample - s0) / (last->predicted - s0) - 1;
+    const double stretch = (last->sample - s0) / (last->predicted - head0.predicted) - 1;
+    const double moved0 = s0 - head0.predicted;
+    const QString head_moved = std::fabs(moved0) < 0.5 ? QString()
+        : QString(" Iteration 0 moved %1 samples (%2 cycles) %3.")
+              .arg(std::fabs(moved0), 0, 'f', 1).arg(std::fabs(moved0) / map_.samples_per_cycle, 0, 'f', 1)
+              .arg(moved0 > 0 ? "later" : "earlier");
     lbl_status_->setText(QString("Fitted %1 of %2 iterations (NCC %3): the device runs %4 % %5 than the "
-                                 "mapping had it; effective R %6.%7")
+                                 "mapping had it; effective R %6.%7%8")
                              .arg(nccs.size()).arg(fits.size()).arg(nccs.join(", "))
                              .arg(std::fabs(stretch) * 100, 0, 'f', 1).arg(stretch >= 0 ? "slower" : "faster")
                              .arg((last->sample - s0) / (last->cycle - h0), 0, 'f', 2)
+                             .arg(head_moved)
                              .arg(missing.isEmpty() ? QString() : " Not found, pin by hand: " + missing.join(", ") + "."));
+}
+
+void TimelineDialog::dropUndoFit() {
+    undo_anchors_.clear();
+    undo_key_.clear();
+    btn_undo_fit_->setEnabled(false);
 }
 
 void TimelineDialog::fillPeriods() {
@@ -1018,11 +1254,17 @@ void TimelineDialog::fillPeriods() {
     cb_period_->setCurrentIndex(i >= 0 ? i : 0);
 }
 
-QString TimelineDialog::iterationLabel(int k) const {
+int TimelineDialog::iterationBit(int k) const {
     int first = capture_first_, last = capture_last_;
     if (tl_) timelineIterations(*tl_, first, last);
-    if (first < 0) return QString("#%1").arg(k);
-    return QString("bit %1").arg(first >= last ? first - k : first + k);
+    if (first < 0) return -1;
+    const int bit = first >= last ? first - k : first + k;
+    return bit >= 0 ? bit : -1;   // more iterations than the capture said: unknown
+}
+
+QString TimelineDialog::iterationLabel(int k) const {
+    const int bit = iterationBit(k);
+    return bit < 0 ? QString("#%1").arg(k) : QString("bit %1").arg(bit);
 }
 
 void TimelineDialog::readMapping() {
@@ -1045,14 +1287,12 @@ void TimelineDialog::refreshAnchors() {
 
 void TimelineDialog::rebuild() {
     if (!plot_ || !tl_) return;
-    if (!plot_->axisPositionsKnown())
-        lbl_status_->setText("This plot's x axis isn't in raw samples (a resampling pipeline, joined "
-                             "patterns, a trimmed curve): the strip is placed as if index 0 were raw sample 0.");
-    const double off = static_cast<double>(plot_->axisRawOffset());
+    showAxisWarning();   // the axis may have changed (a trim, a cut)
+    const double off = rawOffset();
     const std::shared_ptr<const InstrTimeline> tl = tl_;
     // Scored once here: the strip's colours and the ranking both use it.
     scores_.reset();
-    if (const auto data = plot_->memTrace(0); data && !data->empty())
+    if (const auto data = plot_->memTrace(plot_->primaryTrace()); data && !data->empty())
         scores_ = std::make_shared<const RowScores>(
             scoreRows(*tl, map_, data->data(), static_cast<int64_t>(data->size()), off, sp_lag_->value()));
     auto track = std::make_shared<InstructionTrack>();
@@ -1064,12 +1304,44 @@ void TimelineDialog::rebuild() {
                                        map_.sampleOf(static_cast<double>(r.cycle + r.cycles)) - off,
                                        static_cast<uint32_t>(i), static_cast<uint16_t>(r.kind)});
     }
+    if (tl->hasDep()) {
+        track->dep.reserve(tl->rows.size());
+        for (const auto& r : tl->rows) track->dep.push_back(static_cast<uint8_t>(r.dep_kind));
+    }
     for (const auto& [a, b] : tl->functionRuns()) {
         const auto& last = tl->rows[b - 1];
         track->functions.push_back({map_.sampleOf(static_cast<double>(tl->rows[a].cycle)) - off,
                                     map_.sampleOf(static_cast<double>(last.cycle + last.cycles)) - off,
                                     static_cast<uint32_t>(a),
                                     static_cast<uint16_t>(kFunctionColours + tl->rows[a].function % kNFunctionColours)});
+    }
+    // Code location and iteration per instruction, for the Points of Interest
+    // panel's "code locations" list: the same ldr in every ladder step is one
+    // site, and each step's bit says which variable should leak there. Keyed
+    // as the ranking groups rows (by source line when it ranks by line, else
+    // by address), so the two lists agree.
+    {
+        const auto by = static_cast<RankBy>(cb_rank_by_->currentIndex()) == RankBy::SourceLine ? RankBy::SourceLine
+                                                                                                  : RankBy::Pc;
+        const bool have_pc = timelineHasPc(*tl);
+        track->site.reserve(tl->rows.size());
+        for (size_t i = 0; i < tl->rows.size(); i++) track->site.push_back(rankKey(*tl, i, by, have_pc));
+        const std::vector<int>& iter = iterations();
+        int n_iter = 0;
+        if (iter.size() == tl->rows.size()) {
+            track->iteration.reserve(iter.size());
+            for (const int k : iter) {
+                // Past int16_t (a timeline of 32768 iterations) counts as none.
+                const bool fits = k >= 0 && k <= std::numeric_limits<int16_t>::max();
+                track->iteration.push_back(fits ? static_cast<int16_t>(k) : int16_t{-1});
+                n_iter = std::max(n_iter, k + 1);
+            }
+        }
+        if (n_iter > 0 && iterationBit(0) >= 0) {
+            n_iter = std::min(n_iter, std::numeric_limits<int16_t>::max() + 1);
+            track->iteration_bit.reserve(static_cast<size_t>(n_iter));
+            for (int k = 0; k < n_iter; k++) track->iteration_bit.push_back(iterationBit(k));
+        }
     }
     for (const auto& an : map_.anchors) track->anchors.push_back(an.second - off);
     // The ranking's lag, so lookups of the instruction behind a value (POI) agree with it.
@@ -1097,6 +1369,12 @@ void TimelineDialog::rebuild() {
         const QString& f = tl->str(r.function);
         return (f.isEmpty() ? QString("?") : f) + (r.call > 0 ? QString(" #%1").arg(r.call) : QString());
     };
+    track->site_label = [tl](const InstructionTrack::Span& s) {
+        const auto& r = tl->rows[s.row];
+        const QString ins = (tl->str(r.mnemonic) + " " + tl->str(r.operands)).trimmed();
+        if (r.line > 0) return QString("%1:%2 %3").arg(QFileInfo(tl->str(r.file)).fileName()).arg(r.line).arg(ins);
+        return QString("0x%1 %2").arg(r.pc, 8, 16, QChar('0')).arg(ins);
+    };
     const TimelineMap map = map_;
     track->tooltip = [tl, map, off, heat](const InstructionTrack::Span& s, bool function) {
         const auto& r = tl->rows[s.row];
@@ -1122,11 +1400,13 @@ void TimelineDialog::rebuild() {
                         .arg(r.pc, 8, 16, QChar('0')).arg(fn).arg(r.call).arg(r.cycle).arg(r.cycles)
                         .arg(static_cast<qint64>(s.start + off)).arg(static_cast<qint64>(s.end + off));
         if (r.line > 0) t += QString("<br>%1:%2").arg(tl->str(r.file).toHtmlEscaped()).arg(r.line);
+        if (r.inlined) t += QString("<br>inlined from %1").arg(tl->str(r.inlined).toHtmlEscaped());
         if (heat) t += value(heat->score[s.row]);
+        if (const QString d = tl->depBits(s.row); !d.isEmpty()) t += "<br>" + d.toHtmlEscaped();
         return t;
     };
     plot_->setInstructionTrack(track);
-    if (sel_ >= 0) select(sel_, false);
+    refreshSelection();
     rank();
     checkWarnings();
 }
@@ -1135,25 +1415,44 @@ void TimelineDialog::rank() {
     // Refilling must not select (and jump to) whatever row becomes current.
     const QSignalBlocker block(tbl_rank_);
     tbl_rank_->setRowCount(0);
+    lbl_scoring_->hide();
     if (!plot_ || !tl_) return;
     if (!scores_ || scores_->score.size() != tl_->rows.size()) {
         tbl_rank_->setToolTip("Ranking needs a result curve (a t-test, SNR or POI tab) as the plot.");
+        lbl_scoring_->setText(scores_ ? QString("No ranking: the scored curve doesn't match the timeline.")
+                                      : QString("No ranking: this tab shows raw traces. Make a t-test, SNR or "
+                                                "POI tab the active tab, then press Move strip to active tab."));
+        lbl_scoring_->show();
         return;
     }
     tbl_rank_->setToolTip(rank_tip_);
+    lbl_scoring_->setText("Ranking the plot's main curve.");
+    lbl_scoring_->show();
     const RowScores& sc = *scores_;
-    const std::vector<int> iter = iterationOfRows(*tl_, cb_period_->currentData().toUInt(),
-                                                  tl_->meta.value("gated").toBool());
+    const std::vector<int>& iter = iterations();
     const int n_iter = iter.empty() ? 0 : *std::max_element(iter.begin(), iter.end()) + 1;
     const auto by = static_cast<RankBy>(cb_rank_by_->currentIndex());
+    const auto agg = static_cast<RankAgg>(cb_rank_agg_->currentIndex());
     const auto thr = static_cast<float>(sp_thr_->value());
-    const std::vector<RankGroup> groups = rankGroups(*tl_, sc, by, iter, n_iter, thr);
-
+    // Only up to 8 iterations get a column each; the per-iteration values are
+    // worked out for more (the sort and the consistency column use them), but
+    // not for thousands: an array per group of each.
     const bool iter_cols = n_iter >= 2 && n_iter <= 8;
+    const bool per_iter = n_iter >= 2 && n_iter <= 1024;
+    const std::vector<RankGroup> groups = rankGroups(*tl_, sc, by, iter, per_iter ? n_iter : 0, thr, agg);
+    // The consistency column: in how many of the iterations it ran in it was
+    // over the threshold. Each run has one iteration only: no column.
+    const bool cons_col = per_iter && by != RankBy::Execution;
+    const bool agg_col = per_iter && agg != RankAgg::Best;
     QStringList hdr{by == RankBy::Function ? "function" : by == RankBy::SourceLine ? "source line" : "instruction",
-                    by == RankBy::Function ? "best at" : "function", "max |value|", "raw sample"};
+                    by == RankBy::Function ? "best at" : "function",
+                    agg_col ? (agg == RankAgg::Median ? "median |value|" : "worst |value|") : "max |value|",
+                    "raw sample"};
+    if (cons_col) hdr << "iterations above";
     if (iter_cols)
         for (int k = 0; k < n_iter; k++) hdr << iterationLabel(k);
+    const bool dep_col = tl_->hasDep();
+    if (dep_col) hdr << "key dep";
     hdr << "runs above";
     tbl_rank_->setColumnCount(static_cast<int>(hdr.size()));
     tbl_rank_->setHorizontalHeaderLabels(hdr);
@@ -1178,12 +1477,34 @@ void TimelineDialog::rank() {
                            .arg(r.line > 0 ? QString(", %1:%2").arg(tl_->str(r.file)).arg(r.line) : QString()));
         tbl_rank_->setItem(k, 0, c0);
         tbl_rank_->setItem(k, 1, new QTableWidgetItem(second));
-        tbl_rank_->setItem(k, 2, new QTableWidgetItem(QString::number(g.best, 'f', 2)));
+        auto* score = new QTableWidgetItem(QString::number(agg_col ? g.agg : g.best, 'f', 2));
+        if (agg_col) score->setToolTip(QString("best run %1").arg(g.best, 0, 'f', 2));
+        tbl_rank_->setItem(k, 2, score);
         tbl_rank_->setItem(k, 3, new QTableWidgetItem(QString::number(g.peak)));
         int col = 4;
+        if (cons_col) {
+            auto* it = new QTableWidgetItem(g.iters_run > 0 ? QString("%1/%2").arg(g.iters_above).arg(g.iters_run)
+                                                            : QString("–"));
+            if (g.iters_run > 0 && g.iters_above == g.iters_run) {
+                QFont f = it->font();
+                f.setBold(true);
+                it->setFont(f);
+            }
+            it->setToolTip("Iterations in which its best run is at or over Above, of those it ran in.");
+            tbl_rank_->setItem(k, col++, it);
+        }
         if (iter_cols) {
-            for (float v : g.per_iter) {
+            // Each run has no per-iteration values (it ran in one iteration
+            // only): its value goes in its own iteration's column.
+            const auto bi = static_cast<size_t>(g.best_row);
+            const int run_iter = bi < iter.size() ? iter[bi] : -1;
+            for (int i = 0; i < n_iter; i++) {
+                const float v = static_cast<size_t>(i) < g.per_iter.size() ? g.per_iter[static_cast<size_t>(i)]
+                                : i == run_iter ? g.best : std::numeric_limits<float>::quiet_NaN();
                 auto* it = new QTableWidgetItem(std::isnan(v) ? QString("–") : QString::number(v, 'f', 2));
+                // A click on the cell shows the run in this iteration.
+                if (static_cast<size_t>(i) < g.per_iter_row.size() && g.per_iter_row[static_cast<size_t>(i)] >= 0)
+                    it->setData(Qt::UserRole, g.per_iter_row[static_cast<size_t>(i)]);
                 if (v >= thr) {
                     it->setForeground(QColor(185, 28, 28));
                     QFont f = it->font();
@@ -1193,8 +1514,84 @@ void TimelineDialog::rank() {
                 tbl_rank_->setItem(k, col++, it);
             }
         }
+        if (dep_col) {
+            // What flipping a key bit changed in its rows. A peak with no
+            // dependency is a lag or alignment error, or a leak of something
+            // other than the flipped bits; a dependent row with no peak is
+            // protected (masked) or not seen by the probe.
+            const QString d = g.dep_c ? "control" : g.dep_a ? "addr" : g.dep_v ? "value" : g.dep_tested ? "–" : "";
+            auto* it = new QTableWidgetItem(d);
+            if (g.dep_c || g.dep_a) it->setForeground(QColor(185, 28, 28));
+            if (d.isEmpty()) {
+                it->setToolTip("Not compared: it ran outside the iterations of the flipped key bits.");
+            } else if (d == "–" && g.best >= thr) {
+                it->setForeground(QColor(128, 128, 128));
+                it->setToolTip("no dep: lag? Its peak is over the threshold, but flipping the key bits changed "
+                               "nothing here: the lag or alignment may be off, or it leaks something else.");
+            } else if (d != "–") {
+                it->setToolTip(tl_->depBits(static_cast<uint32_t>(g.best_row)).isEmpty()
+                                   ? QString("Some of its runs depend on a key bit (%1).").arg(d)
+                                   : "best run " + tl_->depBits(static_cast<uint32_t>(g.best_row)));
+            }
+            tbl_rank_->setItem(k, col++, it);
+        }
         tbl_rank_->setItem(k, col, new QTableWidgetItem(QString("%1/%2").arg(g.above).arg(g.runs)));
     }
+}
+
+const std::vector<int>& TimelineDialog::iterations() {
+    const uint32_t fn = cb_period_->currentData().toUInt();
+    if (iter_tl_.lock() != tl_ || iter_fn_ != fn) {
+        iter_ = tl_ ? iterationOfRows(*tl_, fn, tl_->meta.value("gated").toBool()) : std::vector<int>{};
+        iter_tl_ = tl_;
+        iter_fn_ = fn;
+    }
+    return iter_;
+}
+
+int TimelineDialog::highlightedRow() const {
+    if (!tl_ || !plot_ || !plot_->hasHighlight()) return sel_;
+    // Bands sit on the curve, Lag after the instruction they belong to (select(), POI points).
+    const double off = rawOffset() - valueLag();
+    const bool ours = sel_ >= 0 &&
+        std::fabs(map_.sampleOf(static_cast<double>(tl_->rows[static_cast<size_t>(sel_)].cycle)) - off -
+                  plot_->highlightStart()) < 0.5;
+    if (ours) return sel_;
+    // Half a sample in, so a band starting exactly on an instruction isn't read as the one before.
+    const int at = tl_->rowAtCycle(map_.cycleOf(plot_->highlightStart() + 0.5 + off));
+    return at >= 0 ? at : sel_;
+}
+
+void TimelineDialog::stepSibling(int delta) {
+    if (!tl_ || !plot_) return;
+    const int from = highlightedRow();
+    if (from < 0) return;
+    const std::vector<int>& iter = iterations();
+    const auto at = static_cast<size_t>(from);
+    if (at >= iter.size() || iter[at] < 0) {
+        lbl_status_->setText(cb_period_->currentData().toUInt() == 0
+                                 ? QString("Pick the function in Iterations of to step between iterations.")
+                                 : QString("This instruction runs outside the iterations."));
+        return;
+    }
+    // Each run has no key of its own: step by the pc then.
+    const auto by = static_cast<RankBy>(cb_rank_by_->currentIndex());
+    const int row = siblingRow(*tl_, iter, from, delta, by);
+    const int to = iter[at] + delta, n_iter = *std::max_element(iter.begin(), iter.end()) + 1;
+    if (row < 0 && (to < 0 || to >= n_iter)) {
+        lbl_status_->setText(QString("There is no iteration %1 this one.").arg(delta < 0 ? "before" : "after"));
+        return;
+    }
+    if (row < 0 && by == RankBy::Pc && !std::any_of(tl_->rows.begin(), tl_->rows.end(),
+                                                     [](const InstrTimeline::Row& r) { return r.pc != 0; })) {
+        lbl_status_->setText("Stepping to the same code needs addresses: this timeline has none (emulate again).");
+        return;
+    }
+    if (row < 0) {
+        lbl_status_->setText("No such instruction in " + iterationLabel(to) + ".");
+        return;
+    }
+    select(row, true);
 }
 
 void TimelineDialog::zoomToRun(int row) {
@@ -1203,7 +1600,7 @@ void TimelineDialog::zoomToRun(int row) {
     while (end < static_cast<int>(tl_->rows.size()) && tl_->rows[end].function == tl_->rows[row].function &&
            tl_->rows[end].call == tl_->rows[row].call)
         end++;
-    const double off = static_cast<double>(plot_->axisRawOffset());
+    const double off = rawOffset();
     const auto& last = tl_->rows[end - 1];
     const double s0 = map_.sampleOf(static_cast<double>(tl_->rows[row].cycle)) - off;
     const double s1 = map_.sampleOf(static_cast<double>(last.cycle + last.cycles)) - off;
@@ -1218,9 +1615,15 @@ void TimelineDialog::select(int row, bool centre) {
     const double s0 = map_.sampleOf(static_cast<double>(r.cycle));
     const double s1 = map_.sampleOf(static_cast<double>(r.cycle + r.cycles));
     sp_pin_->setValue(s0);
+    last_pin_ = sp_pin_->value();   // as the box rounds it
     if (plot_) {
-        const double off = static_cast<double>(plot_->axisRawOffset());
+        // The band goes on the curve: the instruction's values show value_lag
+        // after it, where the ranking took them from (the strip outlines the
+        // instruction itself). The view check and the centring follow the band.
+        const double off = rawOffset() - valueLag();
         plot_->setHighlightBand(s0 - off, s1 - off);
+        last_band0_ = s0 - off;
+        last_band1_ = s1 - off;
         if (centre) {
             // Keep the zoom when the instruction is visible and readable (at most ~200 cycles
             // across); else centre on it, keeping the span if it is readable, else ~40 cycles.
@@ -1234,6 +1637,33 @@ void TimelineDialog::select(int row, bool centre) {
             }
         }
     }
+    showSelection(row, s0, s1);
+}
+
+// The selected instruction moved along with the mapping or the plot (a rebuild):
+// its label follows, and the pin box and the band too unless they have been
+// changed since (a sample typed in, a POI point's band).
+void TimelineDialog::refreshSelection() {
+    if (!tl_ || sel_ < 0 || sel_ >= static_cast<int>(tl_->rows.size())) return;
+    const auto& r = tl_->rows[static_cast<size_t>(sel_)];
+    const double s0 = map_.sampleOf(static_cast<double>(r.cycle));
+    const double s1 = map_.sampleOf(static_cast<double>(r.cycle + r.cycles));
+    if (std::fabs(sp_pin_->value() - last_pin_) < 0.05) {
+        sp_pin_->setValue(s0);
+        last_pin_ = sp_pin_->value();   // as the box rounds it
+    }
+    if (plot_ && plot_->hasHighlight() && std::fabs(plot_->highlightStart() - last_band0_) < 0.5 &&
+        std::fabs(plot_->highlightEnd() - last_band1_) < 0.5) {
+        const double off = rawOffset() - valueLag();
+        plot_->setHighlightBand(s0 - off, s1 - off);
+        last_band0_ = s0 - off;
+        last_band1_ = s1 - off;
+    }
+    showSelection(sel_, s0, s1);
+}
+
+void TimelineDialog::showSelection(int row, double s0, double s1) {
+    const auto& r = tl_->rows[static_cast<size_t>(row)];
     const QString fn = tl_->str(r.function).isEmpty() ? QString("?") : tl_->str(r.function).toHtmlEscaped();
     QString text = QString("<b>%1</b> %2 &nbsp; <span style='color:gray'>0x%3</span><br>"
                            "#%4 · %5 (call %6) · cycles %7–%8 · samples %9–%10")
@@ -1242,6 +1672,14 @@ void TimelineDialog::select(int row, bool centre) {
                        .arg(r.cycle).arg(r.cycle + r.cycles)
                        .arg(static_cast<qint64>(s0)).arg(static_cast<qint64>(s1));
     if (r.line > 0) text += QString("<br>%1:%2").arg(tl_->str(r.file).toHtmlEscaped()).arg(r.line);
+    if (r.inlined) text += QString("<br>inlined from %1").arg(tl_->str(r.inlined).toHtmlEscaped());
+    if (tl_->hasDep()) {
+        const QString d = tl_->depBits(static_cast<uint32_t>(row));
+        text += "<br>" + (!d.isEmpty() ? d.toHtmlEscaped()
+                          : tl_->depTested(static_cast<size_t>(row))
+                              ? QString("<span style='color:gray'>no key-bit dependency</span>")
+                              : QString("<span style='color:gray'>key-bit dependency not compared here</span>"));
+    }
     // Neighbours: a value is often seen at a later store or reload rather than where it is computed.
     text += "<br><span style='color:gray'>";
     for (int k = std::max(0, row - 2); k <= std::min(static_cast<int>(tl_->rows.size()) - 1, row + 3); k++) {
@@ -1265,7 +1703,10 @@ void TimelineDialog::saveSettings() const {
     st.setValue(settingsKey("clock_mhz"), sp_clock_->value());
     st.setValue(settingsKey("rate_msps"), sp_rate_->value());
     st.setValue(settingsKey("origin"), sp_origin_->value());
+    st.setValue(settingsKey("latency_cycles"), sp_latency_->value());
+    st.setValue(settingsKey("lead_cycles"), lead_);
     st.setValue(settingsKey("rank_by"), cb_rank_by_->currentIndex());
+    st.setValue(settingsKey("rank_agg"), cb_rank_agg_->currentIndex());
     st.setValue(settingsKey("colour"), cb_colour_->currentIndex());
     st.setValue(settingsKey("lag"), sp_lag_->value());
     st.setValue(settingsKey("thr"), sp_thr_->value());

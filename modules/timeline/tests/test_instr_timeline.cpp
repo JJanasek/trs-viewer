@@ -241,6 +241,28 @@ TEST(CaptureSetup, ReplaysATraceWhenTheEmulatorCan) {
     ASSERT_TRUE(readCaptureSetup(dir.path(), c, err, true));
     EXPECT_EQ(c.function, "crypto_scalarmult_base_curve25519");
     EXPECT_EQ(c.window, "call");
+    // ...whose entry comes after the trigger edge: the status says so, and who moves cycle 0.
+    EXPECT_TRUE(c.summary.contains("cmd_go")) << c.summary.toStdString();
+    EXPECT_TRUE(c.summary.contains("measures")) << c.summary.toStdString();
+    ASSERT_TRUE(readCaptureSetup(dir.path(), c, err, false));
+    EXPECT_TRUE(c.summary.contains("Trigger latency")) << c.summary.toStdString();
+    // A gated region raises the trigger in the crypto code itself: no note.
+    writeBytes(dir.filePath("meta.json"), R"({"region":"ladder64","iter_first":62,"iter_last":60})");
+    ASSERT_TRUE(readCaptureSetup(dir.path(), c, err, true));
+    EXPECT_FALSE(c.summary.contains("cmd_go")) << c.summary.toStdString();
+}
+
+TEST(InstrTimeline, LeadInOfAWholeCall) {
+    InstrTimeline t;
+    EXPECT_EQ(leadInCycles(t), 0);   // old files: none
+    t.meta["window"] = "call";
+    t.meta["lead_in"] = QJsonObject{{"cycles", 75}, {"caller", "cmd_go"}};
+    EXPECT_EQ(leadInCycles(t), 75);
+    t.meta["window"] = "trigger";    // cycle 0 already follows the trigger
+    EXPECT_EQ(leadInCycles(t), 0);
+    t.meta["window"] = "call";
+    t.meta["lead_in"] = QJsonObject{{"cycles", -3}};
+    EXPECT_EQ(leadInCycles(t), 0);
 }
 
 TEST(CaptureSetup, TraceArgument) {
@@ -253,6 +275,21 @@ TEST(CaptureSetup, TraceArgument) {
     EXPECT_EQ(withTraceArg("--capture /d --trace 5 --max-replay 9", 12), "--capture /d --max-replay 9 --trace 12");
     EXPECT_EQ(withTraceArg("--trace=5 --capture /d", -1), "--capture /d");
     EXPECT_EQ(withTraceArg("--buf 32 --set a=1:1", 4), "--buf 32 --set a=1:1");   // not a replay
+}
+
+TEST(Emulator, FailureText) {
+    // Killed (the OOM killer): said so, with what to make smaller, and no blank box.
+    const QString killed = emulatorFailureText(true, 9, "");
+    EXPECT_TRUE(killed.contains("killed (signal 9)"));
+    EXPECT_TRUE(killed.contains("--max-rows"));
+    EXPECT_FALSE(killed.contains("Last output"));
+    EXPECT_TRUE(emulatorFailureText(true, 9, "replaying trace 3\n").contains("Last output:\nreplaying trace 3"));
+    // An error exit: the end of its output, or a note when there is none.
+    EXPECT_TRUE(emulatorFailureText(false, 2, "Traceback ...\nKeyError: 'x'").endsWith("KeyError: 'x'"));
+    EXPECT_TRUE(emulatorFailureText(false, 2, "  \n").contains("(no error output; exit code 2)"));
+    EXPECT_LE(emulatorFailureText(false, 1, QString(5000, 'e')).size(), 1600);
+    EXPECT_FALSE(emulatorFailureText(true, 11, "").contains("memory"));   // a crash, not the OOM killer
+    EXPECT_TRUE(emulatorFailureText(true, 11, "").contains("signal 11"));
 }
 
 TEST(CaptureSetup, RefusesOtherFolders) {
@@ -421,7 +458,13 @@ TEST(RankGroups, ByAddressAcrossIterations) {
     EXPECT_FLOAT_EQ(g[0].per_iter[1], 8.f);
     EXPECT_FLOAT_EQ(g[0].per_iter[2], 0.f);
 
-    EXPECT_EQ(rankGroups(t, s, RankBy::Execution, iter, 3, 4.5f).size(), 12u);
+    // Each run: one group per row, and no per-iteration array (a run is in one
+    // iteration only; with a million rows that array took gigabytes).
+    const auto runs = rankGroups(t, s, RankBy::Execution, iter, 3, 4.5f);
+    EXPECT_EQ(runs.size(), 12u);
+    for (const auto& r : runs) EXPECT_TRUE(r.per_iter.empty());
+    // Nothing asked for (n_iter 0): no arrays when grouped either.
+    for (const auto& r : rankGroups(t, s, RankBy::Pc, iter, 0, 4.5f)) EXPECT_TRUE(r.per_iter.empty());
     EXPECT_EQ(rankGroups(t, s, RankBy::Function, iter, 3, 4.5f).size(), 1u);
     // Lines 10, 11, 12, and pc 0x10c for the rows without one.
     EXPECT_EQ(rankGroups(t, s, RankBy::SourceLine, iter, 3, 4.5f).size(), 4u);
@@ -434,6 +477,124 @@ TEST(RankGroups, WithoutAddressesByAddressIsByRun) {
     const RowScores s = scoreRows(t, mapR(2), curve.data(), 24, 0, 0);
     EXPECT_EQ(rankGroups(t, s, RankBy::Pc, {}, 0, 4.5f).size(), 12u);
     EXPECT_EQ(rankGroups(t, s, RankBy::SourceLine, {}, 0, 4.5f).size(), 12u);
+    // One group per row: no per-iteration arrays even when asked for many
+    // iterations (an old CSV of a million rows took gigabytes here).
+    const std::vector<int> iter(t.rows.size(), 1);
+    for (const RankBy by : {RankBy::Pc, RankBy::SourceLine, RankBy::Execution})
+        for (const auto& g : rankGroups(t, s, by, iter, 255, 4.5f)) EXPECT_TRUE(g.per_iter.empty());
+}
+
+namespace {
+
+// Three iterations of pcs A (0x200) and B (0x204), one row each, as rows
+// A0 B0 A1 B1 A2 B2; scores given per row.
+InstrTimeline twoPcs() {
+    std::vector<RowSpec> rs;
+    for (int k = 0; k < 3; k++)
+        for (int j = 0; j < 2; j++)
+            rs.push_back({k * 2 + j, 1, 0x200u + 4u * static_cast<uint32_t>(j), "step", k, 20 + j});
+    return makeTimeline(rs);
+}
+
+RowScores scoresOf(const std::vector<float>& v) {
+    RowScores s;
+    s.score = v;
+    s.peak.resize(v.size());
+    for (size_t i = 0; i < v.size(); i++) s.peak[i] = static_cast<int64_t>(i);
+    return s;
+}
+
+}  // namespace
+
+TEST(RankGroups, ByMedianOrWorstIteration) {
+    const InstrTimeline t = twoPcs();
+    const std::vector<int> iter{0, 0, 1, 1, 2, 2};
+    // A spikes in iteration 1 only (10, 50, 10); B is 30 in each.
+    const RowScores s = scoresOf({10, 30, 50, 30, 10, 30});
+    const auto best = rankGroups(t, s, RankBy::Pc, iter, 3, 20.f);
+    ASSERT_EQ(best.size(), 2u);
+    EXPECT_EQ(t.rows[static_cast<size_t>(best[0].best_row)].pc, 0x200u);
+    EXPECT_FLOAT_EQ(best[0].agg, 50.f);
+    const auto med = rankGroups(t, s, RankBy::Pc, iter, 3, 20.f, RankAgg::Median);
+    EXPECT_EQ(t.rows[static_cast<size_t>(med[0].best_row)].pc, 0x204u);
+    EXPECT_FLOAT_EQ(med[0].agg, 30.f);
+    EXPECT_FLOAT_EQ(med[1].agg, 10.f);
+    EXPECT_FLOAT_EQ(med[1].best, 50.f);   // best is still the largest
+    const auto worst = rankGroups(t, s, RankBy::Pc, iter, 3, 20.f, RankAgg::Worst);
+    EXPECT_EQ(t.rows[static_cast<size_t>(worst[0].best_row)].pc, 0x204u);
+    EXPECT_FLOAT_EQ(worst[1].agg, 10.f);
+
+    // The row of each iteration's value, and the iterations over the threshold.
+    const RankGroup& a = med[1];
+    EXPECT_EQ(a.per_iter_row, (std::vector<int>{0, 2, 4}));
+    EXPECT_EQ(a.iters_run, 3);
+    EXPECT_EQ(a.iters_above, 1);
+    EXPECT_EQ(med[0].per_iter_row, (std::vector<int>{1, 3, 5}));
+    EXPECT_EQ(med[0].iters_above, 3);
+
+    // An iteration it didn't run in (no score) counts in neither.
+    const RowScores gap = scoresOf({10, 30, 50, std::numeric_limits<float>::quiet_NaN(), 10, 30});
+    const auto g = rankGroups(t, gap, RankBy::Pc, iter, 3, 20.f, RankAgg::Worst);
+    const RankGroup& b = t.rows[static_cast<size_t>(g[0].best_row)].pc == 0x204u ? g[0] : g[1];
+    EXPECT_EQ(b.per_iter_row, (std::vector<int>{1, -1, 5}));
+    EXPECT_EQ(b.iters_run, 2);
+    EXPECT_EQ(b.iters_above, 2);
+}
+
+TEST(RankGroups, OutsideTheIterationsKeepsItsBest) {
+    const InstrTimeline t = twoPcs();
+    // B's rows lie outside the iterations (before the first call, say).
+    const std::vector<int> iter{0, -1, 1, -1, 2, -1};
+    const RowScores s = scoresOf({1, 40, 2, 40, 3, 40});
+    const auto g = rankGroups(t, s, RankBy::Pc, iter, 3, 20.f, RankAgg::Worst);
+    ASSERT_EQ(g.size(), 2u);
+    EXPECT_EQ(t.rows[static_cast<size_t>(g[0].best_row)].pc, 0x204u);
+    EXPECT_FLOAT_EQ(g[0].agg, g[0].best);
+    EXPECT_EQ(g[0].iters_run, 0);
+    EXPECT_FLOAT_EQ(g[1].agg, 1.f);
+    // With fewer than two iterations there is nothing to aggregate.
+    for (const auto& r : rankGroups(t, s, RankBy::Pc, iter, 0, 20.f, RankAgg::Median)) {
+        EXPECT_FLOAT_EQ(r.agg, r.best);
+        EXPECT_EQ(r.iters_run, 0);
+    }
+}
+
+TEST(SiblingRow, SameCodeInTheNextIteration) {
+    const InstrTimeline t = twoPcs();
+    const std::vector<int> iter{0, 0, 1, 1, 2, 2};
+    EXPECT_EQ(siblingRow(t, iter, 1, 1, RankBy::Pc), 3);
+    EXPECT_EQ(siblingRow(t, iter, 3, 1, RankBy::Pc), 5);
+    EXPECT_EQ(siblingRow(t, iter, 3, -1, RankBy::Pc), 1);
+    EXPECT_EQ(siblingRow(t, iter, 0, 2, RankBy::Pc), 4);
+    EXPECT_EQ(siblingRow(t, iter, 5, 1, RankBy::Pc), -1);    // past the last
+    EXPECT_EQ(siblingRow(t, iter, 0, -1, RankBy::Pc), -1);   // before the first
+    EXPECT_EQ(siblingRow(t, iter, 2, 1, RankBy::Execution), 4);   // each run steps by its pc
+    EXPECT_EQ(siblingRow(t, iter, 2, 1, RankBy::SourceLine), 4);
+    EXPECT_EQ(siblingRow(t, {0, -1, 1, 1, 2, 2}, 1, 1, RankBy::Pc), -1);   // outside the iterations
+    EXPECT_EQ(siblingRow(t, iter, 99, 1, RankBy::Pc), -1);
+}
+
+TEST(SiblingRow, KthRunMatchesTheKth) {
+    // Per iteration: pc A, B, A (A runs twice), lines 30, 31, 32.
+    std::vector<RowSpec> rs;
+    for (int k = 0; k < 3; k++) {
+        rs.push_back({k * 3, 1, 0x300, "step", k, 30});
+        rs.push_back({k * 3 + 1, 1, 0x304, "step", k, 31});
+        rs.push_back({k * 3 + 2, 1, 0x300, "step", k, 32});
+    }
+    const InstrTimeline t = makeTimeline(rs);
+    const std::vector<int> iter{0, 0, 0, 1, 1, 1, 2, 2, 2};
+    EXPECT_EQ(siblingRow(t, iter, 0, 1, RankBy::Pc), 3);
+    EXPECT_EQ(siblingRow(t, iter, 2, 1, RankBy::Pc), 5);   // the second A to the second A
+    EXPECT_EQ(siblingRow(t, iter, 8, -2, RankBy::Pc), 2);
+    // By source line the second A is line 32, a key of its own.
+    EXPECT_EQ(siblingRow(t, iter, 2, 1, RankBy::SourceLine), 5);
+    // An iteration where A runs once only: no second A there.
+    std::vector<RowSpec> short_rs(rs.begin(), rs.begin() + 3);
+    short_rs.push_back({3, 1, 0x300, "step", 1, 30});
+    const InstrTimeline t2 = makeTimeline(short_rs);
+    EXPECT_EQ(siblingRow(t2, {0, 0, 0, 1}, 2, 1, RankBy::Pc), -1);
+    EXPECT_EQ(siblingRow(t2, {0, 0, 0, 1}, 0, 1, RankBy::Pc), 3);
 }
 
 TEST(Iterations, GuessAndPrologue) {
@@ -465,6 +626,72 @@ TEST(Iterations, GuessAndPrologue) {
                                             {4, 2, 0x10, "a", 1, 0}, {6, 2, 0x20, "b", 1, 0},
                                             {8, 2, 0x10, "a", 2, 0}, {10, 2, 0x20, "b", 2, 0}});
     EXPECT_EQ(guessPeriodFunction(tie, 3), 0u);
+}
+
+// The emulator's exact heads (meta "iterations"): the loop instruction after
+// the trigger check, before each iteration's cswap ("mask") and ladder step.
+TEST(Iterations, ExactHeadsFromTheMeta) {
+    std::vector<RowSpec> rs;
+    int64_t c = 0;
+    auto add = [&](int32_t len, uint32_t pc, const char* fn, int32_t call) {
+        rs.push_back({c, len, pc, fn, call, 0});
+        c += len;
+    };
+    add(4, 0x90, "trig", 0);                  // the rest of the trigger call
+    std::vector<int64_t> head_cycles;
+    for (int k = 0; k < 3; k++) {
+        if (k) add(3, 0x08, "loop", 0);       // the trigger check: not in the first iteration
+        head_cycles.push_back(c);
+        add(1, 0x0a, "loop", 0);
+        add(10, 0x10, "mask", k);
+        add(2, 0x20, "step", k);
+        add(2, 0x24, "step", k);
+    }
+    InstrTimeline t = makeTimeline(rs);
+    const uint32_t step = static_cast<uint32_t>(std::find(t.strings.begin(), t.strings.end(), "step") - t.strings.begin());
+    // Without the meta the guess takes mask: its calls cover the most.
+    EXPECT_EQ(t.str(guessPeriodFunction(t, 3)), "mask");
+    const std::vector<int> guessed = iterationOfRows(t, step, true);
+
+    QJsonArray its;
+    const int head_rows[3] = {1, 6, 11};
+    for (int k = 0; k < 3; k++)
+        its.append(QJsonObject{{"bit", 62 - k}, {"row", head_rows[k]}, {"cycle", static_cast<double>(head_cycles[k])}});
+    t.meta["marks_for"] = QJsonArray{"step"};
+    t.meta["iterations"] = its;
+    EXPECT_EQ(guessPeriodFunction(t, 3), step);
+    EXPECT_EQ(guessPeriodFunction(t, 2), 0u);   // not the count asked for: the usual guess
+    const std::vector<int> gated = iterationOfRows(t, step, true);
+    EXPECT_EQ(gated, (std::vector<int>{0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2}));
+    EXPECT_EQ(iterationHeads(gated), (std::vector<int>{0, 6, 11}));
+    EXPECT_NE(gated, guessed);   // the guess moves the boundary on to the next call (the mask)
+    const std::vector<int> open = iterationOfRows(t, step, false);
+    EXPECT_EQ(open[0], -1);   // before the first head
+    EXPECT_EQ(iterationHeads(open), (std::vector<int>{1, 6, 11}));
+    // Another function: the heads aren't its.
+    const uint32_t mask = guessPeriodFunction(makeTimeline(rs), 3);
+    EXPECT_EQ(iterationOfRows(t, mask, false)[1], -1);
+
+    // Heads that don't fit the rows are left out.
+    InstrTimeline bad = t;
+    QJsonArray off = its;
+    QJsonObject o = off[1].toObject();
+    o["cycle"] = static_cast<double>(head_cycles[1] + 1);
+    off[1] = o;
+    bad.meta["iterations"] = off;
+    EXPECT_EQ(bad.str(guessPeriodFunction(bad, 3)), "mask");
+    EXPECT_EQ(iterationOfRows(bad, step, true), guessed);
+    bad.meta["iterations"] = QJsonArray{its[0], its[2], its[1]};   // out of order
+    EXPECT_EQ(iterationOfRows(bad, step, true), guessed);
+    bad.meta["iterations"] = QJsonArray{its[0], its[1]};           // not one per call
+    EXPECT_EQ(iterationOfRows(bad, step, true), guessed);
+    QJsonArray late = its;   // a head after its own call
+    o = late[2].toObject();
+    o["row"] = 14;
+    o["cycle"] = static_cast<double>(t.rows[14].cycle);
+    late[2] = o;
+    bad.meta["iterations"] = late;
+    EXPECT_EQ(iterationOfRows(bad, step, true), guessed);
 }
 
 TEST(Iterations, FromTheTimelineMeta) {
@@ -570,6 +797,178 @@ TEST(CheckTimeline, OldFilesAndPlacement) {
     EXPECT_EQ(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0).size(), 1);
 }
 
+// --- Key-bit dependency (the optional dep column) ---
+
+TEST(KeyDep, ParsesCells) {
+    EXPECT_EQ(keyDepOf(""), KeyDep::None);
+    EXPECT_EQ(keyDepOf("v62"), KeyDep::Value);
+    EXPECT_EQ(keyDepOf("v62 a61"), KeyDep::Address);
+    EXPECT_EQ(keyDepOf("a62 c61 v60"), KeyDep::Control);
+    EXPECT_EQ(depBits(""), QString());
+    EXPECT_EQ(depBits("v61"), "depends on bit 61 (value)");
+    EXPECT_EQ(depBits("v62 a61"), "depends on bit 62 (value), bit 61 (address)");
+}
+
+TEST(InstrTimeline, ReadsTheOptionalInlineColumn) {
+    // sca-sim-trace --inline: an inline column after line (and before dep); files without it
+    // read as before (kSample: every row's inlined is 0).
+    const QByteArray with =
+        "# scasim-timeline 1\n"
+        "# {\"format\":\"scasim-timeline\",\"version\":1,\"entry\":\"f\",\"inline\":true}\n"
+        "index,cycle,cycles,pc,mnemonic,operands,function,call,file,line,inline,dep\n"
+        "0,0,3,0x00400010,push.w,\"{r4, r5, lr}\",f,0,src/f.c,12,,\n"
+        "1,3,1,0x00400014,adds,\"r0, r1\",f,0,src/fe.h,40,fe25519_add,v62\n"
+        "2,4,2,0x00400018,bl,0x400100,f,0,src/f.c,13,,\n";
+    QTemporaryDir d1, d2;
+    InstrTimeline a, b;
+    QString err;
+    ASSERT_TRUE(loadTimeline(writeFile(d1, kSample), a, err)) << err.toStdString();
+    for (const auto& r : a.rows) EXPECT_EQ(r.inlined, 0u);
+    ASSERT_TRUE(loadTimeline(writeFile(d2, with), b, err)) << err.toStdString();
+    ASSERT_EQ(b.rows.size(), 3u);
+    EXPECT_EQ(b.rows[0].inlined, 0u);
+    EXPECT_EQ(b.str(b.rows[1].inlined), "fe25519_add");
+    EXPECT_EQ(b.str(b.rows[1].function), "f");
+    EXPECT_EQ(b.rows[1].line, 40);
+    EXPECT_EQ(b.rows[1].dep_kind, KeyDep::Value);   // the columns after it still line up
+    EXPECT_EQ(b.total_cycles, 6);
+}
+
+TEST(KeyDep, LoadsTheColumnAndLeavesTheRestAsWithout) {
+    // kSample with a trailing dep column: the other fields read the same.
+    QByteArray with =
+        "# scasim-timeline 1\n"
+        "# {\"format\":\"scasim-timeline\",\"version\":1,\"entry\":\"f\",\"cycles\":9,"
+        "\"dep\":{\"bits\":[62],\"patched\":[2],\"rows\":{\"62\":[1,4]}}}\n"
+        "index,cycle,cycles,pc,mnemonic,operands,function,call,file,line,dep\n"
+        "0,0,3,0x00400010,push.w,\"{r4, r5, lr}\",f,0,src/f.c,12,\n"
+        "1,3,1,0x00400014,umaal,\"r0, r1, r2, r3\",f,0,src/f.c,13,v62\n"
+        "2,4,2,0x00400018,bl,0x400100,f,0,src/f.c,13,\n"
+        "3,6,2,0x00400100,str.w,\"r0, [r1, #4]\",g,0,,,a62 v61\n"
+        "4,8,1,0x0040001c,eor.w,\"r0, r0, r1\",f,0,src/f.c,14,\n";
+    QTemporaryDir d1, d2;
+    InstrTimeline a, b;
+    QString err;
+    ASSERT_TRUE(loadTimeline(writeFile(d1, kSample), a, err)) << err.toStdString();
+    ASSERT_TRUE(loadTimeline(writeFile(d2, with), b, err)) << err.toStdString();
+    EXPECT_FALSE(a.hasDep());
+    EXPECT_TRUE(b.hasDep());
+    ASSERT_EQ(a.rows.size(), b.rows.size());
+    for (size_t i = 0; i < a.rows.size(); i++) {
+        const auto &x = a.rows[i], &y = b.rows[i];
+        EXPECT_EQ(x.cycle, y.cycle);
+        EXPECT_EQ(x.cycles, y.cycles);
+        EXPECT_EQ(x.pc, y.pc);
+        EXPECT_EQ(a.str(x.mnemonic), b.str(y.mnemonic));
+        EXPECT_EQ(a.str(x.operands), b.str(y.operands));
+        EXPECT_EQ(a.str(x.function), b.str(y.function));
+        EXPECT_EQ(a.str(x.file), b.str(y.file));
+        EXPECT_EQ(x.line, y.line);
+        EXPECT_EQ(x.kind, y.kind);
+        EXPECT_EQ(x.dep, 0u);
+        EXPECT_EQ(x.dep_kind, KeyDep::None);
+    }
+    EXPECT_EQ(a.total_cycles, b.total_cycles);
+    EXPECT_EQ(b.rows[1].dep_kind, KeyDep::Value);
+    EXPECT_EQ(b.rows[3].dep_kind, KeyDep::Address);
+    EXPECT_EQ(b.rows[0].dep_kind, KeyDep::None);
+    EXPECT_EQ(b.depBits(3), "depends on bit 62 (address), bit 61 (value)");
+    EXPECT_EQ(b.depBits(0), QString());
+    EXPECT_EQ(b.depBits(99), QString());
+    // Only rows [1, 4) were compared: an empty cell elsewhere is "not looked at".
+    EXPECT_FALSE(b.depTested(0));
+    EXPECT_TRUE(b.depTested(2));
+    EXPECT_FALSE(b.depTested(4));
+    EXPECT_FALSE(a.depTested(2));
+}
+
+TEST(KeyDep, UncomparedBitsAndEmptyRowsAreNotNone) {
+    auto load = [](const char* dep_meta) {
+        const QByteArray csv = QByteArray(
+            "# scasim-timeline 1\n"
+            "# {\"format\":\"scasim-timeline\",\"version\":1,\"entry\":\"f\",\"cycles\":4,\"dep\":") + dep_meta + "}\n"
+            "index,cycle,cycles,pc,mnemonic,operands,function,call,file,line,dep\n"
+            "0,0,1,0x00400010,eor.w,\"r0, r0, r1\",f,0,,,\n"
+            "1,1,1,0x00400014,eor.w,\"r0, r0, r1\",f,0,,,\n"
+            "2,2,2,0x00400018,beq,0x400010,f,0,,,c61\n";
+        QTemporaryDir d;
+        InstrTimeline tl;
+        QString err;
+        EXPECT_TRUE(loadTimeline(writeFile(d, csv), tl, err)) << err.toStdString();
+        return tl;
+    };
+    // Bit 61's flip patched nothing: its rows weren't compared; bit 62's were.
+    const InstrTimeline a = load(R"({"bits":[62,61],"patched":[2,0],"rows":{"62":[0,1],"61":[1,2]}})");
+    EXPECT_TRUE(a.depTested(0));
+    EXPECT_FALSE(a.depTested(1));
+    // No iterations numbered: rows {} means none compared, except the rows marked.
+    const InstrTimeline b = load(R"({"bits":[61],"patched":[2],"rows":{}})");
+    EXPECT_FALSE(b.depTested(0));
+    EXPECT_TRUE(b.depTested(2));
+    // An older file without dep.rows: all of them.
+    const InstrTimeline c = load(R"({"bits":[61],"patched":[2]})");
+    EXPECT_TRUE(c.depTested(1));
+}
+
+TEST(KeyDep, RankGroupsOrTheirRows) {
+    InstrTimeline t = threeIterations();
+    t.strings.push_back("v62");
+    t.strings.push_back("a61");
+    const auto v = static_cast<uint32_t>(t.strings.size() - 2), a = v + 1;
+    t.dep_column = true;
+    t.rows[1].dep = v;   // pc 0x104 in iteration 0: a value
+    t.rows[1].dep_kind = KeyDep::Value;
+    t.rows[9].dep = a;   // pc 0x104 in iteration 2: an address
+    t.rows[9].dep_kind = KeyDep::Address;
+    std::vector<float> curve(12, 1.f);
+    const RowScores s = scoreRows(t, mapR(1), curve.data(), static_cast<int64_t>(curve.size()), 0, 0);
+    const auto g = rankGroups(t, s, RankBy::Pc, {}, 0, 4.5f);
+    ASSERT_EQ(g.size(), 4u);
+    int with = 0;
+    for (const auto& x : g) {
+        EXPECT_TRUE(x.dep_tested);   // no ranges in the meta: all compared
+        EXPECT_FALSE(x.dep_c);
+        if (t.rows[static_cast<size_t>(x.best_row)].pc == 0x104u) {
+            EXPECT_TRUE(x.dep_v);
+            EXPECT_TRUE(x.dep_a);
+            with++;
+        } else {
+            EXPECT_FALSE(x.dep_v || x.dep_a);
+        }
+    }
+    EXPECT_EQ(with, 1);
+    // Each run keeps its own.
+    const auto runs = rankGroups(t, s, RankBy::Execution, {}, 0, 4.5f);
+    for (const auto& x : runs) {
+        EXPECT_EQ(x.dep_v, x.best_row == 1);
+        EXPECT_EQ(x.dep_a, x.best_row == 9);
+    }
+    // Without a dep column nothing is tested.
+    t.dep_column = false;
+    for (const auto& x : rankGroups(t, s, RankBy::Pc, {}, 0, 4.5f)) EXPECT_FALSE(x.dep_tested);
+}
+
+TEST(KeyDep, CheckWarnsOnControlFlowAndEmptyFlips) {
+    InstrTimeline t = threeIterations();
+    t.dep_column = true;
+    EXPECT_TRUE(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0).isEmpty());
+    t.strings.push_back("v62 c61");
+    t.rows[6].dep = static_cast<uint32_t>(t.strings.size() - 1);
+    t.rows[6].dep_kind = KeyDep::Control;
+    QStringList w = checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0);
+    ASSERT_EQ(w.size(), 1);
+    EXPECT_TRUE(w[0].contains("key bit 61 from row 6")) << w[0].toStdString();
+    EXPECT_TRUE(w[0].contains("not constant-time"));
+
+    t.meta["dep"] = QJsonObject{{"bits", QJsonArray{62, 61}}, {"patched", QJsonArray{2, 0}}};
+    w = checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0);
+    ASSERT_EQ(w.size(), 2);
+    EXPECT_TRUE(w[1].contains("key bit 61 found nothing")) << w[1].toStdString();
+    // A file without the column is not checked for either.
+    t.dep_column = false;
+    EXPECT_TRUE(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0).isEmpty());
+}
+
 // --- Saved mappings ---
 
 TEST(Mapping, RoundTrip) {
@@ -598,6 +997,23 @@ TEST(Mapping, RoundTrip) {
     EXPECT_FALSE(mappingFromJson(QJsonObject{}, keep, clock, rate, err));
 }
 
+TEST(Mapping, TriggerLatencyKept) {
+    const TimelineMap m = mapR(625.0 / 7.37, 10000 + 15 * 625.0 / 7.37);
+    double clock = 0, rate = 0, latency = -1;
+    QString err;
+    TimelineMap back;
+    ASSERT_TRUE(mappingFromJson(mappingToJson(m, 7.37, 625, 15), back, clock, rate, err, &latency));
+    EXPECT_EQ(latency, 15);
+    EXPECT_EQ(back.origin, m.origin);
+    // A mapping saved before the setting existed: no latency.
+    QJsonObject old = mappingToJson(m, 7.37, 625);
+    old.remove("latency_cycles");
+    latency = -1;
+    ASSERT_TRUE(mappingFromJson(old, back, clock, rate, err, &latency));
+    EXPECT_EQ(latency, 0);
+    EXPECT_TRUE(mappingFromJson(old, back, clock, rate, err));   // not asked for
+}
+
 TEST(Mapping, KeyFollowsCaptureAndEmulation) {
     QTemporaryDir dir;
     QDir(dir.path()).mkpath("a");
@@ -611,6 +1027,56 @@ TEST(Mapping, KeyFollowsCaptureAndEmulation) {
     InstrTimeline t2 = t;
     t2.meta["set"] = QJsonArray{"g_sca_trig_first=61:2"};
     EXPECT_NE(k, mappingKey(dir.filePath("a"), t2, "x.csv"));
+}
+
+// The dialog drops its anchors exactly when the capture's mapping key would change.
+TEST(Mapping, SameCaptureDirMatchesTheKey) {
+    QTemporaryDir dir;
+    QDir(dir.path()).mkpath("a");
+    QDir(dir.path()).mkpath("b");
+    InstrTimeline t = threeIterations();
+    t.meta["elf_sha256"] = "ab";
+    const QString a = dir.filePath("a"), b = dir.filePath("b");
+    const QString a2 = dir.filePath("b/../a/");
+    const QString none = dir.filePath("missing");
+    for (const auto& [x, y] : std::vector<std::pair<QString, QString>>{
+             {a, a}, {a, a2}, {a, b}, {a, QString()}, {QString(), QString()}, {none, none + "/"}, {none, a}})
+        EXPECT_EQ(sameCaptureDir(x, y), mappingKey(x, t, "x.csv") == mappingKey(y, t, "x.csv")) << x.toStdString() << " " << y.toStdString();
+    EXPECT_TRUE(sameCaptureDir(a, a2));
+    EXPECT_FALSE(sameCaptureDir(a, b));
+    EXPECT_FALSE(sameCaptureDir(a, QString()));
+    EXPECT_TRUE(sameCaptureDir(QString(), QString()));
+}
+
+TEST(Mapping, KeyFollowsOptInCycleModel) {
+    QTemporaryDir dir;
+    InstrTimeline t = threeIterations();
+    t.meta["elf_sha256"] = "ab";
+    const QString old = mappingKey(dir.path(), t, "x.csv");
+    // The historical model's flags leave the key as it was without them.
+    QJsonObject cf{{"refill_on_pc_write", false}, {"fetch_line_bytes", 16}, {"flash_contention", false},
+                   {"branch_compare_penalty", false}, {"skipped_cost", 0}};
+    t.meta["cycle_flags"] = cf;
+    EXPECT_EQ(old, mappingKey(dir.path(), t, "x.csv"));
+    cf["refill_on_pc_write"] = true;
+    t.meta["cycle_flags"] = cf;
+    EXPECT_NE(old, mappingKey(dir.path(), t, "x.csv"));
+}
+
+TEST(Check, RefillModelAgainstTarget) {
+    InstrTimeline t = threeIterations();
+    EXPECT_FALSE(refillModel(t));
+    EXPECT_TRUE(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0, "sam4s-refill").isEmpty());   // no flags: not checked
+    t.meta["cycle_flags"] = QJsonObject{{"refill_on_pc_write", false}};
+    EXPECT_TRUE(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0, "sam4s").isEmpty());
+    EXPECT_TRUE(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0).isEmpty());   // no target: not checked
+    EXPECT_EQ(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0, "sam4s-refill").size(), 1);
+    EXPECT_EQ(checkTimeline(t, {}, {}, "--refill", {}, mapR(1), 0, 0, "auto").size(), 1);
+    t.meta["cycle_flags"] = QJsonObject{{"refill_on_pc_write", true}};
+    EXPECT_TRUE(refillModel(t));
+    EXPECT_TRUE(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0, "sam4s-refill").isEmpty());
+    EXPECT_TRUE(checkTimeline(t, {}, {}, "--refill", {}, mapR(1), 0, 0, "sam4s").isEmpty());
+    EXPECT_EQ(checkTimeline(t, {}, {}, {}, {}, mapR(1), 0, 0, "sam4s").size(), 1);
 }
 
 TEST(Mapping, FileStoreSurvivesGarbageAndPrunes) {
@@ -656,6 +1122,12 @@ TEST(Iterations, RealLadderTimeline) {
     for (size_t i = 0; i < t.rows.size(); i++)
         if (t.str(t.rows[i].function) == "maskScalarBitsWithRandomAndCswap") masks[iter[i]].insert(t.rows[i].call);
     for (int k = 0; k < static_cast<int>(heads.size()); k++) EXPECT_EQ(masks[k].size(), 2u) << "iteration " << k;
+    // A newer file has the exact heads: the iterations start there, a whole period apart.
+    const QJsonArray its = t.meta.value("iterations").toArray();
+    if (its.size() == static_cast<qsizetype>(heads.size())) {
+        for (qsizetype k = 1; k < its.size(); k++)
+            EXPECT_EQ(heads[k], its[k].toObject().value("row").toInt()) << "iteration " << k;
+    }
 }
 
 // --- Fitting the iterations ---
@@ -699,6 +1171,29 @@ TEST(FitRepeats, FindsTheDriftedIterations) {
     EXPECT_NEAR(pinned.sampleOf(1600), (4520 + 8640) / 2.0, 1);
 }
 
+TEST(FitRepeats, ManyIterationsEachOnItsOwnHead) {
+    // 40 heads 1000 cycles apart; R = 4 puts head k at 400 + 4000 k, but the
+    // device runs 2 % slower: 400 + 4080 k. Searched within 5 % of the distance
+    // from head 0, the window took in the neighbours from about head 20 on, and
+    // those fits were refused as not unique.
+    std::vector<int64_t> heads, at;
+    for (int k = 0; k < 40; k++) {
+        heads.push_back(100 + 1000 * k);
+        at.push_back(400 + 4080 * k);
+    }
+    const int64_t n = at.back() + 6000;
+    const std::vector<float> ref = repeatedPattern(n, at, 3000, 0.3);
+    const auto fits = fitRepeats(ref.data(), n, 0, mapR(4), heads, 500);
+    ASSERT_EQ(fits.size(), 39u);
+    for (size_t k = 0; k < fits.size(); k++) {
+        SCOPED_TRACE(k + 1);
+        EXPECT_TRUE(acceptFit(fits[k]));
+        EXPECT_NEAR(fits[k].sample, static_cast<double>(at[k + 1]), 1);
+        // Still where the map given puts it, for the stretch in the status.
+        EXPECT_DOUBLE_EQ(fits[k].predicted, 4000.0 * static_cast<double>(k + 1) + 400);
+    }
+}
+
 TEST(FitRepeats, NoiseIsNotAMatch) {
     std::mt19937 rng(7);
     std::normal_distribution<float> g(0.f, 1.f);
@@ -740,8 +1235,100 @@ TEST(FitRepeats, EdgesFlatTemplatesAndFineClocks) {
     EXPECT_NEAR(o[0].sample, 5520, 1);
 }
 
+TEST(FitRepeats, PlacesHead0FromTheFittedRate) {
+    // Heads at cycles 500, 1500, 2500 and cycle 0 at sample 0; R = 4 puts them
+    // at 2000, 6000, 10000, but the device runs 3 % slower from cycle 0 on:
+    // 2060, 6180, 10300. Head 0 pinned where the map puts it left every fit
+    // 60 samples early.
+    const std::vector<int64_t> at{2060, 6180, 10300};
+    const std::vector<float> ref = repeatedPattern(14000, at, 3000, 0.3);
+    const TimelineMap m = mapR(4);
+    RepeatFit z;
+    const auto fits = fitRepeats(ref.data(), 14000, 0, m, {500, 1500, 2500}, 500, 0.05, &z);
+    ASSERT_EQ(fits.size(), 2u);
+    EXPECT_EQ(z.cycle, 500);
+    EXPECT_DOUBLE_EQ(z.predicted, 2000);
+    EXPECT_NEAR(z.sample, 2060, 1.5);
+    EXPECT_NEAR(fits[0].sample, 6180, 1.5);
+    EXPECT_NEAR(fits[1].sample, 10300, 1.5);
+    for (const auto& f : fits) EXPECT_TRUE(acceptFit(f));
+    EXPECT_DOUBLE_EQ(fits[0].predicted, 6000);   // still the map's
+
+    // Without head0: the old behaviour, head 0 where the map has it.
+    const auto pinned = fitRepeats(ref.data(), 14000, 0, m, {500, 1500, 2500}, 500);
+    EXPECT_NEAR(pinned[0].sample, 6120, 1.5);
+
+    // An anchor at head 0 keeps it there (a fit run again doesn't move it).
+    TimelineMap a = m;
+    ASSERT_TRUE(a.addAnchor(500, 2060));
+    const auto again = fitRepeats(ref.data(), 14000, 0, a, {500, 1500, 2500}, 500, 0.05, &z);
+    EXPECT_DOUBLE_EQ(z.sample, 2060);
+    EXPECT_NEAR(again[0].sample, 6180, 1.5);
+
+    // An anchor before head 0 is the start instead of cycle 0: cycle 100 at
+    // sample 460 (the device 60 samples late there), then 3 % slower.
+    TimelineMap b = mapR(4);
+    ASSERT_TRUE(b.addAnchor(100, 460));
+    const std::vector<int64_t> at_b{460 + 1648, 460 + 1648 + 4120};   // 400 and 1400 cycles on
+    const std::vector<float> ref_b = repeatedPattern(14000, at_b, 3000, 0.3, 2);
+    fitRepeats(ref_b.data(), 14000, 0, b, {500, 1500}, 500, 0.05, &z);
+    EXPECT_NEAR(z.sample, at_b[0], 1.5);
+
+    // Nothing found: head 0 stays where the map has it.
+    std::mt19937 rng(7);
+    std::normal_distribution<float> g(0.f, 1.f);
+    std::vector<float> noise(14000);
+    for (float& v : noise) v = g(rng);
+    fitRepeats(noise.data(), 14000, 0, m, {500, 1500, 2500}, 500, 0.05, &z);
+    EXPECT_DOUBLE_EQ(z.sample, 2000);
+}
+
+TEST(FitRepeats, ConstantShiftOfHead0IsNotSeenByMatching) {
+    // Every head 15 cycles (60 samples) later than the map has it, with the
+    // nominal rate: the matching only sees the heads relative to each other,
+    // so the fits keep head 0's error. The trigger latency is what fixes it.
+    const std::vector<int64_t> at{2060, 6060, 10060};
+    const std::vector<float> ref = repeatedPattern(14000, at, 3000, 0.3);
+    RepeatFit z;
+    auto fits = fitRepeats(ref.data(), 14000, 0, mapR(4), {500, 1500, 2500}, 500, 0.05, &z);
+    EXPECT_NEAR(z.sample, 2000, 1.5);
+    EXPECT_NEAR(fits[0].sample, 6000, 1.5);
+    // With cycle 0 put 15 cycles later (origin = presamples + latency x R), all land.
+    fits = fitRepeats(ref.data(), 14000, 0, mapR(4, 60), {500, 1500, 2500}, 500, 0.05, &z);
+    EXPECT_NEAR(z.sample, 2060, 1.5);
+    EXPECT_NEAR(fits[0].sample, 6060, 1.5);
+    EXPECT_NEAR(fits[1].sample, 10060, 1.5);
+}
+
 TEST(FitRepeats, CallStarts) {
     const InstrTimeline t = threeIterations();
     EXPECT_EQ(callStartCycles(t, guessPeriodFunction(t, 3)), (std::vector<int64_t>{0, 4, 8}));
     EXPECT_TRUE(callStartCycles(t, 0).empty());
+}
+
+// rankKey is shared with the strip's per-instruction sites (the POI panel's
+// code locations): the same code gets the same key in every iteration.
+TEST(RankKey, SameCodeSameKeyAcrossIterations) {
+    InstrTimeline t = threeIterations();
+    ASSERT_TRUE(timelineHasPc(t));
+    for (const RankBy by : {RankBy::Pc, RankBy::SourceLine, RankBy::Function}) {
+        EXPECT_EQ(rankKey(t, 1, by, true), rankKey(t, 5, by, true));
+        EXPECT_EQ(rankKey(t, 1, by, true), rankKey(t, 9, by, true));
+    }
+    EXPECT_NE(rankKey(t, 1, RankBy::Pc, true), rankKey(t, 2, RankBy::Pc, true));
+    EXPECT_NE(rankKey(t, 1, RankBy::Execution, true), rankKey(t, 5, RankBy::Execution, true));
+    // A row without a line falls back to its pc; neither meets a row index.
+    EXPECT_EQ(rankKey(t, 3, RankBy::SourceLine, true), rankKey(t, 3, RankBy::Pc, true));
+    EXPECT_NE(rankKey(t, 1, RankBy::SourceLine, true), rankKey(t, 1, RankBy::Pc, true));
+    for (auto& r : t.rows) r.pc = 0;
+    EXPECT_FALSE(timelineHasPc(t));
+    EXPECT_EQ(rankKey(t, 5, RankBy::Pc, false), 5u);   // without addresses: each row its own
+}
+
+// The dialog's standing warning when a tab doesn't know its raw start.
+TEST(InstrTimeline, AxisPositionWarning) {
+    EXPECT_TRUE(axisPositionWarning(true).isEmpty());
+    const QString w = axisPositionWarning(false);
+    EXPECT_FALSE(w.isEmpty());
+    EXPECT_TRUE(w.contains("shifted"));
 }

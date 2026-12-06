@@ -29,14 +29,18 @@ namespace {
 
 // An SNR curve as a filled result tab, with .npy and figure export; `lead`
 // (if any) heads the toolbar, the buttons then sit at its right end.
+// raw_first: the raw sample of index 0, or -1 when the curve's index isn't a
+// raw sample (a pipeline that resamples); dt: seconds per raw sample.
 void showSnrTab(Workspace& ws, std::vector<float> snr, const QString& title, int color,
-                const QString& y_label, const QString& npy_caption, QWidget* lead = nullptr) {
+                const QString& y_label, const QString& npy_caption, int64_t raw_first, double dt,
+                QWidget* lead = nullptr) {
     QWidget* const win = ws.window();
     auto snr_ptr = std::make_shared<std::vector<float>>(std::move(snr));
     PlotWidget* pw = ws.addResultTab(*snr_ptr, title, themeTraceColor(color), y_label);
     pw->setTraceFilled(0, true);
     pw->setAxisLabels("Sample Index", y_label);
     pw->setThresholds(false, 0.0, 0.0);
+    if (raw_first >= 0) pw->setAxisMeta(dt, raw_first);   // the timeline places its strip from it
     pw->resetView();
 
     auto* btn_exp_npy = new QPushButton("Export .npy…");
@@ -178,7 +182,9 @@ void runSnr(Workspace& ws) {
                                     .arg(out->total)
                                     .arg(mode_str)
                                     .arg(n_classes);
-            showSnrTab(ws, std::move(out->snr), tab_title, 1, "SNR", "Export SNR as NumPy");
+            showSnrTab(ws, std::move(out->snr), tab_title, 1, "SNR", "Export SNR as NumPy",
+                       keepsSamplePositions(job_pipeline) ? eff_first_sample : -1,
+                       fileSampleInterval(job_file->header()));
         });
 }
 
@@ -259,7 +265,9 @@ void runStaticSnr(Workspace& ws) {
                     .arg(static_cast<double>(snr_max), 0, 'f', 4)
                     .arg(static_cast<double>(snr_avg), 0, 'f', 4));
             lbl_stats->setTextFormat(Qt::RichText);
-            showSnrTab(ws, std::move(out->snr), tab_title, 0, "|μ/σ|", "Export static SNR as NumPy", lbl_stats);
+            showSnrTab(ws, std::move(out->snr), tab_title, 0, "|μ/σ|", "Export static SNR as NumPy",
+                       keepsSamplePositions(job_pipeline) ? eff_first_sample : -1,
+                       fileSampleInterval(job_file->header()), lbl_stats);
         });
 }
 
