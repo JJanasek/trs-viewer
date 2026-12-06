@@ -371,8 +371,14 @@ void PoiPanel::fillTable() {
             tbl_->setItem(i, 6, number(static_cast<qlonglong>(rawOf(p.at))));
             if (dep) {
                 static const char* kDep[] = {"–", "value", "addr", "control"};
-                const uint8_t d = g.span >= 0 ? seen_track_->dep[static_cast<size_t>(g.span)] : 0;
-                tbl_->setItem(i, 7, new QTableWidgetItem(g.span < 0 ? QString() : QString(kDep[std::min<int>(d, 3)])));
+                // Empty when never compared (outside the flipped bits'
+                // iterations), as in the timeline ranking; – only when it was
+                // compared and nothing changed.
+                const size_t s = static_cast<size_t>(g.span);
+                const bool tested = g.span >= 0 && (seen_track_->dep_tested.size() != seen_track_->dep.size() ||
+                                                    seen_track_->dep_tested[s]);
+                const uint8_t d = g.span >= 0 ? seen_track_->dep[s] : 0;
+                tbl_->setItem(i, 7, new QTableWidgetItem(!tested ? QString() : QString(kDep[std::min<int>(d, 3)])));
             }
         }
     } else {
@@ -395,8 +401,8 @@ void PoiPanel::fillTable() {
     if (by_instr && tbl_->columnCount() > 7)
         tbl_->horizontalHeaderItem(7)->setToolTip(
             "What flipping a key bit changed in the instruction, from the timeline's dep column: a value, an "
-            "address, or the control flow. – = nothing, or not compared (it ran outside the flipped bits' "
-            "iterations; the Instruction Timeline's ranking tells the two apart).");
+            "address, or the control flow. – = compared, nothing changed; empty = not compared (it ran "
+            "outside the flipped bits' iterations).");
     tbl_->horizontalHeaderItem(raw_col)->setToolTip("The sample in the trace file (the plot's x axis counts from "
                                                     "the start of the computed window).");
     if (!instr)

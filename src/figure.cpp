@@ -17,6 +17,26 @@
 #include <utility>
 
 // ---------------------------------------------------------------------------
+// Text colour on a filled span
+// ---------------------------------------------------------------------------
+
+namespace {
+double relativeLuminance(const QColor& c) {
+    auto lin = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+    const QColor r = c.toRgb();
+    return 0.2126 * lin(r.redF()) + 0.7152 * lin(r.greenF()) + 0.0722 * lin(r.blueF());
+}
+} // namespace
+
+QColor readableTextOn(const QColor& bg) {
+    static const QColor dark(20, 20, 20), light(245, 245, 245);
+    const double l = relativeLuminance(bg);
+    const double on_dark = (l + 0.05) / (relativeLuminance(dark) + 0.05);
+    const double on_light = (relativeLuminance(light) + 0.05) / (l + 0.05);
+    return on_dark >= on_light ? dark : light;
+}
+
+// ---------------------------------------------------------------------------
 // Presets
 // ---------------------------------------------------------------------------
 
@@ -389,7 +409,7 @@ void renderFigure(QPainter& p, const QRectF& page, const FigureData& d, const Fi
                 if (sp.label.isEmpty() || w < 8) continue;
                 const QString t = fms.elidedText(sp.label, Qt::ElideRight, w - 2);
                 if (t.isEmpty() || t == QStringLiteral("…")) continue;
-                p.setPen(sp.color.lightness() > 140 ? QColor(20, 20, 20) : QColor(250, 250, 250));
+                p.setPen(readableTextOn(sp.color));
                 p.drawText(QRectF(x1 + 1, r.top(), w - 2, r.height()), Qt::AlignVCenter | Qt::AlignLeft, t);
             }
             y += strip_row_h + 1;

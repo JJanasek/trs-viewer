@@ -108,6 +108,10 @@ struct TraceEntry {
     // reprocessed by a pipeline meant for raw samples.
     bool      no_pipeline = false;
     std::shared_ptr<std::vector<float>> mem_data; // non-null for in-memory traces
+    // mem_data's length when the plot last took it. Callers may edit the
+    // vector in place and hand the same pointer back to replaceMemTrace(), so
+    // comparing against mem_data->size() would not see a trim or cut.
+    size_t    mem_size  = 0;
     std::vector<std::shared_ptr<ITransform>> transforms;
     TraceCache cache;
 };
@@ -133,6 +137,21 @@ struct InstructionTrack {
     // 3 the control flow changes when a key bit is flipped. Drawn as an
     // underline on the instruction row, in instructionDepColour().
     std::vector<uint8_t> dep;
+    // Parallel to dep (any other size: all tested); 1 = compared
+    // (InstrTimeline::depTested). Kept apart from dep so a "not compared"
+    // mark never reaches the underline drawing, which takes dep as a 0..3 code.
+    std::vector<uint8_t> dep_tested;
+    // Optional comparison with another timeline or another iteration of this
+    // one (modules/timeline: diffTimelines, diffIterations), parallel to
+    // instructions (any other size counts as none): 0 the same, 1 other
+    // timing, 2 not in the other. Drawn as a band along the top of the
+    // instruction row in instructionDiffColour(); zoomed out, each pixel
+    // column shows the strongest in it, so one changed instruction stays seen.
+    std::vector<uint8_t> diff;
+    // Where the other has instructions this one lacks (plot samples, sorted):
+    // a tick across the instruction row in instructionDiffColour(3). Drawn
+    // with or without diff.
+    std::vector<double> diff_gaps;
     // Optional, parallel to instructions (any other size counts as none): the
     // code location of each instruction (the same key for the same pc, or
     // file:line, in every iteration; see rankKey in modules/timeline) and the
@@ -146,6 +165,9 @@ struct InstructionTrack {
     // [r1, #4]", or its address), for lists of sites; empty = use label.
     std::function<QString(const Span&)> site_label;
     std::vector<double> anchors;        // pinned positions, drawn as markers
+    // Optional, parallel to anchors (any other size: none): the tooltip of
+    // each marker, e.g. "anchor: cycle C -> sample S".
+    std::vector<QString> anchor_tips;
     // A value shows a little after the instruction that produces it: a curve
     // value at sample x belongs to the instruction at x - value_lag (samples).
     // The heat and the ranking use it; so must anything that names the
@@ -157,6 +179,9 @@ struct InstructionTrack {
 };
 // The underline colour of a key-bit dependency (InstructionTrack::dep).
 QColor instructionDepColour(uint8_t dep);
+// The colour of a difference (InstructionTrack::diff): 1 other timing,
+// 2 not in the other, 3 only in the other (diff_gaps); invalid for 0.
+QColor instructionDiffColour(uint8_t diff);
 // Whether the track's site / iteration run parallel to its instructions (a
 // list of another size counts as none, as for dep).
 bool instructionTrackHasSites(const InstructionTrack& t);
@@ -222,6 +247,9 @@ public:
     void setTraceFilled(int idx, bool filled);
     // Axis labels drawn outside the plot area (empty = none).
     void setAxisLabels(const QString& x_label, const QString& y_label);
+    // The y label set above: says what a result curve is (the timeline's
+    // ranking scales its threshold by it: a t-test, an SNR, a correlation).
+    const QString& axisLabelY() const { return axis_label_y_; }
 
     // Stacked mode: draw each visible trace in its own non-overlapping
     // horizontal lane (independently auto-scaled) instead of overlaying them
@@ -372,6 +400,9 @@ signals:
     // Alt+Left/Right (delta -1/+1) on the plot while the strip is shown: the
     // same code in the previous or next iteration.
     void instructionSibling(int delta);
+    // Esc on the plot cleared the highlighted range (setHighlightBand): what
+    // made it (a selected instruction) is no longer shown.
+    void highlightCleared();
     // A curve was added, replaced or removed, or the axis meta changed: what
     // reads memTrace() or the axis (the instruction ranking) should look again.
     void dataChanged();

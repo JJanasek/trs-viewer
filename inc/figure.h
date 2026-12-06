@@ -33,6 +33,11 @@ struct FigureBand {          // labelled region, e.g. a pattern
     QColor  color;
 };
 
+// Black or white text, whichever contrasts more with bg by WCAG relative
+// luminance. HSL lightness misjudges saturated colours: amber and the
+// Store colour came out with white text at about 2:1.
+QColor readableTextOn(const QColor& bg);
+
 struct FigureTrackSpan {     // a call or instruction of the instruction strip
     double  x0 = 0, x1 = 0;
     QString label;

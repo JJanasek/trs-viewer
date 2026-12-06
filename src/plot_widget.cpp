@@ -1,6 +1,7 @@
 #include "plot_widget.h"
 #include "theme.h"
 #include "figure_dialog.h"
+#include "figure.h"
 #include <QContextMenuEvent>
 #include <QMenu>
 
@@ -231,12 +232,15 @@ void PlotWidget::replaceMemTrace(int idx, std::shared_ptr<std::vector<float>> da
     if (idx < 0 || idx >= static_cast<int>(traces_.size())) return;
     auto& te = traces_[static_cast<size_t>(idx)];
     if (!te.mem_data) return;
-    // A curve of another length (trimmed, cropped) no longer starts where the axis meta says.
-    if (data && data->size() != te.mem_data->size()) {
+    // A curve of another length (trimmed, cropped) no longer starts where the
+    // axis meta says. Compare with the length stored when the plot last took
+    // the curve: the caller may have edited this very vector in place.
+    if (data && data->size() != te.mem_size) {
         meta_known_ = false;
         meta_raw_offset_ = 0;   // stale: figures would label the curve from the old start
     }
     te.mem_data    = std::move(data);
+    if (te.mem_data) te.mem_size = te.mem_data->size();
     te.cache.valid = false;
     total_samples_ = 0;
     for (const auto& t : traces_)
@@ -425,6 +429,7 @@ void PlotWidget::addTrace(std::shared_ptr<std::vector<float>> data,
 {
     TraceEntry te;
     te.mem_data    = std::move(data);
+    te.mem_size    = te.mem_data ? te.mem_data->size() : 0;
     te.color       = color;
     te.label       = label.isEmpty() ? QString("T-statistic") : label;
     te.no_pipeline = no_pipeline;
@@ -706,13 +711,24 @@ QColor instructionDepColour(uint8_t dep) {
     }
 }
 
+QColor instructionDiffColour(uint8_t diff) {
+    // Yellow, green and cyan: apart from the heat ramp (amber to magenta) and
+    // from the dependency underline (blue, magenta, orange).
+    switch (diff) {
+    case 1: return QColor(0xFF, 0xD6, 0x0A);
+    case 2: return QColor(0x2D, 0xC6, 0x53);
+    case 3: return QColor(0x00, 0xB4, 0xD8);
+    default: return {};
+    }
+}
+
 void PlotWidget::drawTrack(QPainter& p, const QRect& pr) {
     const QRect tr = trackRect(pr);
     p.fillRect(tr, theme_.bg_plot);
     const double vs = static_cast<double>(view_start_), len = static_cast<double>(view_end_ - view_start_);
     if (len <= 0 || pr.width() <= 0) return;
     const auto& pal = track_->palette;
-    // Opaque, so the label colour below can be picked from its lightness.
+    // Opaque, so the label colour below can be picked from its luminance.
     const QColor cold = QColor::fromRgbF(theme_.bg_plot.redF() * 0.7f + theme_.axis_text.redF() * 0.3f,
                                          theme_.bg_plot.greenF() * 0.7f + theme_.axis_text.greenF() * 0.3f,
                                          theme_.bg_plot.blueF() * 0.7f + theme_.axis_text.blueF() * 0.3f);
@@ -763,7 +779,7 @@ void PlotWidget::drawTrack(QPainter& p, const QRect& pr) {
             if (track_->label && w > 14) {
                 const QString t = fm.elidedText(track_->label(x, fn), Qt::ElideRight, static_cast<int>(w) - 4);
                 if (t.isEmpty() || t == QStringLiteral("…")) continue;
-                p.setPen(c.lightness() > 140 ? QColor(20, 20, 20) : QColor(245, 245, 245));
+                p.setPen(readableTextOn(c));
                 p.drawText(QRectF(x1 + 2, r.top(), w - 4, r.height()), Qt::AlignVCenter | Qt::AlignLeft, t);
             }
         }
@@ -801,16 +817,59 @@ void PlotWidget::drawTrack(QPainter& p, const QRect& pr) {
             }
         }
     }
+    // A comparison: a 3 px band along the top of the instruction row (the
+    // function row when it is alone), pooled per pixel column as the dep
+    // underline is, and a tick where the other has instructions this lacks.
+    {
+        const QRect dr = ir.isNull() ? fr : ir;
+        const auto& list = track_->instructions;
+        const auto& diff = track_->diff;
+        if (!dr.isNull() && !diff.empty() && diff.size() == list.size()) {
+            const QRect band(dr.left(), dr.top(), dr.width(), 3);
+            const auto [a, b] = spansIn(list, vs, static_cast<double>(view_end_));
+            if (static_cast<int64_t>(b - a) > pr.width()) {
+                if (b - a <= 2'000'000)
+                    for (int x = 0; x < pr.width(); x++) {
+                        const auto [i0, i1] = spansIn(list, vs + x * len / pr.width(), vs + (x + 1) * len / pr.width());
+                        uint8_t m = 0;
+                        for (size_t i = i0; i < i1; i++) m = std::max(m, diff[i]);
+                        if (m) p.fillRect(band.left() + x, band.top(), 1, band.height(), instructionDiffColour(m));
+                    }
+            } else {
+                for (size_t i = a; i < b; i++) {
+                    if (!diff[i]) continue;
+                    const double x1 = std::max(toX(list[i].start), static_cast<double>(band.left()));
+                    const double x2 = std::min(toX(list[i].end), static_cast<double>(band.right() + 1));
+                    p.fillRect(QRectF(x1, band.top(), std::max(1.0, x2 - x1 - (x2 - x1 > 3 ? 1.0 : 0.0)), band.height()),
+                               instructionDiffColour(diff[i]));
+                }
+            }
+        }
+        if (!dr.isNull())
+            for (auto it = std::lower_bound(track_->diff_gaps.begin(), track_->diff_gaps.end(), vs);
+                 it != track_->diff_gaps.end() && *it <= static_cast<double>(view_end_); ++it) {
+                const double g = *it;
+                const int x = static_cast<int>(std::floor(toX(g)));
+                p.fillRect(QRect(std::min(x, dr.right() - 1), dr.top(), 2, dr.height()), instructionDiffColour(3));
+            }
+    }
     // The highlighted range, outlined on its row; with both rows, its call too.
     // The band is on the curve (lagged); on the strip it outlines the
     // instructions its values belong to, value_lag earlier.
     const QRect hr = ir.isNull() ? fr : ir;
     if (highlight_end_ > highlight_start_) {
         const double lag = track_->value_lag;
-        outline(hr, highlight_start_ - lag, highlight_end_ - lag, QPen(QColor(255, 255, 255), 2));
+        // In the theme's text colour with a 1 px halo of the background on
+        // each side: white alone vanished on the light theme (about 1.6:1),
+        // and either colour alone vanishes on a span of its own lightness.
+        auto haloed = [&](const QRect& r, double s, double e, int w) {
+            outline(r, s, e, QPen(theme_.bg_plot, w + 2));
+            outline(r, s, e, QPen(theme_.legend_text, w));
+        };
+        haloed(hr, highlight_start_ - lag, highlight_end_ - lag, 2);
         if (both)
             if (const TrackSpan* c = spanAt(track_->functions, highlight_start_ - lag))
-                outline(fr, c->start, c->end, QPen(QColor(255, 255, 255), 1));
+                haloed(fr, c->start, c->end, 1);
     }
     // The span under the pointer.
     if (hover_end_ > hover_start_) {
@@ -823,8 +882,10 @@ void PlotWidget::drawTrack(QPainter& p, const QRect& pr) {
     // Anchors: small diamonds on the lower edge of the instruction row.
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
-    p.setPen(Qt::NoPen);
-    p.setBrush(QColor(61, 220, 151));
+    // A dark outline keeps the diamond apart from any span colour; the fill
+    // is darker on the light theme, where the bright green had little contrast.
+    p.setPen(QPen(QColor(20, 20, 20), 1));
+    p.setBrush(theme_.bg_plot.lightness() < 128 ? QColor(61, 220, 151) : QColor(0, 150, 95));
     for (const double s : track_->anchors) {
         const double x = toX(s);
         if (x < pr.left() || x > pr.right()) continue;
@@ -1764,6 +1825,20 @@ void PlotWidget::mouseMoveEvent(QMouseEvent* e) {
         const QRect pr = plotRect();
         const QRect hit = trackRect(pr).adjusted(0, -2, 0, 4);
         if (hit.contains(e->pos())) {
+            // An anchor's marker first: it sits on top of the instruction
+            // row and says what it pins, which the span's tooltip doesn't.
+            const QRect ar = (trackInsRect(pr).isNull() ? trackFnRect(pr) : trackInsRect(pr));
+            if (track_->anchor_tips.size() == track_->anchors.size() && e->pos().y() >= ar.bottom() - 8) {
+                const double vs = static_cast<double>(view_start_), len = static_cast<double>(view_end_ - view_start_);
+                for (size_t i = 0; len > 0 && i < track_->anchors.size(); i++) {
+                    const double x = pr.left() + (track_->anchors[i] - vs) * pr.width() / len;
+                    if (std::fabs(x - e->pos().x()) > 4) continue;
+                    setHover(nullptr, false);
+                    QToolTip::showText(e->globalPosition().toPoint(), track_->anchor_tips[i], this,
+                                       QRect(static_cast<int>(x) - 4, ar.bottom() - 8, 9, 10));
+                    return;
+                }
+            }
             bool fn = false;
             const auto* sp = trackSpanAt(e->pos().x(), e->pos().y(), pr, fn);
             setHover(sp, fn);
@@ -1927,6 +2002,13 @@ void PlotWidget::keyPressEvent(QKeyEvent* ev) {
             ev->accept();
             return;
         }
+    }
+    // Esc drops the highlighted range, so the plot can be read without it.
+    if (ev->key() == Qt::Key_Escape && hasHighlight()) {
+        setHighlightBand(0, 0);
+        emit highlightCleared();
+        ev->accept();
+        return;
     }
     // Before the plain arrows below, which would take Alt+arrow as a step too.
     if (track_ && (ev->modifiers() & Qt::AltModifier) &&

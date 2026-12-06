@@ -27,7 +27,11 @@ captured trace exactly** (the first one marked ok; pick another with
 capture host drew (regenerated from `host_seed` with the host's
 `x25519_host.py`, found above the ELF, or in `SCASIM_HOST_DIR`), and runs
 the N scalar multiplications before trace N, because key update and the PRNG
-advance on every run (about 3 s each; at most 64 unless `--max-replay`). A
+advance on every run. Those earlier runs are not recorded, and the emulator
+runs them without its per-instruction hooks, so each takes about 0.05 s
+(it was about 3 s): trace 20 replays in a few seconds. At most 1000 earlier
+runs unless `--max-replay` (it was 64). The results are the same, and the
+firmware's labels still match. A
 `capture_static.py` capture is replayed in the host's own order: `dev_seed`
 (with `--reseed never` or `once`), the key, the public-key check run of the
 base point when the key is the host's, then per trace its key, point and,
@@ -45,7 +49,12 @@ then compares what the firmware recorded in `g_sca_labels` (`s_eff`, `s_prep`,
 `itoh`, `r_prep`, `itoh64`, `lambda`, …) with the trace's row in `labels.npz`
 (a capture may store lambda as `lam`; both names are checked, and labels
 saved as wider words, such as `uint32`, are compared as their little-endian
-bytes). The
+bytes; a row stored wider than its firmware field, as capture_static
+stores the 8-byte `r` and the 12-byte `r_prep`, `itoh64` and `itoh64_sh` in
+32 bytes, is compared over the field only when the extra bytes are zero;
+a `lambda` or `x0` column that is zero in every trace is skipped,
+because capture_static allocates those zeroed and fills them only with
+`--region lambda`, while the firmware always writes them). The
 status says "Trace 0 replayed: the firmware's labels match the capture's";
 when they don't, a warning names the labels that differ, because the
 emulated code may then not be what the device ran. On the stock ladder64
@@ -91,8 +100,11 @@ x.timeline.csv` (or `python -m scasim.api ... --timeline x.timeline.csv`),
 then **Open…**.
 
 **Is it the right timeline?** The file's header says what it was emulated
-from, and the dialog compares it with what is set up now. A red line under
-the status names what differs, with the full list in its tooltip:
+from, and the dialog compares it with what is set up now. Red lines under
+the status name what differs, most severe first: a replay that didn't
+reproduce the trace, then a file cut short, then a setup that differs, then
+a timeline that doesn't fit the plot, then what the dependency column found
+about the code. Up to three are shown; the full list is in the tooltip:
 
 - another build of the firmware (the ELF's SHA-256 differs);
 - another function, other `--set` values (e.g. `g_sca_trig_first: timeline
@@ -111,8 +123,19 @@ the status names what differs, with the full list in its tooltip:
   a wrong region, iterations or clock. Only checked when the plot's x axis is
   in raw samples.
 
-With a warning the button reads **Emulate again**: one click makes a matching
-timeline. Files without these header fields are not checked.
+When emulating again would fix a warning (another build, function,
+arguments, window or cycle model, or a file cut short) the button reads
+**Emulate again**: one click makes a matching timeline. A replay that didn't
+match, a timeline that doesn't fit the plot or a finding about the code
+doesn't change it: emulating the same setup again gives the same result.
+Files without these header fields are not checked.
+
+**Status lines.** Each step has its own: the line next to **Emulate** is
+about the source (emulating, loading, filling in a capture), the line under
+**Fit iterations** about the alignment (a restored alignment, the fit's
+result, a measured clock, the latency's lead-in), and the line next to
+**Find** about the ranking and moving around in it (the lag scan, a search,
+Alt+arrows). So loading a timeline no longer hides the fit's result.
 
 The strip needs to know which raw sample the tab's first point is. The trace
 tab, Average, t-test (also after **Trim**, which moves the start by the
@@ -129,6 +152,24 @@ start of the analysed window.
 is taken from the plot's file when it has a sample interval; set the
 **Clock** of the device and **Cycle 0 at sample** (the code usually starts
 some cycles after the trigger).
+
+**Measure** (next to Clock) measures the clock from the trace: every cycle
+switches, so a mean trace has a narrow line at the clock frequency. It works
+on the same trace as Fit iterations (its **on** choice, below: the mean of
+the first 64 traces of the active trace tab, or this tab's curve when it is
+an average) and looks for the strongest frequency within ±3 % of the Clock
+box, in a Hann-windowed, zero-padded FFT of up to the first 4M samples,
+placed between bins by a parabola through the log magnitudes (a fraction
+of a bin: on synthetic traces of 300k samples at 625 MS/s, within 100 Hz). It sets Clock when the line stands at least
+10 dB above the rest of the band, and otherwise leaves it and says so (a
+t-test or SNR curve has no such line); a strongest frequency on the band's
+edge means the clock is outside it. A crystal's nominal value can be off:
+on the CW308 SAM4S the FFT gives about 7.3635 MHz, not 7.37 (0.09 %, about
+5 cycles per 5,000-cycle ladder iteration). The answer is in the units of
+the Sample rate: a wrong sample rate gives a clock off by the same factor,
+but R = rate / clock comes out right. Clock has 6 decimals (1 Hz) for it.
+With two or more anchors, the timeline between them follows the anchors,
+not the Clock: fit again (or clear them) for a new clock to take effect.
 
 In a trigger or gate window, cycle 0 is the first instruction after the store
 that raises the trigger, and neither trigger store is a row (the meta says
@@ -160,8 +201,11 @@ the call stubbed out and counts the cycles from the trigger to the entry)
 and writes it to the timeline's meta (`lead_in`). When that timeline loads,
 **Cycle 0 at sample** moves later by it (on top of the trigger latency), and
 the status says how many cycles. Loading a timeline without one moves it
-back. A restored alignment already has the lead-in in its cycle 0 and is
-left as saved. Timelines from an older emulator have no `lead_in`: add the
+back. A saved alignment keeps the lead-in its cycle 0 was set with; restoring
+it on a timeline with another lead-in (the same window emulated again by a
+newer sca-sim-trace, say) moves cycle 0 and the anchors by the difference,
+and the status says so. Alignments saved before this was kept count as no
+lead-in. Timelines from an older emulator have no `lead_in`: add the
 lead-in to **Trigger latency** by hand, or pin an anchor. The capture
 status line says this when it fills in a `full` capture.
 
@@ -171,8 +215,22 @@ percent short of the device. **Anchors** correct it: select an instruction
 **Pin selected to P1** at the point marked with the Measure tool. Between two
 anchors the timeline is stretched to fit; beyond them it keeps the slope of
 the nearest pair. Changing **Cycle 0 at sample** moves the anchors with it.
-**Clear** removes them all. Repeated code (loop iterations, found with
+In the list, double-click an anchor to select its instruction and show it
+on the plot; **Delete** (or **Remove**) removes the selected one, and the
+next one is selected so you can keep pressing it. **Clear** removes them
+all. On the strip, an anchor is a green diamond with a dark outline at the
+bottom of the instruction row; hover it for its cycle and sample. Repeated code (loop iterations, found with
 [Patterns](patterns.md) or [cross-correlation](xcorr.md)) makes good anchors.
+
+**How straight the anchors lie.** With two anchors or more, the text after
+R shows the rate they give (the least-squares line through them, and the
+clock that rate means) and, from three on, how many cycles rms they lie off
+that straight line. Each anchor in the list says how far it is off the line
+(in cycles, `+` when later), and an anchor Fit iterations pinned shows its
+match's NCC, as long as it stays where the fit put it. A clock error alone
+puts every anchor on the line; what is left is the emulator's timing being
+off locally (a few cycles per call), or an anchor in the wrong place: one
+far off when its neighbours are not is worth a look.
 
 **Cycle model.** By default (`sam4s`) a return by `pop {..,pc}` or `ldr pc` is
 charged no pipeline refill, while the SAM4S pays about 2 cycles for each:
@@ -185,7 +243,7 @@ model ran (`cycle_flags`).
 **Fit iterations** pins the later iterations for you. The device runs the
 same constant-time code in each iteration, so a mean trace repeats: the
 first iteration's stretch of it (800 cycles from the start of the function in
-**Iterations of**, below) is looked for near each later iteration, by
+**Iterations of**, the row just above the Fit button; see below) is looked for near each later iteration, by
 normalised cross-correlation, first on block means of about 4 samples a
 cycle, then at full resolution. The iterations are fitted in order, each
 predicted from the mapping with the ones already found pinned, and searched
@@ -208,9 +266,12 @@ anchors are cleared, so it never brings one timeline's anchors to another.
   only give the later iterations relative to iteration 0 (its own stretch is
   the template), so it is put where cycle 0 (or the last anchor before it)
   reaches at the fitted rate: as if the device ran that much slower or faster
-  from there on. All the fits move with it, and the status says how far it
-  moved. An anchor on iteration 0 keeps it where it is (so fitting again
-  doesn't move it; pin it by hand if the code before it drifts differently).
+  from there on. With anchors only after iteration 0, it is reached back from
+  the first of them instead. All the fits move with it, and the status says
+  how far it moved. An anchor on or inside iteration 0 (before iteration 1)
+  keeps it where the mapping has it (so fitting again doesn't move it; pin it
+  by hand if the code before it drifts differently). If iteration 0's fitted
+  place would still clash with a pin, nothing is fitted and the status says so.
   An offset common to everything, such as the trigger latency, can't be seen
   this way: set **Trigger latency** (or Cycle 0 at sample) first.
 
@@ -250,6 +311,8 @@ yet: the old capture's anchors are never saved under the new one.
   In a timeline emulated with `--inline` (add it to the **Arguments**), code
   the compiler inlined says which function it came from ("inlined from
   fe25519_add"), here and in the selection line.
+  In a timeline emulated with **Record values**, it also shows the values
+  the instruction wrote (see [Emulated values](#emulated-values)).
   The span under the pointer is shaded faintly across the plot, so you see
   which part of the curve holds its values, and the pointer becomes a hand.
   Click an instruction to highlight it across the plot, or a call to zoom in
@@ -261,21 +324,34 @@ yet: the old capture's anchors are never saved under the new one.
   click on the strip): **Left/Right** step to the previous or next
   instruction, keeping it in view; **Shift+Left/Right** to the previous or
   next call, zoomed to; **Alt+Left/Right** to the same code in the previous
-  or next iteration (the same address, or the same source line with *Rank
-  by: Source line*; when it runs several times in an iteration, the k-th
-  run goes to the k-th). Where there is none, the status line says so. In
+  or next iteration: the same address whatever *Rank by* says, so an extra
+  multiply that runs only for a 1 bit doesn't shift it onto another
+  instruction of the function or line (when it runs several times in an
+  iteration, the k-th run goes to the k-th). Only an old timeline without
+  addresses steps by function or source line, by position. Where there is none, the status line next to
+  **Find** says so. **Esc** clears the highlight (and the selection). In
   the ranking table the arrow keys walk the rows, selecting each, and
   Left/Right walk a row's iteration cells.
+- **Find** (above the table, or **Ctrl+F**): type a mnemonic or a part of
+  one (`umaal`, `ldr r3`), a function, an address (`0x80001a4`) or a source
+  line (`fe25519.c:118`, or `:118` in any file) and press **Enter** or
+  **F3** for the next match after the highlighted instruction, wrapping
+  around; **Shift+Enter** or **Shift+F3** for the previous one. The match is
+  selected and shown on the plot as a click on the strip would.
+- **Contrast.** Labels inside a span are black or white, whichever contrasts
+  more with its colour (by relative luminance, as WCAG measures it), on
+  screen and in exported figures: amber and the store colour get black. The
+  highlight outline is in the theme's text colour with a thin halo of the
+  background, so it shows on both themes and on any span colour.
 - **Colour:** *kind* colours instructions by multiply, load, store, branch
   and ALU, and calls by function. *|value|* (the default) colours each
   instruction by the largest |value| of the plot's main curve credited to
   it (the same scores as the ranking below), and each call by its hottest
-  instruction: dim grey under **Above**, then amber through red to magenta
+  instruction: dim grey under **Leak if |value| ≥**, then amber through red to magenta
   at the largest value. A one-cycle leak stays visible zoomed out, because a
   pixel shows the hottest instruction in it, and hovering or clicking that
   pixel picks it. On a raw trace tab (no result
-  curve) the strip keeps the kind colours; set **Above** to the method's
-  scale (4.5 for a t-test, lower for SNR).
+  curve) the strip keeps the kind colours.
 - On a result tab, the table ranks code by the largest |value| of the plot's
   main curve: its first curve, except on a live t-test tab showing earlier
   snapshots, where it is the current one, not the faded overlays (the line above the table says so; on a raw trace tab it says
@@ -283,6 +359,17 @@ yet: the old capture's anchors are never saved under the new one.
   that ran **Lag** cycles before it (default 1: a value shows a little after
   it is produced). A wrong lag points at a neighbour rather than smearing
   over two, so check the neighbours shown with the selection.
+- **Scan** (next to Lag) scores the curve at each lag from 0 to 6 cycles in
+  half-cycle steps and sets the one whose values over the leak threshold fall on the
+  same code location in every iteration (it needs **Iterations of**). With a
+  key-bit dependency column, the lag with the most such locations that
+  depend on the key wins first. Without one, be aware that in straight-line
+  constant-time code a wrong lag moves a peak onto the same neighbour in
+  every iteration, which is just as consistent: the status line then says
+  how many lags tie (the smallest is kept). Only where an instruction's
+  length differs between iterations does consistency alone pick the lag.
+  Hover the status line next to **Find** for the counts at each lag. The lag is not saved
+  per capture.
 - **Rank by:** *Each run* lists every executed instruction on its own;
   *Address (PC)*, *Source line* and *Function* put the runs of the same code
   together (rows without a source line fall back to their address; a
@@ -302,11 +389,41 @@ yet: the old capture's anchors are never saved under the new one.
   (its tooltip the best run). Code that runs outside the iterations keeps
   its best. With two or more iterations (up to 1024), an **iterations
   above** column counts the iterations whose best value is at or over
-  **Above** out of those the code ran in, in bold when it is all of them.
-- **Above** (4.5 for a t-test) marks the iteration values at or over it in
-  bold red, and **runs above** counts the runs at or over it out of those
-  scored.
-- **Iterations of:** the function called once per iteration, which splits the
+  **Leak if |value| ≥** out of those the code ran in, in bold when it is all of them.
+- **Leak if |value| ≥** (the leak threshold) marks the iteration values at or over it in bold red, and
+  **runs above** counts the runs at or over it out of those scored. With
+  **auto** (the default unless a threshold other than 4.5 was kept from
+  before) it is set from the curve each time the strip is placed: 4.5 on a
+  t-test (as TVLA uses), and on other curves 4.5 standard deviations of
+  their noise. What a curve is comes from its y-axis label: `t-value`,
+  `|t|-value`, a POI tab's `T` and the distance-correlation z are t-tests;
+  `SNR`, `|μ/σ|`, `SOSD` and `F` are SNR-like; `Correlation r` and `CORR`
+  are correlations. The noise is estimated robustly from the curve itself
+  (nearly every sample is noise): a signed curve from the median of
+  |value| (/0.6745), a curve that is never negative (an SNR) from its
+  median and median absolute deviation, tested above the median. So a CPA
+  tab over 10,000 traces gets about 0.045 and the strip is no longer blank
+  there. Typing a value turns **auto** off.
+- **max |value| / size-corrected** (next to the sort): a group's max over
+  more samples is larger by chance, so plain max |value| favours long
+  instructions, code that runs often and whole functions: over 19,000
+  noise samples the max is about 4.3 already. *size-corrected* sorts by
+  how unlikely the max is for the number of cycles it covers: -log10 of the
+  Šidák-corrected p, 1 - (1 - p)^m, with p that of one value under the
+  noise model above and m the cycles covered (samples / samples per cycle,
+  since samples within a cycle are strongly correlated; at least 1). The
+  **-log10 p** column shows it (2 = p 0.01), max |value| stays as a
+  column, and rows under 2 are grey. With *median* or *worst iteration*
+  each iteration's max is corrected for that iteration's cycles, then the
+  median or worst is taken. The line above the table gives what chance
+  alone reaches for a typical group here and for one cycle (the median of
+  the null max). It is an approximation: real curves are not exactly
+  normal and neighbouring cycles are not independent, so treat -log10 p as
+  a ranking, not an exact probability. Without an estimate of the noise
+  (a constant curve), the table falls back to max |value| and says so.
+
+- **Iterations of** (in the alignment group, with the fit that needs it):
+  the function called once per iteration, which splits the
   timeline into iterations. It is guessed as the function called exactly as
   many times as there are iterations whose calls cover the most cycles
   (`curve25519_ladderstep` for 62 to 60). In a gated window, which opens
@@ -339,6 +456,58 @@ yet: the old capture's anchors are never saved under the new one.
   figure has columns (instructions, zoomed out) is left out; zoom in to get
   it.
 
+### Long timelines
+
+A timeline of all 255 ladder iterations has millions of rows. Reading the
+CSV, placing the strip, scoring the curve and ranking all run in the
+background, so the window stays responsive. While they run, the strip and
+the table keep showing the last result. After a few hundred milliseconds
+the line above the table says what is being worked on. Edits to Clock,
+Sample rate, Cycle 0, Latency, Lag or the leak threshold wait until you stop typing,
+then start one rebuild. A newer rebuild replaces one that is still running,
+and only the newest result is shown. **Lag scan** also runs in the
+background; its button stays off until the scan is done. Scoring takes one
+pass over the curve's samples (about 50 ms for 3.5 million samples
+against a million rows).
+
+## Emulated values
+
+Tick **Record values** next to **Emulate** and the emulator also saves what
+each instruction wrote (sca-sim-trace `--values`): a `.values.npz` beside the
+timeline, about 40 bytes per instruction before compression. A timeline that
+has one says "With the emulated values" in the status line, and then:
+
+- **Hovering** an instruction, and the selection line, show what it wrote:
+  `writes r3 = 0x000000ff (was 0x0000000f)` (every register a `pop` or
+  `umull` writes), the bus beats (`loads [0x20000010] = 0x00000007`, every
+  beat of a `push`, `pop`, `ldm` or `stm`), and `HW 8, HD 4`: the Hamming
+  weight of what it wrote and the Hamming distance from what the registers
+  held before. A store gets the weight of the data it stored and no
+  distance (the memory it overwrote isn't recorded). An instruction that
+  wrote nothing (a compare, a branch) has none of these lines.
+- **Show predicted** (under the selection line) adds a curve to the plot:
+  for each sample, the Hamming weight (or, with the box beside it, the
+  distance) of what the instruction behind that sample wrote. "Behind" is
+  as the ranking takes it, **Lag** cycles earlier. It is scaled onto the
+  plot's main curve by a least-squares fit, so it sits on the curve's own
+  scale whatever that is (volts, ADC counts, a t-value). The fit's
+  correlation is shown as `r = 0.31 over 52000 samples (HW × 0.0021 + 0.13)`:
+  how much of the curve the Hamming-weight model explains with this
+  mapping. Compare it on a mean trace (power), or on a CPA tab. A good
+  alignment raises r, and a lag that is a cycle off lowers it. The curve has
+  gaps where an instruction wrote nothing. It follows the mapping, the lag
+  and the curve: move an anchor and it is drawn again. It needs a curve in
+  memory (a mean trace or a result tab), not a tab of raw traces. Unticking
+  it or **Remove strip** takes it off, unless another curve was added after
+  it.
+
+The values are of the one emulated run: the replayed trace (`--capture`,
+**Replay trace**), or the arguments given. They are what that trace's
+device computed only when the replay matched its labels. A timeline loaded
+without its `.values.npz`, or with one from another emulation (see the
+format below), works as before, and the status line says why the values are
+off.
+
 ## Key-bit dependency
 
 Add `--dep-bits auto` to the **Arguments** of a replayed capture
@@ -346,13 +515,16 @@ Add `--dep-bits auto` to the **Arguments** of a replayed capture
 trace again once per recorded iteration, with that iteration's ladder bit
 flipped, and compares each run with the normal one. `--dep-bits 61` or
 `62-61` picks bits. The flip patches the bit sequence that drives the cswap
-(`s_prep`, or `r_prep` for the 65-bit ladder) and bit + 1 of its Itoh copy
-(`itoh_sh`, `itoh64_sh`), at the moment the firmware stores it, before the
-ladder. It is the ladder's bit that flips, not the raw key bit.
+(`s_prep`, or `r_prep` for the 65-bit ladder) at the moment the firmware
+stores it, before the ladder. It is the ladder's bit that flips, not the raw
+key bit: `s_prep[b]` is `s_eff[b] ^ s_eff[b-1]` masked, so the flip changes
+the effective key, and the iteration's opening cswap swaps the other way.
+Its closing cswap runs on the Itoh mask (`itoh_sh`), which a key flip leaves
+alone, so it stays the same in both runs.
 
 **Cost:** each bit is a whole replay. That is cheap for a capture with a seed
 per trace (one run each), but a sequential capture replays every earlier run
-again (about 3 s each, per bit). `auto` takes the recorded iterations, which
+again (about 0.05 s each, per bit). `auto` takes the recorded iterations, which
 in a gated window is usually 1-4. Without `--dep-bits` the file is the same as before.
 
 Each row then says how it changed when a bit flipped: a **value** (an
@@ -360,8 +532,17 @@ operand, result or bus value differs), an **address** (a memory address
 differs), or the **control flow** (the two runs part there: the last
 instruction both ran, the branch whose outcome differed). The emulator
 compares only the rows of the flipped bit's own iteration: after its cswap
-the whole ladder state differs, so every later row would differ. Control
-flow is marked wherever it happens, and stops the comparison.
+the whole ladder state differs, so every later row would differ. An
+iteration runs from its head (the same row as the iteration lines in the
+strip) to the next one's head. Files made before this fix started each
+iteration a few dozen rows early on the SAM4S, inside the end of the
+iteration before (the first iteration's trigger tail was taken as every
+iteration's lead-in), and left out its own last rows; emulate again to get
+exact edges. Control
+flow is marked wherever it happens, and stops the comparison: rows after
+it count as not compared, so they show no dependency rather than *–*. (The
+viewer applies this to files made before the emulator cut `rows` at the
+split, too.)
 
 Where it shows:
 
@@ -377,7 +558,7 @@ Where it shows:
 
 How to read the four cases:
 
-| peak (≥ Above) | key dep | means |
+| peak (≥ leak threshold) | key dep | means |
 |---|---|---|
 | yes | value | the expected leak: the instruction handles key-dependent data |
 | yes | – | suspicious: a lag or alignment error (check **Lag** and the anchors), or the peak is from something other than the flipped bits |
@@ -392,6 +573,58 @@ first order": a masked row with no peak is the protected case above. Also,
 the cswap swaps whole working values, so most of the ladder step after it is
 *value*. The contrast is in the rows that stay *–*: loop counters, pointer
 arithmetic and constants.
+
+## Comparing timelines
+
+The **Compare** box under the mapping compares the timeline with another one,
+or its iterations with each other. Both line up the two instruction streams
+first, so one extra row doesn't make every later row differ. Then they list
+what differs.
+
+**Iterations.** As soon as **Iterations of** splits the timeline into two or
+more iterations, a line says whether they all run the same instructions in
+the same cycles: *All 3 iterations run the same instructions in the same
+cycles*, or, in red, *Not constant time: compared with iteration 1,
+iteration 4 runs other instructions; iteration 2 takes a different number of
+cycles*. Each iteration is compared with the first iteration of the most
+common kind. In a gated or trigger window, the first iteration starts with
+the trigger's own code. The last is cut short where the window closes and
+runs into what follows the loop. A single stretch of differences at that end
+is listed as a *window edge* and is not counted. **Fit iterations** repeats
+the warning in its status line, because the fit assumes that every iteration
+looks the same. **Compare iterations** marks the differences on the strip
+and lists them.
+
+**Another timeline.** **Compare with…** opens a second CSV, for example
+another build, another input, the same trace emulated by an older
+sca-sim-trace, or a different `--refill` setting. Rows are matched by
+address when both files come from the same build. That means the same
+`elf_sha256`, or, in files without one, that no address holds a different
+instruction in the two files. Otherwise rows are matched by function, source
+line (or operands) and mnemonic. Call numbers are never compared, because
+older emulators number calls differently. A summary line gives the counts,
+for example *1 stretch differs: 1 instruction only in old.csv. 4 cycles
+shorter than old.csv (matched by address)*.
+
+On the strip, a 3 px band along the top of the instruction row marks:
+
+- **yellow:** the same instruction, with a different number of cycles
+- **green:** an instruction the other timeline doesn't run
+- **cyan tick:** the other timeline runs instructions here that this one
+  doesn't
+
+Zoomed out, a pixel shows the strongest mark in it. The tooltip gives the
+cycles on both sides, or how many instructions the other side runs there.
+The list has one row per stretch. Click a row, or move through the list with
+the arrow keys, to select that stretch's first instruction on the plot.
+**Stop comparing** removes the marks.
+
+The streams are matched by function runs first, then row by row (Myers'
+diff) inside the runs that differ. A stretch too different to match in
+reasonable time (two unrelated files) is counted as replaced: all of it as
+only in one side, then only in the other. The summary then says that its
+counts are upper bounds. Data differences (other values in the same
+instruction) are not compared yet.
 
 ## File format
 
@@ -447,8 +680,58 @@ lists what it can do.
 With `--dep-bits`, a trailing `dep` column holds each row's dependencies, one
 `v62`, `a62` or `c62` per bit (value, address, control flow), separated by
 spaces, empty for none. The meta line gets `dep_bits` (as given, so the
-`key` changes) and `dep`: `bits`, `method` (`s_prep+itoh_sh flip`),
+`key` changes) and `dep`: `bits`, `method` (`s_prep flip`, or `r_prep flip`; files made before
+this fix say `s_prep+itoh_sh flip`),
 `patched` (how many copies each flip patched; 0 means that bit's marks mean
-nothing, and a note says so) and `rows` (per bit, the rows compared). Older
+nothing, and a note says so) and `rows` (per bit, the rows compared: the bit's iteration, from its
+head in `iterations` to the next head, up to and including its `c` row if
+it has one; when no head is found, an approximate range and a note saying
+so). Older
 viewers ignore the column. The saved alignment is the same with or without
 it, because the rows are.
+
+### The values file
+
+With `--values` (and `--out x.timeline.csv`), sca-sim-trace also writes
+`x.timeline.values.npz`: the CSV's name with `.csv` replaced by
+`.values.npz`, in the same folder. The meta line then gets `values`:
+
+```
+"values":{"file":"x.timeline.values.npz","sha256":"…","rows":4844,
+          "columns":["access","addr",…],"reg_names":["lr","sp","r0",…]}
+```
+
+The rows and `key` are the same with or without it. The viewer looks for
+the file only when the meta has `values`, takes only its name (the folder is
+the CSV's, so the pair can be moved together), and uses it only when it
+belongs to the timeline. It must have the same `rows`, the same `key` in its
+own meta, and, when the timeline gives one, the same `sha256`. A stale file
+beside a timeline emulated without `--values` is ignored.
+
+The archive is NumPy `.npz` (DEFLATE). Its `meta` entry is a uint8 array
+holding JSON: `format` (`scasim-timeline-values`), `version` (1; a newer
+version is refused), `rows`, `key` (the timeline's), `reg_names` and
+`no_value` (65535). Entries with one element per timeline row:
+
+| entry | dtype | meaning |
+|---|---|---|
+| `reg`, `reg2` | int16 | the first two destination registers, an index into `reg_names`; -1 none |
+| `val`, `prev` | uint32 | `reg`'s value after and before the write |
+| `val2`, `prev2` | uint32 | `reg2`'s (64-bit multiplies) |
+| `access` | uint8 | the last bus beat: 0 none, 1 load, 2 store |
+| `addr`, `data` | uint32 | its address and data |
+| `hw` | uint16 | Hamming weight of everything the row wrote: for a store, all the data it stored (every beat); otherwise every register it wrote (not the pc or the flags) |
+| `hd` | uint16 | Hamming distance of those registers from their previous values; `no_value` for a store |
+
+`hw` and `hd` are `no_value` for a row that wrote nothing. They are 16-bit
+because a `pop {r4-r11}` can weigh 256. Two tables follow, sorted by row. A
+reader may find either one missing:
+
+| entry | dtype | meaning |
+|---|---|---|
+| `beat_row`, `beat_access`, `beat_addr`, `beat_data` | int32, uint8, uint32, uint32 | every bus beat (a `push` of four registers has four) |
+| `rw_row`, `rw_reg`, `rw_val`, `rw_prev` | int32, int16, uint32, uint32 | every register write (a `pop` writes up to eight) |
+
+New entries can be added without a version change; readers find entries by
+name and ignore the rest. The version goes up only when an existing entry
+changes its meaning.

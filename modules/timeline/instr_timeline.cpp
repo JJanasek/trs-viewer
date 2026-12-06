@@ -1,5 +1,6 @@
 #include "instr_timeline.h"
 
+#include "dsp.h"
 #include "npz.h"
 
 #include <QCryptographicHash>
@@ -17,9 +18,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <iterator>
 #include <map>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 
 InstrKind classifyMnemonic(const QString& mnemonic) {
@@ -235,11 +238,27 @@ bool loadTimeline(const QString& path, InstrTimeline& out, QString& err) {
         std::set<QString> unpatched;
         for (qsizetype k = 0; k < bits.size() && k < patched.size(); k++)
             if (patched[k].toInt() == 0) unpatched.insert(QString::number(bits[k].toInt()));
+        // Where a flipped bit takes another branch (its 'c' mark) the emulator
+        // stops comparing: rows after that were never compared, even though
+        // files written before the emulator cut the range there still list
+        // the bit's whole iteration. Ending the range here keeps those rows
+        // from reading as "tested, no dependency".
+        std::map<QString, int64_t> first_c;
+        for (size_t i = 0; i < out.rows.size(); i++) {
+            if (out.rows[i].dep == 0) continue;
+            for (const QString& t : out.str(out.rows[i].dep).split(' ', Qt::SkipEmptyParts))
+                if (t.size() > 1 && t.front() == 'c') first_c.emplace(t.mid(1), static_cast<int64_t>(i));
+        }
         const QJsonObject ranges = dep.value("rows").toObject();
         for (auto it = ranges.begin(); it != ranges.end(); ++it) {
             if (unpatched.count(it.key())) continue;
             const QJsonArray a = it.value().toArray();
-            if (a.size() == 2) out.dep_ranges.emplace_back(a[0].toInt(), a[1].toInt());
+            if (a.size() != 2) continue;
+            const int64_t lo = a[0].toInteger();
+            int64_t hi = a[1].toInteger();
+            if (const auto c = first_c.find(it.key()); c != first_c.end())
+                hi = std::min<int64_t>(hi, c->second + 1);   // the 'c' row is the last one compared
+            if (lo < hi) out.dep_ranges.emplace_back(static_cast<int>(lo), static_cast<int>(hi));
         }
     }
     return true;
@@ -270,6 +289,11 @@ double TimelineMap::cycleOf(double sample) const {
     return a.first + (sample - a.second) * (b.first - a.first) / (b.second - a.second);
 }
 
+void TimelineMap::shift(double samples) {
+    origin += samples;
+    for (auto& a : anchors) a.second += samples;
+}
+
 bool TimelineMap::addAnchor(double cycle, double sample) {
     auto copy = anchors;
     copy.erase(std::remove_if(copy.begin(), copy.end(), [cycle](const auto& a) { return a.first == cycle; }),
@@ -280,6 +304,101 @@ bool TimelineMap::addAnchor(double cycle, double sample) {
         if (copy[i].second <= copy[i - 1].second) return false;
     anchors = std::move(copy);
     return true;
+}
+
+AnchorLine anchorLine(const std::vector<std::pair<double, double>>& anchors) {
+    AnchorLine out;
+    const size_t n = anchors.size();
+    if (n < 2) return out;
+    // Centred sums: cycles in the millions squared would lose the slope's
+    // precision in plain sums of x².
+    double mx = 0, my = 0;
+    for (const auto& [c, s] : anchors) { mx += c; my += s; }
+    mx /= static_cast<double>(n);
+    my /= static_cast<double>(n);
+    double sxx = 0, sxy = 0;
+    for (const auto& [c, s] : anchors) { sxx += (c - mx) * (c - mx); sxy += (c - mx) * (s - my); }
+    if (!(sxx > 0)) return out;
+    out.slope = sxy / sxx;
+    out.intercept = my - out.slope * mx;
+    double ss = 0;
+    out.residual.reserve(n);
+    for (const auto& [c, s] : anchors) {
+        const double r = s - (out.intercept + out.slope * c);
+        out.residual.push_back(r);
+        ss += r * r;
+    }
+    out.rms = std::sqrt(ss / static_cast<double>(n));
+    return out;
+}
+
+ClockMeasure measureClock(const float* x, int64_t n, double rate_msps, double guess_mhz, double tol,
+                          int64_t max_samples) {
+    ClockMeasure out;
+    if (!(rate_msps > 0) || !(guess_mhz > 0) || !(tol > 0)) {
+        out.why = "the clock and sample rate must be positive";
+        return out;
+    }
+    n = std::min(n, std::max<int64_t>(max_samples, 16));
+    if (!x || n < 64) {
+        out.why = "the trace is too short";
+        return out;
+    }
+    // Twice the next power of two: the zero padding halves the bin spacing,
+    // which keeps the parabola on the narrow Hann peak accurate.
+    const int64_t len = nextPow2(n) * 2;
+    double mean = 0;
+    for (int64_t i = 0; i < n; i++) mean += x[i];
+    mean /= static_cast<double>(n);
+    std::vector<float> buf(static_cast<size_t>(len), 0.f);
+    const std::vector<float> w = windowCoeffs(WindowKind::Hann, n);
+    bool flat = true;
+    for (int64_t i = 0; i < n; i++) {
+        const float v = static_cast<float>(x[i] - mean);
+        if (v != 0.f && std::isfinite(v)) flat = false;
+        buf[static_cast<size_t>(i)] = std::isfinite(v) ? v * w[static_cast<size_t>(i)] : 0.f;
+    }
+    if (flat) {
+        out.why = "the trace is flat";
+        return out;
+    }
+    std::vector<std::complex<float>> half;
+    Fft().forwardReal(buf, half);
+    const double bin_mhz = rate_msps / static_cast<double>(len);
+    out.resolution_mhz = bin_mhz;
+    const int64_t last = static_cast<int64_t>(half.size()) - 1;
+    const int64_t lo = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(guess_mhz * (1 - tol) / bin_mhz)));
+    const int64_t hi = std::min<int64_t>(last - 1, static_cast<int64_t>(std::floor(guess_mhz * (1 + tol) / bin_mhz)));
+    if (hi - lo < 4) {
+        out.why = guess_mhz * (1 - tol) >= rate_msps / 2
+                      ? "the clock is above half the sample rate: the trace can't show it"
+                      : "the band around the clock is too narrow for this trace";
+        return out;
+    }
+    std::vector<double> mag(static_cast<size_t>(hi - lo + 1));
+    int64_t k = lo;
+    for (int64_t b = lo; b <= hi; b++) {
+        mag[static_cast<size_t>(b - lo)] = std::abs(half[static_cast<size_t>(b)]);
+        if (mag[static_cast<size_t>(b - lo)] > mag[static_cast<size_t>(k - lo)]) k = b;
+    }
+    std::vector<double> sorted = mag;
+    std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
+    const double median = sorted[sorted.size() / 2];
+    const double peak = mag[static_cast<size_t>(k - lo)];
+    out.prominence_db = median > 0 ? 20 * std::log10(peak / median) : 0;
+    // A slope running up to the band's edge, not a line inside it.
+    if (k <= lo + 1 || k >= hi - 1) {
+        out.why = QString("the strongest frequency in the band is at its edge (%1 MHz): the clock line isn't "
+                          "within %2 % of the Clock box").arg(static_cast<double>(k) * bin_mhz, 0, 'f', 4).arg(tol * 100);
+        return out;
+    }
+    const double a = std::log(std::max(1e-30, static_cast<double>(std::abs(half[static_cast<size_t>(k - 1)]))));
+    const double b = std::log(std::max(1e-30, peak));
+    const double c = std::log(std::max(1e-30, static_cast<double>(std::abs(half[static_cast<size_t>(k + 1)]))));
+    const double den = a - 2 * b + c;
+    const double delta = den < 0 ? std::clamp(0.5 * (a - c) / den, -0.5, 0.5) : 0.0;
+    out.mhz = (static_cast<double>(k) + delta) * bin_mhz;
+    return out;
 }
 
 // --- Capture folders ---
@@ -469,6 +588,8 @@ RowScores scoreRows(const InstrTimeline& tl, const TimelineMap& map, const float
     RowScores out;
     out.score.assign(nr, std::numeric_limits<float>::quiet_NaN());
     out.peak.assign(nr, -1);
+    out.samples.assign(nr, 0);
+    out.samples_per_cycle = map.samples_per_cycle;
     if (!curve || n <= 0 || nr == 0 || map.samples_per_cycle <= 0) return out;
     const double c_first = static_cast<double>(tl.rows.front().cycle) + lag_cycles;
     const double c_last = static_cast<double>(tl.total_cycles) + lag_cycles;
@@ -484,12 +605,416 @@ RowScores scoreRows(const InstrTimeline& tl, const TimelineMap& map, const float
         if (c < static_cast<double>(row.cycle) || c >= static_cast<double>(row.cycle + row.cycles)) continue;
         const float v = std::fabs(curve[s]);
         if (!std::isfinite(v)) continue;
+        out.samples[r]++;
         if (out.peak[r] < 0 || v > out.score[r]) {
             out.score[r] = v;
             out.peak[r] = s + static_cast<int64_t>(std::llround(raw_offset));
         }
     }
     return out;
+}
+
+// --- The values sidecar ---
+
+namespace {
+
+const char* kValuesFormat = "scasim-timeline-values";
+constexpr int kValuesVersion = 1;
+
+// Entry `name` of a sidecar as a vector of T: 1-D, `rows` long when rows >= 0,
+// integer, and every element fitting T. Missing: false with err unless
+// `optional` (then out is left empty and true is returned).
+template <typename T>
+bool valuesColumn(const std::map<std::string, std::vector<uint8_t>>& e, const char* name, int64_t rows,
+                  std::vector<T>& out, QString& err, bool optional = false) {
+    out.clear();
+    auto it = e.find(std::string(name) + ".npy");
+    if (it == e.end()) it = e.find(name);
+    if (it == e.end()) {
+        if (optional) return true;
+        err = QString("it has no %1 column").arg(name);
+        return false;
+    }
+    NpyArray a;
+    if (!parseNpyArray(it->second, a, err)) {
+        err = QString("its %1 column can't be read: %2").arg(name, err);
+        return false;
+    }
+    if (a.shape.size() != 1 || a.is_float || a.fortran_order || (rows >= 0 && a.shape[0] != rows)) {
+        err = QString("its %1 column has the wrong shape or type").arg(name);
+        return false;
+    }
+    const int64_t n = a.shape[0];
+    out.resize(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; i++) {
+        const int64_t v = npyElementAsInt64(a, i);
+        if (v < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+            v > static_cast<int64_t>(std::numeric_limits<T>::max())) {
+            err = QString("its %1 column holds %2, out of range").arg(name).arg(v);
+            out.clear();
+            return false;
+        }
+        out[static_cast<size_t>(i)] = static_cast<T>(v);
+    }
+    return true;
+}
+
+QString hex32(uint32_t v) { return QString("0x%1").arg(v, 8, 16, QChar('0')); }
+
+}  // namespace
+
+QString timelineValuesPath(const QString& csv_path, const InstrTimeline& tl) {
+    const QJsonValue v = tl.meta.value("values");
+    if (!v.isObject()) return {};
+    QString file = v.toObject().value("file").toString();
+    if (file.isEmpty()) {
+        // As the emulator names it: x.timeline.csv -> x.timeline.values.npz.
+        file = QFileInfo(csv_path).fileName();
+        if (file.endsWith(".csv", Qt::CaseInsensitive)) file.chop(4);
+        file += ".values.npz";
+    }
+    // Only the name: the folder is the CSV's, so a timeline moved with its
+    // sidecar still finds it, and a meta can't point elsewhere.
+    return QFileInfo(csv_path).dir().filePath(QFileInfo(file).fileName());
+}
+
+bool loadTimelineValues(const QString& path, const InstrTimeline& tl, TimelineValues& out, QString& err) {
+    out = TimelineValues{};
+    const QJsonObject want = tl.meta.value("values").toObject();
+    if (const QString sha = want.value("sha256").toString(); !sha.isEmpty()) {
+        const QString got = fileSha256(path);
+        if (got.isEmpty()) {
+            err = QString("Cannot read %1.").arg(path);
+            return false;
+        }
+        if (got.compare(sha, Qt::CaseInsensitive) != 0) {
+            err = QString("%1 has changed since the timeline was written (another emulation?).")
+                      .arg(QFileInfo(path).fileName());
+            return false;
+        }
+    }
+    std::map<std::string, std::vector<uint8_t>> e;
+    if (!loadNpz(path, e, err)) return false;
+    auto bad = [&](const QString& why) {
+        err = QString("%1 isn't a values file for this timeline: %2.").arg(QFileInfo(path).fileName(), why);
+        out = TimelineValues{};
+        return false;
+    };
+    std::vector<uint8_t> meta_bytes;
+    QString col_err;
+    if (!valuesColumn(e, "meta", -1, meta_bytes, col_err)) return bad(col_err);
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(
+        QByteArray(reinterpret_cast<const char*>(meta_bytes.data()), static_cast<int>(meta_bytes.size())), &pe);
+    if (!doc.isObject()) return bad("its meta isn't JSON");
+    const QJsonObject m = doc.object();
+    if (m.value("format").toString() != kValuesFormat) return bad("another format");
+    if (m.value("version").toInt(0) > kValuesVersion)
+        return bad(QString("version %1, newer than this viewer reads (%2)")
+                       .arg(m.value("version").toInt()).arg(kValuesVersion));
+    const auto rows = static_cast<int64_t>(tl.rows.size());
+    if (static_cast<int64_t>(m.value("rows").toDouble(-1)) != rows)
+        return bad(QString("%1 rows, the timeline %2").arg(m.value("rows").toDouble(-1)).arg(rows));
+    const QString key = m.value("key").toString(), tl_key = tl.meta.value("key").toString();
+    if (!key.isEmpty() && !tl_key.isEmpty() && key != tl_key) return bad("written for another emulation (key)");
+    for (const auto& n : m.value("reg_names").toArray()) out.reg_names << n.toString();
+
+    if (!valuesColumn(e, "reg", rows, out.reg, col_err) || !valuesColumn(e, "val", rows, out.val, col_err) ||
+        !valuesColumn(e, "prev", rows, out.prev, col_err) || !valuesColumn(e, "access", rows, out.access, col_err) ||
+        !valuesColumn(e, "addr", rows, out.addr, col_err) || !valuesColumn(e, "data", rows, out.data, col_err) ||
+        !valuesColumn(e, "hw", rows, out.hw, col_err) || !valuesColumn(e, "hd", rows, out.hd, col_err) ||
+        !valuesColumn(e, "reg2", rows, out.reg2, col_err, true) ||
+        !valuesColumn(e, "val2", rows, out.val2, col_err, true) ||
+        !valuesColumn(e, "prev2", rows, out.prev2, col_err, true))
+        return bad(col_err);
+    // The file says which value means "wrote nothing"; kept here as kNone.
+    if (const int none = m.value("no_value").toInt(TimelineValues::kNone); none != TimelineValues::kNone)
+        for (auto* col : {&out.hw, &out.hd})
+            for (auto& x : *col)
+                if (x == none) x = TimelineValues::kNone;
+    // reg2 without its values is no use: dropped together.
+    if (out.reg2.empty() || out.val2.empty() || out.prev2.empty()) {
+        out.reg2.clear();
+        out.val2.clear();
+        out.prev2.clear();
+    }
+
+    // The tables: their own length, the same for each column of one.
+    auto table = [&](const char* row_col, std::vector<int32_t>& row_out, auto&&... cols) {
+        if (!valuesColumn(e, row_col, -1, row_out, col_err, true)) return false;
+        const auto n = static_cast<int64_t>(row_out.size());
+        bool ok = true;
+        ((ok = ok && valuesColumn(e, cols.first, n, cols.second, col_err, n == 0)), ...);
+        if (!ok) return false;
+        for (size_t i = 0; i < row_out.size(); i++)
+            if (row_out[i] < 0 || row_out[i] >= rows || (i > 0 && row_out[i] < row_out[i - 1])) {
+                col_err = QString("its %1 isn't sorted rows of the timeline").arg(row_col);
+                return false;
+            }
+        return true;
+    };
+    if (!table("beat_row", out.beat_row, std::pair<const char*, std::vector<uint8_t>&>{"beat_access", out.beat_access},
+               std::pair<const char*, std::vector<uint32_t>&>{"beat_addr", out.beat_addr},
+               std::pair<const char*, std::vector<uint32_t>&>{"beat_data", out.beat_data}) ||
+        !table("rw_row", out.rw_row, std::pair<const char*, std::vector<int16_t>&>{"rw_reg", out.rw_reg},
+               std::pair<const char*, std::vector<uint32_t>&>{"rw_val", out.rw_val},
+               std::pair<const char*, std::vector<uint32_t>&>{"rw_prev", out.rw_prev}))
+        return bad(col_err);
+    return true;
+}
+
+bool attachTimelineValues(const QString& csv_path, InstrTimeline& tl, QString& note) {
+    note.clear();
+    tl.values.reset();
+    const QString path = timelineValuesPath(csv_path, tl);
+    if (path.isEmpty()) return false;
+    if (!QFileInfo::exists(path)) {
+        note = QString("Its values file %1 is missing: hover values and the predicted curve are off.")
+                   .arg(QFileInfo(path).fileName());
+        return false;
+    }
+    auto v = std::make_shared<TimelineValues>();
+    QString err;
+    if (!loadTimelineValues(path, tl, *v, err)) {
+        note = err + " Hover values and the predicted curve are off.";
+        return false;
+    }
+    tl.values = std::move(v);
+    return true;
+}
+
+QStringList rowValueLines(const InstrTimeline& tl, size_t row, int max_items) {
+    QStringList out;
+    if (!tl.hasValues() || row >= tl.rows.size()) return out;
+    const TimelineValues& v = *tl.values;
+    // Register writes: the full table when there is one (a pop writes up to
+    // nine), else the first two destinations.
+    QStringList writes;
+    int more = 0;
+    auto write = [&](int16_t r, uint32_t now, uint32_t was) {
+        if (writes.size() >= max_items) {
+            more++;
+            return;
+        }
+        writes << QString("%1 = %2 (was %3)").arg(v.regName(r), hex32(now), hex32(was));
+    };
+    if (!v.rw_row.empty()) {
+        auto it = std::lower_bound(v.rw_row.begin(), v.rw_row.end(), static_cast<int32_t>(row));
+        for (size_t k = static_cast<size_t>(it - v.rw_row.begin()); k < v.rw_row.size() && v.rw_row[k] == static_cast<int32_t>(row); k++)
+            write(v.rw_reg[k], v.rw_val[k], v.rw_prev[k]);
+    } else {
+        if (v.reg[row] >= 0) write(v.reg[row], v.val[row], v.prev[row]);
+        if (!v.reg2.empty() && v.reg2[row] >= 0) write(v.reg2[row], v.val2[row], v.prev2[row]);
+    }
+    if (!writes.isEmpty())
+        out << "writes " + writes.join(", ") + (more ? QString(", … %1 more").arg(more) : QString());
+    // Bus beats: every one when the table is there, else the last.
+    QStringList beats;
+    more = 0;
+    auto beat = [&](uint8_t acc, uint32_t addr, uint32_t data) {
+        if (acc != 1 && acc != 2) return;
+        if (beats.size() >= max_items) {
+            more++;
+            return;
+        }
+        beats << QString("%1 [%2] = %3").arg(acc == 1 ? "loads" : "stores", hex32(addr), hex32(data));
+    };
+    if (!v.beat_row.empty()) {
+        auto it = std::lower_bound(v.beat_row.begin(), v.beat_row.end(), static_cast<int32_t>(row));
+        for (size_t k = static_cast<size_t>(it - v.beat_row.begin()); k < v.beat_row.size() && v.beat_row[k] == static_cast<int32_t>(row); k++)
+            beat(v.beat_access[k], v.beat_addr[k], v.beat_data[k]);
+    } else {
+        beat(v.access[row], v.addr[row], v.data[row]);
+    }
+    if (!beats.isEmpty()) out << beats.join(", ") + (more ? QString(", … %1 more").arg(more) : QString());
+    QStringList hwhd;
+    if (v.hw[row] != TimelineValues::kNone) hwhd << QString("HW %1").arg(v.hw[row]);
+    if (v.hd[row] != TimelineValues::kNone) hwhd << QString("HD %1").arg(v.hd[row]);
+    if (!hwhd.isEmpty()) out << hwhd.join(", ");
+    return out;
+}
+
+std::vector<float> predictedLeakage(const InstrTimeline& tl, const TimelineMap& map, int64_t n, double raw_offset,
+                                    double lag_cycles, bool distance) {
+    std::vector<float> out;
+    if (!tl.hasValues() || n <= 0) return out;
+    out.assign(static_cast<size_t>(n), std::numeric_limits<float>::quiet_NaN());
+    const size_t nr = tl.rows.size();
+    if (nr == 0 || map.samples_per_cycle <= 0) return out;
+    const std::vector<uint16_t>& w = distance ? tl.values->hd : tl.values->hw;
+    // The same sweep as scoreRows, so a sample's predicted value is that of
+    // the row its measured value is credited to.
+    const double c_first = static_cast<double>(tl.rows.front().cycle) + lag_cycles;
+    const double c_last = static_cast<double>(tl.total_cycles) + lag_cycles;
+    const int64_t s0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor(map.sampleOf(c_first) - raw_offset)));
+    const int64_t s1 = std::min<int64_t>(n, static_cast<int64_t>(std::ceil(map.sampleOf(c_last) - raw_offset)));
+    size_t r = 0;
+    for (int64_t s = s0; s < s1; s++) {
+        const double c = map.cycleOf(static_cast<double>(s) + raw_offset) - lag_cycles;
+        while (r + 1 < nr && static_cast<double>(tl.rows[r + 1].cycle) <= c) r++;
+        const auto& row = tl.rows[r];
+        if (c < static_cast<double>(row.cycle) || c >= static_cast<double>(row.cycle + row.cycles)) continue;
+        if (w[r] != TimelineValues::kNone) out[static_cast<size_t>(s)] = static_cast<float>(w[r]);
+    }
+    return out;
+}
+
+PredictedFit fitPredicted(const std::vector<float>& pred, const float* curve, int64_t n) {
+    PredictedFit f;
+    if (!curve) return f;
+    const int64_t m = std::min<int64_t>(n, static_cast<int64_t>(pred.size()));
+    // Two passes (means, then deviations): one-pass sums lose the slope of a
+    // small signal on a large offset (a trace in ADC counts) to cancellation.
+    double sx = 0, sy = 0;
+    int64_t k = 0;
+    for (int64_t i = 0; i < m; i++)
+        if (std::isfinite(pred[static_cast<size_t>(i)]) && std::isfinite(curve[i])) {
+            sx += pred[static_cast<size_t>(i)];
+            sy += curve[i];
+            k++;
+        }
+    f.samples = k;
+    if (k < 2) return f;
+    const double mx = sx / static_cast<double>(k), my = sy / static_cast<double>(k);
+    double sxx = 0, syy = 0, sxy = 0;
+    for (int64_t i = 0; i < m; i++)
+        if (std::isfinite(pred[static_cast<size_t>(i)]) && std::isfinite(curve[i])) {
+            const double dx = pred[static_cast<size_t>(i)] - mx, dy = curve[i] - my;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+        }
+    if (sxx <= 0) {
+        f.offset = my;
+        return f;
+    }
+    f.scale = sxy / sxx;
+    f.offset = my - f.scale * mx;
+    if (syy > 0) f.r = sxy / std::sqrt(sxx * syy);
+    return f;
+}
+
+// --- How large a value is by chance ---
+
+CurveKind curveKindOf(const QString& y_label) {
+    const QString l = y_label.trimmed().toLower();
+    // The labels the result tabs set: "t-value", "|t|-value", a POI tab's
+    // method ("T", "SNR", "CORR", "SOSD", "F", ...), a distance-correlation
+    // z ("dcor z (≈ |t|)"), "Correlation r" (CPA), "SNR" and "|μ/σ|" (SNR tabs).
+    if (l.contains("t-value") || l == "t" || l.contains("|t|")) return CurveKind::TTest;
+    if (l.contains("snr") || l.contains(QString::fromUtf8("μ/σ")) || l == "sosd" || l == "f")
+        return CurveKind::Snr;
+    if (l.contains("correlation") || l == "corr" || l == "ncc") return CurveKind::Correlation;
+    return CurveKind::Other;
+}
+
+QString curveKindName(CurveKind kind) {
+    switch (kind) {
+    case CurveKind::TTest: return "t-test";
+    case CurveKind::Snr: return "SNR";
+    case CurveKind::Correlation: return "correlation";
+    case CurveKind::Other: return "other";
+    }
+    return "other";
+}
+
+namespace {
+
+// The median of v (v is reordered). NaN when empty.
+double medianOf(std::vector<float>& v) {
+    if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
+    auto mid = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2);
+    std::nth_element(v.begin(), mid, v.end());
+    return *mid;
+}
+
+// Natural log of the upper tail P(Z > z) of a standard normal. erfc
+// underflows near z = 27, where the leading terms of the asymptotic series
+// are already exact to double precision for what is shown.
+double logUpperTail(double z) {
+    if (z < 20) return std::log(0.5 * std::erfc(z / std::sqrt(2.0)));
+    const double z2 = z * z;
+    return -0.5 * z2 - std::log(z) - 0.5 * std::log(2 * M_PI) + std::log1p(-1 / z2 + 3 / (z2 * z2));
+}
+
+// log p of one null value reaching `value` (two-sided on |value - centre| for a signed curve).
+double logSingleP(const NullModel& m, double value) {
+    const double z = (value - m.centre) / m.sigma;
+    if (m.two_sided) return std::min(0.0, std::log(2.0) + logUpperTail(std::fabs(z)));
+    return logUpperTail(z);
+}
+
+}  // namespace
+
+NullModel nullModelFor(CurveKind kind, const float* curve, int64_t n) {
+    NullModel m;
+    if (kind == CurveKind::TTest) {
+        m.sigma = 1;   // Welch's t is standard normal under no leak (many traces)
+        return m;
+    }
+    if (!curve || n <= 0) return m;
+    std::vector<float> v;
+    v.reserve(static_cast<size_t>(n));
+    bool negative = false;
+    for (int64_t i = 0; i < n; i++)
+        if (std::isfinite(curve[i])) {
+            v.push_back(curve[i]);
+            negative |= curve[i] < 0;
+        }
+    if (v.empty()) return m;
+    // 0.6745 = the median of |Z|, 1.4826 = 1 / 0.6745: robust estimates of
+    // the standard deviation that ignore the few leaking samples.
+    if (negative || kind == CurveKind::Correlation) {
+        for (float& x : v) x = std::fabs(x);
+        m.sigma = medianOf(v) / 0.6745;
+        return m;
+    }
+    m.two_sided = false;
+    m.centre = medianOf(v);
+    for (float& x : v) x = static_cast<float>(std::fabs(x - m.centre));
+    m.sigma = 1.4826 * medianOf(v);
+    return m;
+}
+
+double nullThreshold(const NullModel& m, double z) {
+    if (!m.valid()) return std::numeric_limits<double>::quiet_NaN();
+    return m.centre + z * m.sigma;
+}
+
+double effectiveLooks(double samples, double samples_per_cycle) {
+    if (!(samples > 0)) return 1;
+    return std::max(1.0, samples / std::max(1.0, samples_per_cycle));
+}
+
+double correctedLog10P(const NullModel& m, double value, double looks) {
+    if (!m.valid() || !std::isfinite(value)) return 0;
+    looks = std::max(1.0, looks);
+    const double lp = logSingleP(m, value);
+    double lc;   // log of 1 - (1 - p)^looks
+    if (lp + std::log(looks) < -20) {
+        lc = lp + std::log(looks);   // p small: looks * p, without losing it to rounding
+    } else {
+        const double p = std::exp(lp);
+        lc = std::log(-std::expm1(looks * std::log1p(-std::min(p, 1.0 - 1e-16))));
+    }
+    const double r = -lc / std::log(10.0);
+    return r > 1e-12 ? r : 0.0;   // p = 1 up to rounding: nothing to see
+}
+
+double nullMax(const NullModel& m, double looks, double p) {
+    if (!m.valid() || !(p > 0 && p < 1)) return std::numeric_limits<double>::quiet_NaN();
+    looks = std::max(1.0, looks);
+    // One value's p such that the max of `looks` stays under with 1 - p:
+    // (1 - p1)^looks = 1 - p, then the value whose tail is p1 (by bisection:
+    // the tail falls monotonically).
+    const double target = std::log(-std::expm1(std::log1p(-p) / looks));
+    double lo = m.two_sided ? 0 : -40, hi = 40;
+    for (int i = 0; i < 100; i++) {
+        const double z = 0.5 * (lo + hi);
+        if (logSingleP(m, m.centre + z * m.sigma) > target) lo = z;
+        else hi = z;
+    }
+    return m.centre + 0.5 * (lo + hi) * m.sigma;
 }
 
 namespace {
@@ -666,8 +1191,14 @@ bool timelineHasPc(const InstrTimeline& tl) {
 }
 
 std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, RankBy by,
-                                  const std::vector<int>& iter, int n_iter, float threshold, RankAgg agg) {
+                                  const std::vector<int>& iter, int n_iter, float threshold, RankAgg agg,
+                                  const NullModel* null) {
     const bool have_pc = timelineHasPc(tl);
+    // A hand-built RowScores may lack the counts: each row is then one look.
+    const bool have_counts = s.samples.size() == s.score.size();
+    auto looksOf = [&](size_t i) {
+        return have_counts ? effectiveLooks(s.samples[i], s.samples_per_cycle) : 1.0;
+    };
     auto key = [&](size_t i) { return rankKey(tl, i, by, have_pc); };
     std::unordered_map<uint64_t, size_t> index;
     std::vector<RankGroup> groups;
@@ -687,10 +1218,13 @@ std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, R
                 groups.back().per_iter.assign(static_cast<size_t>(std::max(n_iter, 0)),
                                               std::numeric_limits<float>::quiet_NaN());
                 groups.back().per_iter_row.assign(static_cast<size_t>(std::max(n_iter, 0)), -1);
+                groups.back().per_iter_looks.assign(static_cast<size_t>(std::max(n_iter, 0)), 0.f);
             }
         }
         RankGroup& g = groups[it->second];
         g.runs++;
+        const double looks = looksOf(i);
+        g.looks += looks;
         const KeyDep d = tl.rows[i].dep_kind;
         g.dep_v |= d == KeyDep::Value;
         g.dep_a |= d == KeyDep::Address;
@@ -704,6 +1238,7 @@ std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, R
         }
         const int k = i < iter.size() ? iter[i] : -1;
         if (k >= 0 && k < n_iter && !g.per_iter.empty()) {
+            g.per_iter_looks[static_cast<size_t>(k)] += static_cast<float>(looks);
             float& p = g.per_iter[static_cast<size_t>(k)];
             if (std::isnan(p) || v > p) {
                 p = v;
@@ -711,15 +1246,23 @@ std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, R
             }
         }
     }
+    const bool corrected = null && null->valid();
     std::vector<float> vals;
     for (RankGroup& g : groups) {
-        g.agg = g.best;
+        if (corrected) g.sig = static_cast<float>(correctedLog10P(*null, g.best, g.looks));
+        g.agg = corrected ? g.sig : g.best;
         if (n_iter < 2) continue;
         vals.clear();
-        for (const float p : g.per_iter)
-            if (std::isfinite(p)) vals.push_back(p);
+        int above = 0;
+        for (size_t k = 0; k < g.per_iter.size(); k++) {
+            const float p = g.per_iter[k];
+            if (!std::isfinite(p)) continue;
+            above += p >= threshold;
+            // Corrected: each iteration's max against its own looks.
+            vals.push_back(corrected ? static_cast<float>(correctedLog10P(*null, p, g.per_iter_looks[k])) : p);
+        }
         g.iters_run = static_cast<int>(vals.size());
-        g.iters_above = static_cast<int>(std::count_if(vals.begin(), vals.end(), [&](float p) { return p >= threshold; }));
+        g.iters_above = above;
         // A group that ran in no iteration (code before the first call) keeps
         // its best, so it still sorts among the others.
         if (vals.empty()) continue;
@@ -743,12 +1286,51 @@ std::vector<RankGroup> rankGroups(const InstrTimeline& tl, const RowScores& s, R
     return groups;
 }
 
+LagScan scanLag(const InstrTimeline& tl, const TimelineMap& map, const float* curve, int64_t n, double raw_offset,
+                const std::vector<int>& iter, int n_iter, RankBy by, float threshold, double lo, double hi,
+                double step) {
+    LagScan out;
+    if (!curve || n <= 0 || !(step > 0) || hi < lo) return out;
+    if (by == RankBy::Execution) by = RankBy::Pc;
+    const int count = static_cast<int>(std::floor((hi - lo) / step + 1e-9)) + 1;
+    for (int j = 0; j < count; j++) {
+        LagScore ls;
+        ls.lag = lo + j * step;
+        const RowScores s = scoreRows(tl, map, curve, n, raw_offset, ls.lag);
+        for (const RankGroup& g : rankGroups(tl, s, by, iter, n_iter, threshold)) {
+            if (g.best < threshold) continue;   // nothing over it in any iteration
+            ls.hits += g.iters_above;
+            if (g.iters_run >= 2 && g.iters_above == g.iters_run) {
+                ls.consistent++;
+                if (g.dep_v || g.dep_a || g.dep_c) ls.dep_consistent++;
+            }
+        }
+        out.lags.push_back(ls);
+    }
+    if (n_iter < 2) return out;
+    for (int j = 0; j < static_cast<int>(out.lags.size()); j++) {
+        const LagScore& c = out.lags[static_cast<size_t>(j)];
+        if (c.consistent == 0) continue;
+        if (out.best < 0) { out.best = j; continue; }
+        const LagScore& b = out.lags[static_cast<size_t>(out.best)];
+        // Ties keep the smaller lag (found first).
+        const auto rank = [](const LagScore& x) { return std::make_tuple(x.dep_consistent, x.consistent, x.hits); };
+        if (rank(c) > rank(b)) out.best = j;
+    }
+    return out;
+}
+
 int siblingRow(const InstrTimeline& tl, const std::vector<int>& iter, int row, int delta, RankBy by) {
     const int nr = static_cast<int>(std::min(tl.rows.size(), iter.size()));
     if (row < 0 || row >= nr || iter[static_cast<size_t>(row)] < 0) return -1;
-    // A run's own row is no key to step by: step by its pc instead.
-    if (by == RankBy::Execution) by = RankBy::Pc;
     const bool have_pc = timelineHasPc(tl);
+    // A run's own row is no key to step by: step by its pc instead. Function
+    // and source line step by the pc too when there is one: the k-th row of
+    // the function in the next iteration is another instruction as soon as
+    // control flow depends on the key (an extra multiply for a 1 bit), and
+    // those are the iterations this shortcut is meant to compare.
+    if (by == RankBy::Execution || (have_pc && (by == RankBy::Function || by == RankBy::SourceLine)))
+        by = RankBy::Pc;
     if (by == RankBy::Pc && !have_pc) return -1;
     const uint64_t kk = rankKey(tl, static_cast<size_t>(row), by, have_pc);
     const int from = iter[static_cast<size_t>(row)], to = from + delta;
@@ -830,7 +1412,24 @@ QString axisPositionWarning(bool positions_known) {
 QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, const QString& function,
                           const QString& args_line, const QString& window, const TimelineMap& map,
                           int64_t trace_samples, double raw_offset, const QString& target) {
-    QStringList w;
+    QStringList out;
+    for (const auto& w : checkTimelineKinds(tl, elf_sha256, function, args_line, window, map, trace_samples,
+                                            raw_offset, target))
+        out << w.text;
+    return out;
+}
+
+std::vector<TimelineWarning> checkTimelineKinds(const InstrTimeline& tl, const QString& elf_sha256,
+                                                const QString& function, const QString& args_line,
+                                                const QString& window, const TimelineMap& map,
+                                                int64_t trace_samples, double raw_offset,
+                                                const QString& target) {
+    // Collected as texts, each tagged with its kind by the append below.
+    struct Out {
+        std::vector<TimelineWarning> list;
+        WarningKind kind = WarningKind::Provenance;
+        Out& operator<<(const QString& t) { list.push_back({t, kind}); return *this; }
+    } w;
     const QJsonObject& m = tl.meta;
     if (!elf_sha256.isEmpty() && m.contains("elf_sha256") &&
         m.value("elf_sha256").toString().compare(elf_sha256, Qt::CaseInsensitive) != 0)
@@ -894,15 +1493,18 @@ QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, co
         else if (ti >= 0 && ti + 1 < tok.size() && tok[ti + 1].toInt() != tl_trace)
             w << QString("The timeline replays trace %1, --trace %2 is set here.").arg(tl_trace).arg(tok[ti + 1]);
         if (replay.value("match").isBool() && !replay.value("match").toBool()) {
+            w.kind = WarningKind::Replay;
             QStringList bad;
             const QJsonObject labels = replay.value("labels").toObject();
             for (auto it = labels.begin(); it != labels.end(); ++it)
                 if (!it.value().toBool()) bad << it.key();
             w << QString("The replay didn't reproduce trace %1: its %2 differ from the capture's labels, so the "
                          "emulated code may not be what the device ran.").arg(tl_trace).arg(bad.join(", "));
+            w.kind = WarningKind::Provenance;
         }
     }
     if (tl.hasDep()) {
+        w.kind = WarningKind::Finding;
         // The first row each bit changes the control flow at: the emulator
         // stops comparing there, so there is one per bit at most.
         std::map<int, size_t> control;   // by bit number, so 9 comes before 10
@@ -922,6 +1524,7 @@ QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, co
         if (!none.isEmpty())
             w << QString("The flip of key bit %1 found nothing in memory to patch: the dep column says nothing "
                          "about %2.").arg(none.join(", "), none.size() > 1 ? "them" : "it");
+        w.kind = WarningKind::Provenance;
     }
     if (const QJsonObject cf = m.value("cycle_flags").toObject();
         !target.isEmpty() && cf.contains("refill_on_pc_write")) {
@@ -935,9 +1538,11 @@ QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, co
     if (m.contains("gated") && !window.isEmpty() && m.value("gated").toBool() != (window == "gate"))
         w << (m.value("gated").toBool() ? QString("The timeline was recorded with Window = gate, not %1.").arg(window)
                                         : QString("The timeline was recorded without Window = gate."));
+    w.kind = WarningKind::CutShort;
     if (m.contains("instructions") && m.value("instructions").toInteger() != static_cast<qint64>(tl.rows.size()))
         w << QString("The file holds %1 of the %2 instructions it was written with: it was cut short.")
                  .arg(tl.rows.size()).arg(m.value("instructions").toInteger());
+    w.kind = WarningKind::Mapping;
     if (trace_samples > 0 && !tl.rows.empty()) {
         const double end = map.sampleOf(static_cast<double>(tl.total_cycles));
         const double last = raw_offset + static_cast<double>(trace_samples);
@@ -947,7 +1552,10 @@ QStringList checkTimeline(const InstrTimeline& tl, const QString& elf_sha256, co
         if (map.sampleOf(static_cast<double>(tl.rows.front().cycle)) < 0)
             w << "The timeline starts before sample 0: check Cycle 0 at sample.";
     }
-    return w;
+    std::stable_sort(w.list.begin(), w.list.end(), [](const TimelineWarning& a, const TimelineWarning& b) {
+        return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+    });
+    return w.list;
 }
 
 QString replaySummary(const InstrTimeline& tl) {
@@ -1036,16 +1644,17 @@ QString mappingKey(const QString& capture_dir, const InstrTimeline& tl, const QS
                                                         QCryptographicHash::Sha1).toHex());
 }
 
-QJsonObject mappingToJson(const TimelineMap& map, double clock_mhz, double rate_msps, double latency_cycles) {
+QJsonObject mappingToJson(const TimelineMap& map, double clock_mhz, double rate_msps, double latency_cycles,
+                          double lead_cycles) {
     QJsonArray anchors;
     for (const auto& [c, s] : map.anchors) anchors.append(QJsonArray{c, s});
     return {{"origin", map.origin}, {"clock_mhz", clock_mhz}, {"rate_msps", rate_msps}, {"anchors", anchors},
-            {"latency_cycles", latency_cycles},
+            {"latency_cycles", latency_cycles}, {"lead_cycles", lead_cycles},
             {"saved", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
 }
 
 bool mappingFromJson(const QJsonObject& o, TimelineMap& map, double& clock_mhz, double& rate_msps, QString& err,
-                     double* latency_cycles) {
+                     double* latency_cycles, double* lead_cycles) {
     auto number = [&o](const char* k) {
         const QJsonValue v = o.value(QLatin1String(k));
         return v.isDouble() ? v.toDouble() : std::numeric_limits<double>::quiet_NaN();
@@ -1076,6 +1685,10 @@ bool mappingFromJson(const QJsonObject& o, TimelineMap& map, double& clock_mhz, 
     if (latency_cycles) {
         const double lat = o.value("latency_cycles").toDouble(0);
         *latency_cycles = std::isfinite(lat) ? lat : 0;
+    }
+    if (lead_cycles) {
+        const double lead = o.value("lead_cycles").toDouble(0);
+        *lead_cycles = std::isfinite(lead) ? lead : 0;
     }
     return true;
 }
@@ -1154,17 +1767,35 @@ void meanNorm(const float* a, int64_t len, double& mean, double& norm) {
 // Head 0 placed from the fits (see fitRepeats): `rel0` is where the matches
 // took it to be (the template's start), so the fits are rel0 + their offset.
 void placeHead0(const TimelineMap& map, double h0, double rel0, std::vector<RepeatFit>& fits, RepeatFit& z) {
-    // The last anchor at or before head 0, else cycle 0 at the origin.
-    double c_ref = 0, s_ref = map.origin;
-    for (const auto& [c, s] : map.anchors)
-        if (c <= h0) { c_ref = c; s_ref = s; }
     const RepeatFit* last = nullptr;
     for (const RepeatFit& f : fits)
         if (acceptFit(f) && f.cycle > h0 && f.sample > rel0) last = &f;
+    // A pin inside iteration 0 (from head 0 up to the first fitted head) fixes
+    // head 0 where the map has it: the fits were predicted through that pin
+    // (the running map in fitRepeats), and moving head 0 past it would leave
+    // the map with a kink there, or a head-0 anchor that can't be added.
+    const double h1 = fits.empty() ? std::numeric_limits<double>::infinity() : fits.front().cycle;
+    bool pinned_in_0 = false;
+    for (const auto& [c, s] : map.anchors)
+        if (c >= h0 && c < h1) pinned_in_0 = true;
     double s0 = z.predicted;
-    if (c_ref == h0) s0 = s_ref;   // pinned there
-    else if (last && c_ref < h0) s0 = s_ref + (h0 - c_ref) * (last->sample - rel0) / (last->cycle - h0);
-    else if (!last) return;        // nothing fitted: where the map has it
+    if (pinned_in_0) {
+        s0 = map.sampleOf(h0);
+    } else if (!last) {
+        return;   // nothing fitted: where the map has it
+    } else {
+        const double rate = (last->sample - rel0) / (last->cycle - h0);
+        // The last anchor before head 0 reaches it with the fitted rate. With
+        // anchors but none before, the nearest one after it is reached
+        // backwards instead: sampleOf no longer uses the origin once there are
+        // anchors, so cycle 0 at the origin would be a place the map doesn't have.
+        const std::pair<double, double>* before = nullptr;
+        for (const auto& a : map.anchors)
+            if (a.first < h0) before = &a;
+        if (before) s0 = before->second + (h0 - before->first) * rate;
+        else if (!map.anchors.empty()) s0 = map.anchors.front().second - (map.anchors.front().first - h0) * rate;
+        else s0 = map.origin + h0 * rate;
+    }
     const double shift = s0 - rel0;
     for (RepeatFit& f : fits)
         if (!std::isnan(f.sample)) f.sample += shift;
@@ -1266,4 +1897,488 @@ std::vector<RepeatFit> fitRepeats(const float* ref, int64_t n, double raw_offset
     }
     if (head0) placeHead0(map, h0, static_cast<double>(p0) + raw_offset, out, *head0);
     return out;
+}
+
+// --- Comparing timelines ---
+
+namespace {
+
+uint64_t mix64(uint64_t x) {   // splitmix64's finaliser: spreads every input bit
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+// FNV-1a over a string's UTF-16: stable across the two timelines' own string
+// tables (their indexes differ, the text doesn't).
+uint64_t textHash(const QString& s) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const QChar c : s) {
+        h ^= c.unicode();
+        h *= 0x100000001B3ull;
+    }
+    return h;
+}
+
+std::vector<uint64_t> stringHashes(const InstrTimeline& tl) {
+    std::vector<uint64_t> h;
+    h.reserve(tl.strings.size());
+    for (const QString& s : tl.strings) h.push_back(textHash(s));
+    return h;
+}
+
+// Each row's match key and its function's hash, rows [r0, r1). A new call
+// (another call number) changes the hash's low bit: within one timeline that
+// starts another function run, though the number itself is never compared.
+void diffKeys(const InstrTimeline& tl, int r0, int r1, DiffKey key, std::vector<uint64_t>& keys,
+              std::vector<uint64_t>& fns) {
+    const std::vector<uint64_t> sh = stringHashes(tl);
+    auto s = [&sh](uint32_t i) { return i < sh.size() ? sh[i] : 0; };
+    keys.clear();
+    fns.clear();
+    keys.reserve(static_cast<size_t>(r1 - r0));
+    fns.reserve(static_cast<size_t>(r1 - r0));
+    for (int i = r0; i < r1; i++) {
+        const auto& r = tl.rows[static_cast<size_t>(i)];
+        const uint64_t fn = s(r.function);
+        // Another function: its hash; the same one in another call: the last
+        // value with the low bit flipped, so the two runs stay apart.
+        const auto* prev = i > r0 ? &tl.rows[static_cast<size_t>(i) - 1] : nullptr;
+        if (!prev || prev->function != r.function) fns.push_back(fn);
+        else fns.push_back(prev->call != r.call ? (fns.back() ^ 1) : fns.back());
+        if (key == DiffKey::Pc) {
+            keys.push_back(mix64(r.pc));
+        } else {
+            const uint64_t where = r.line > 0 ? mix64(static_cast<uint64_t>(r.line) ^ 0x4C494E45ull) : s(r.operands);
+            keys.push_back(mix64(fn ^ mix64(where ^ mix64(s(r.mnemonic)))));
+        }
+    }
+}
+
+// Myers' greedy diff: the matched index pairs of a[0, n) and b[0, m), in
+// order, with the fewest unmatched. False (out untouched) when that takes
+// more than max_d edits: the trace it keeps grows as max_d², and the time
+// as (n + m)·max_d.
+bool myersMatches(const uint64_t* a, int n, const uint64_t* b, int m, int max_d,
+                  std::vector<std::pair<int, int>>& out) {
+    max_d = std::min(max_d, n + m);
+    const int off = max_d + 1;
+    std::vector<int> v(static_cast<size_t>(2 * max_d + 3), 0);
+    // v before step d, for diagonals k in [-d-1, d+1], at trace_at[d] + k + d + 1.
+    std::vector<int> trace;
+    std::vector<size_t> trace_at;
+    int found = -1;
+    for (int d = 0; d <= max_d && found < 0; d++) {
+        trace_at.push_back(trace.size());
+        trace.insert(trace.end(), v.begin() + (off - d - 1), v.begin() + (off + d + 2));
+        for (int k = -d; k <= d; k += 2) {
+            int x = (k == -d || (k != d && v[off + k - 1] < v[off + k + 1])) ? v[off + k + 1] : v[off + k - 1] + 1;
+            int y = x - k;
+            while (x < n && y < m && a[x] == b[y]) { x++; y++; }
+            v[off + k] = x;
+            if (x >= n && y >= m) { found = d; break; }
+        }
+    }
+    if (found < 0) return false;
+    std::vector<std::pair<int, int>> rev;
+    int x = n, y = m;
+    for (int d = found; d > 0; d--) {
+        const int* vv = trace.data() + trace_at[d] + d + 1;   // vv[k] for k in [-d-1, d+1]
+        const int k = x - y;
+        const int pk = (k == -d || (k != d && vv[k - 1] < vv[k + 1])) ? k + 1 : k - 1;
+        const int px = vv[pk], py = px - pk;
+        while (x > px && y > py) { rev.emplace_back(x - 1, y - 1); x--; y--; }
+        x = px;
+        y = py;
+    }
+    while (x > 0 && y > 0) { rev.emplace_back(x - 1, y - 1); x--; y--; }
+    out.insert(out.end(), rev.rbegin(), rev.rend());
+    return true;
+}
+
+// The edit budget for sequences of n + m: about 2·10⁸ steps, and a trace of
+// at most a few million ints.
+int myersBudget(int64_t n_plus_m) {
+    const int64_t by_time = 200'000'000 / std::max<int64_t>(n_plus_m, 1);
+    return static_cast<int>(std::clamp<int64_t>(by_time, 64, 2000));
+}
+
+// Matches of rows a[a0, a1) and b[b0, b1) (indexes into the key vectors),
+// appended in order. Too different to align: nothing matched, approximate set.
+void matchRows(const std::vector<uint64_t>& ka, int a0, int a1, const std::vector<uint64_t>& kb, int b0, int b1,
+               std::vector<std::pair<int, int>>& out, bool& approximate) {
+    // The common ends first: the usual case is a long identical stream with
+    // a few local differences, and this keeps Myers to the middle.
+    while (a0 < a1 && b0 < b1 && ka[a0] == kb[b0]) out.emplace_back(a0++, b0++);
+    std::vector<std::pair<int, int>> tail;
+    while (a0 < a1 && b0 < b1 && ka[a1 - 1] == kb[b1 - 1]) tail.emplace_back(--a1, --b1);
+    if (a0 < a1 && b0 < b1) {
+        std::vector<std::pair<int, int>> mid;
+        if (myersMatches(ka.data() + a0, a1 - a0, kb.data() + b0, b1 - b0, myersBudget(a1 - a0 + b1 - b0), mid)) {
+            for (const auto& [x, y] : mid) out.emplace_back(x + a0, y + b0);
+        } else {
+            approximate = true;
+        }
+    }
+    out.insert(out.end(), tail.rbegin(), tail.rend());
+}
+
+// Runs of one function (whatever its call number) in keys[r0, r1): their
+// starts, and a hash of each run's whole content.
+void functionRunsOf(const std::vector<uint64_t>& keys, const std::vector<uint64_t>& fns, int r0, int r1,
+                    std::vector<int>& starts, std::vector<uint64_t>& hashes) {
+    starts.clear();
+    hashes.clear();
+    for (int i = r0; i < r1;) {
+        int j = i + 1;
+        while (j < r1 && fns[j] == fns[i]) j++;
+        uint64_t h = mix64((fns[i] & ~1ull) ^ static_cast<uint64_t>(j - i));
+        for (int k = i; k < j; k++) h = mix64(h ^ keys[k]);
+        starts.push_back(i);
+        hashes.push_back(h);
+        i = j;
+    }
+    starts.push_back(r1);
+}
+
+}  // namespace
+
+DiffKey diffKeyFor(const InstrTimeline& a, const InstrTimeline& b) {
+    if (!timelineHasPc(a) || !timelineHasPc(b)) return DiffKey::Code;
+    if (&a == &b) return DiffKey::Pc;
+    const QString sa = a.meta.value("elf_sha256").toString(), sb = b.meta.value("elf_sha256").toString();
+    if (!sa.isEmpty() && !sb.isEmpty()) return sa.compare(sb, Qt::CaseInsensitive) == 0 ? DiffKey::Pc : DiffKey::Code;
+    // Without both hashes: the same build if no address holds another
+    // instruction in the other (a rebuild moves code, so that shows quickly).
+    std::unordered_map<uint32_t, std::pair<QString, QString>> at;
+    for (const auto& r : a.rows)
+        if (r.pc) at.try_emplace(r.pc, a.str(r.mnemonic), a.str(r.operands));
+    for (const auto& r : b.rows) {
+        if (!r.pc) continue;
+        const auto it = at.find(r.pc);
+        if (it != at.end() && (it->second.first != b.str(r.mnemonic) || it->second.second != b.str(r.operands)))
+            return DiffKey::Code;
+    }
+    return DiffKey::Pc;
+}
+
+TimelineDiff diffTimelineRows(const InstrTimeline& a, int a0, int a1, const InstrTimeline& b, int b0, int b1,
+                              DiffKey key) {
+    const int na_all = static_cast<int>(a.rows.size()), nb_all = static_cast<int>(b.rows.size());
+    a0 = std::clamp(a0, 0, na_all);
+    a1 = std::clamp(a1, a0, na_all);
+    b0 = std::clamp(b0, 0, nb_all);
+    b1 = std::clamp(b1, b0, nb_all);
+    TimelineDiff d;
+    d.key = key;
+    std::vector<uint64_t> ka, fa, kb, fb;
+    diffKeys(a, a0, a1, key, ka, fa);
+    diffKeys(b, b0, b1, key, kb, fb);
+    const int na = a1 - a0, nb = b1 - b0;
+
+    // Matched rows (indexes into ka / kb). Function runs first, matched by
+    // their whole content; what lies between matched runs is matched row by
+    // row. One extra instruction then costs one run, not a row-level diff of
+    // everything after it.
+    std::vector<std::pair<int, int>> m;
+    m.reserve(static_cast<size_t>(std::min(na, nb)));
+    {
+        int s0 = 0, t0 = 0, s1 = na, t1 = nb;
+        std::vector<std::pair<int, int>> head, tail;
+        while (s0 < s1 && t0 < t1 && ka[s0] == kb[t0]) head.emplace_back(s0++, t0++);
+        while (s0 < s1 && t0 < t1 && ka[s1 - 1] == kb[t1 - 1]) tail.emplace_back(--s1, --t1);
+        m = std::move(head);
+        if (s0 < s1 && t0 < t1) {
+            std::vector<int> ra, rb;
+            std::vector<uint64_t> ha, hb;
+            functionRunsOf(ka, fa, s0, s1, ra, ha);
+            functionRunsOf(kb, fb, t0, t1, rb, hb);
+            std::vector<std::pair<int, int>> runs;
+            const int nra = static_cast<int>(ha.size()), nrb = static_cast<int>(hb.size());
+            const bool by_runs = (nra > 1 || nrb > 1) &&
+                                 myersMatches(ha.data(), nra, hb.data(), nrb, myersBudget(nra + nrb), runs);
+            if (by_runs) {
+                int pa = s0, pb = t0;   // where the unmatched stretch before the next matched run starts
+                for (const auto& [x, y] : runs) {
+                    const int len = ra[x + 1] - ra[x];
+                    if (len != rb[y + 1] - rb[y] || !std::equal(ka.begin() + ra[x], ka.begin() + ra[x + 1], kb.begin() + rb[y]))
+                        continue;   // a hash collision: left to the row level
+                    matchRows(ka, pa, ra[x], kb, pb, rb[y], m, d.approximate);
+                    for (int k = 0; k < len; k++) m.emplace_back(ra[x] + k, rb[y] + k);
+                    pa = ra[x + 1];
+                    pb = rb[y + 1];
+                }
+                matchRows(ka, pa, s1, kb, pb, t1, m, d.approximate);
+            } else {
+                matchRows(ka, s0, s1, kb, t0, t1, m, d.approximate);
+            }
+        }
+        m.insert(m.end(), tail.rbegin(), tail.rend());
+    }
+
+    // The pairs, in order: between two matches, A's unmatched rows, then B's.
+    d.pairs.reserve(static_cast<size_t>(na + nb) - m.size());
+    int x = 0, y = 0;
+    auto flush = [&](int to_x, int to_y) {
+        for (; x < to_x; x++) d.pairs.push_back({a0 + x, -1, DiffOp::OnlyA});
+        for (; y < to_y; y++) d.pairs.push_back({-1, b0 + y, DiffOp::OnlyB});
+    };
+    for (const auto& [mx, my] : m) {
+        flush(mx, my);
+        const bool same = a.rows[static_cast<size_t>(a0 + mx)].cycles == b.rows[static_cast<size_t>(b0 + my)].cycles;
+        d.pairs.push_back({a0 + mx, b0 + my, same ? DiffOp::Same : DiffOp::Timing});
+        x = mx + 1;
+        y = my + 1;
+    }
+    flush(na, nb);
+
+    // Counts and hunks.
+    for (int i = a0; i < a1; i++) d.cycles_a += a.rows[static_cast<size_t>(i)].cycles;
+    for (int i = b0; i < b1; i++) d.cycles_b += b.rows[static_cast<size_t>(i)].cycles;
+    int next_a = a0, next_b = b0;   // the next row of each side not yet passed
+    DiffHunk* h = nullptr;
+    for (const DiffPair& p : d.pairs) {
+        if (p.op == DiffOp::Same) {
+            d.same++;
+            h = nullptr;
+        } else {
+            if (!h) {
+                d.hunks.push_back({next_a, next_a, next_b, next_b, 0, 0, 0, 0, 0});
+                h = &d.hunks.back();
+            }
+            if (p.op == DiffOp::Timing) { d.timing++; h->timing++; }
+            else if (p.op == DiffOp::OnlyA) { d.only_a++; h->only_a++; }
+            else { d.only_b++; h->only_b++; }
+            if (p.a >= 0) { h->a1 = p.a + 1; h->cycles_a += a.rows[static_cast<size_t>(p.a)].cycles; }
+            if (p.b >= 0) { h->b1 = p.b + 1; h->cycles_b += b.rows[static_cast<size_t>(p.b)].cycles; }
+        }
+        if (p.a >= 0) next_a = p.a + 1;
+        if (p.b >= 0) next_b = p.b + 1;
+    }
+    return d;
+}
+
+TimelineDiff diffTimelines(const InstrTimeline& a, const InstrTimeline& b) {
+    return diffTimelineRows(a, 0, static_cast<int>(a.rows.size()), b, 0, static_cast<int>(b.rows.size()),
+                            diffKeyFor(a, b));
+}
+
+namespace {
+QString countOf(int n, const char* one, const char* many) {
+    return QString("%1 %2").arg(n).arg(n == 1 ? one : many);
+}
+QString signedCycles(int64_t c) {
+    return QString("%1%2 cycle%3").arg(c > 0 ? "+" : "").arg(c).arg(std::abs(c) == 1 ? "" : "s");
+}
+}  // namespace
+
+QString diffHunkText(const DiffHunk& h, const QString& other) {
+    QStringList parts;
+    if (h.only_a) parts << countOf(h.only_a, "instruction", "instructions") + " not in " + other;
+    if (h.only_b) parts << countOf(h.only_b, "instruction", "instructions") + " only in " + other;
+    if (h.timing) parts << countOf(h.timing, "instruction", "instructions") + " with other timing";
+    QString t = parts.join(", ");
+    if (h.cycles_a != h.cycles_b) t += QString(" (%1 here)").arg(signedCycles(h.cycles_a - h.cycles_b));
+    return t;
+}
+
+QString diffSummary(const TimelineDiff& d, const QString& other) {
+    const QString how = d.key == DiffKey::Pc ? QString("matched by address")
+                                             : QString("matched by function, source line and mnemonic");
+    if (d.identical())
+        return QString("The same %1 in the same cycles as %2 (%3).")
+            .arg(countOf(d.same, "instruction", "instructions"), other, how);
+    QStringList parts;
+    if (d.only_a) parts << countOf(d.only_a, "instruction", "instructions") + " not in " + other;
+    if (d.only_b) parts << countOf(d.only_b, "instruction", "instructions") + " only in " + other;
+    if (d.timing) parts << countOf(d.timing, "instruction", "instructions") + " with other timing";
+    const int64_t dc = d.cycles_a - d.cycles_b;
+    const QString length = dc == 0 ? QString("Just as long as %1").arg(other)
+                                   : QString("%1 cycle%2 %3 than %4")
+                                         .arg(std::abs(dc))
+                                         .arg(std::abs(dc) == 1 ? "" : "s")
+                                         .arg(dc > 0 ? "longer" : "shorter")
+                                         .arg(other);
+    const int nh = static_cast<int>(d.hunks.size());
+    QString t = QString("%1 %2: %3. %4 (%5).")
+                    .arg(countOf(nh, "stretch", "stretches"))
+                    .arg(nh == 1 ? "differs" : "differ")
+                    .arg(parts.join(", "))
+                    .arg(length)
+                    .arg(how);
+    if (d.approximate) t += " Some stretches were too different to align row by row: their counts are upper bounds.";
+    return t;
+}
+
+void markDiff(const TimelineDiff& d, DiffMarks& marks) {
+    int next_a = -1, pending = 0;   // B rows waiting for the next A row
+    for (const DiffPair& p : d.pairs) {
+        if (p.op == DiffOp::OnlyB) {
+            pending++;
+            continue;
+        }
+        if (p.a < 0 || static_cast<size_t>(p.a) >= marks.op.size()) continue;
+        if (pending) { marks.gaps.emplace_back(p.a, pending); pending = 0; }
+        marks.op[static_cast<size_t>(p.a)] = static_cast<uint8_t>(p.op);
+        marks.other[static_cast<size_t>(p.a)] = p.b;
+        next_a = p.a + 1;
+    }
+    if (pending) {
+        // After A's last row in the range; before any of it when A had none.
+        int at = next_a;
+        if (at < 0) at = d.hunks.empty() ? 0 : d.hunks.back().a0;
+        marks.gaps.emplace_back(at, pending);
+    }
+    std::sort(marks.gaps.begin(), marks.gaps.end());
+}
+
+IterationDiff diffIterations(const InstrTimeline& tl, const std::vector<int>& iter) {
+    IterationDiff out;
+    if (iter.size() != tl.rows.size()) return out;
+    // Each iteration's rows: they are contiguous (iterationOfRows numbers them in order).
+    std::vector<std::pair<int, int>> range;
+    for (size_t i = 0; i < iter.size(); i++) {
+        const int k = iter[i];
+        if (k < 0) continue;
+        if (static_cast<size_t>(k) >= range.size()) range.resize(static_cast<size_t>(k) + 1, {-1, -1});
+        auto& r = range[static_cast<size_t>(k)];
+        if (r.first < 0) r.first = static_cast<int>(i);
+        r.second = static_cast<int>(i) + 1;
+    }
+    out.n_iter = static_cast<int>(range.size());
+    if (out.n_iter < 2) return out;
+    const DiffKey key = timelineHasPc(tl) ? DiffKey::Pc : DiffKey::Code;
+    // A signature of each iteration's instructions and timing: most are equal,
+    // and only those that aren't need a diff.
+    std::vector<uint64_t> keys, fns;
+    diffKeys(tl, 0, static_cast<int>(tl.rows.size()), key, keys, fns);
+    std::vector<uint64_t> sig(range.size(), 0);
+    for (size_t k = 0; k < range.size(); k++) {
+        uint64_t h = mix64(static_cast<uint64_t>(range[k].second - range[k].first));
+        for (int i = range[k].first; i >= 0 && i < range[k].second; i++)
+            h = mix64(h ^ keys[static_cast<size_t>(i)] ^ (static_cast<uint64_t>(tl.rows[static_cast<size_t>(i)].cycles) << 1));
+        sig[k] = h;
+    }
+    // The reference: the first iteration of the most common signature; the
+    // edges only when nothing else is (two iterations, both edges).
+    std::map<uint64_t, int> count;
+    for (const uint64_t s : sig) count[s]++;
+    int best = -1;
+    for (int k = 0; k < out.n_iter; k++) {
+        const bool edge = k == 0 || k == out.n_iter - 1;
+        if (best < 0) { best = k; continue; }
+        const bool best_edge = best == 0 || best == out.n_iter - 1;
+        const int c = count[sig[static_cast<size_t>(k)]], cb = count[sig[static_cast<size_t>(best)]];
+        if (c > cb || (c == cb && best_edge && !edge)) best = k;
+    }
+    out.ref = best;
+    const auto& rr = range[static_cast<size_t>(best)];
+    for (int k = 0; k < out.n_iter; k++) {
+        if (sig[static_cast<size_t>(k)] == sig[static_cast<size_t>(best)] || range[static_cast<size_t>(k)].first < 0)
+            continue;
+        const auto& r = range[static_cast<size_t>(k)];
+        IterationDiff::Item it;
+        it.iter = k;
+        it.diff = diffTimelineRows(tl, r.first, r.second, tl, rr.first, rr.second, key);
+        if (it.diff.identical()) continue;   // a signature collision
+        // An edge: one stretch, at the window's own end of the first or last
+        // iteration. The window closes wherever the trigger drops, so the
+        // last iteration's tail is both cut short and runs into other code.
+        const auto& hs = it.diff.hunks;
+        if (hs.size() == 1) {
+            const bool at_start = k == 0 && hs[0].a0 == r.first && hs[0].b0 == rr.first;
+            const bool at_end = k == out.n_iter - 1 && hs[0].a1 == r.second && hs[0].b1 == rr.second;
+            it.edge = at_start || at_end;
+        }
+        if (!it.edge) (it.diff.sameCode() ? out.timing : out.control)++;
+        out.differing.push_back(std::move(it));
+    }
+    return out;
+}
+
+QString iterationDiffSummary(const IterationDiff& d) {
+    if (d.n_iter < 2) return {};
+    if (d.constantTime()) {
+        QString t = QString("All %1 iterations run the same instructions in the same cycles").arg(d.n_iter);
+        int edges = 0;
+        for (const auto& it : d.differing) edges += it.edge;
+        if (edges) t += QString(" (apart from the window's %1)").arg(edges == 2 ? "start and end"
+                                                                      : d.differing[0].iter == 0 ? "start" : "end");
+        return t + ".";
+    }
+    auto list = [](const std::vector<int>& ks) {
+        QStringList s;
+        for (size_t i = 0; i < ks.size() && i < 8; i++) s << QString::number(ks[i]);
+        if (ks.size() > 8) s << QString("… (%1 in all)").arg(ks.size());
+        return s.join(", ");
+    };
+    std::vector<int> ctrl, tim;
+    for (const auto& it : d.differing)
+        if (!it.edge) (it.diff.sameCode() ? tim : ctrl).push_back(it.iter);
+    QStringList parts;
+    if (!ctrl.empty())
+        parts << QString("iteration%1 %2 run%3 other instructions")
+                     .arg(ctrl.size() == 1 ? "" : "s")
+                     .arg(list(ctrl))
+                     .arg(ctrl.size() == 1 ? "s" : "");
+    if (!tim.empty())
+        parts << QString("iteration%1 %2 take%3 a different number of cycles")
+                     .arg(tim.size() == 1 ? "" : "s")
+                     .arg(list(tim))
+                     .arg(tim.size() == 1 ? "s" : "");
+    return QString("Not constant time: compared with iteration %1, %2.").arg(d.ref).arg(parts.join("; "));
+}
+
+int findRow(const InstrTimeline& tl, const QString& query, int from, int dir) {
+    const QString q = query.trimmed();
+    const int n = static_cast<int>(tl.rows.size());
+    if (q.isEmpty() || n == 0) return -1;
+    dir = dir < 0 ? -1 : 1;
+    // What the query is, decided once: an address, a source line, or text.
+    bool is_pc = false;
+    uint32_t pc = 0;
+    {
+        QString h = q;
+        if (h.startsWith("0x", Qt::CaseInsensitive)) h = h.mid(2);
+        else if (h.endsWith('h', Qt::CaseInsensitive)) h.chop(1);
+        else h.clear();   // a bare word like "add" is hex too: only explicit addresses count
+        bool ok = false;
+        const qulonglong v = h.isEmpty() ? 0 : h.toULongLong(&ok, 16);
+        if (ok && v <= 0xffffffffull) { is_pc = true; pc = static_cast<uint32_t>(v); }
+    }
+    QString file;
+    int line = 0;
+    if (!is_pc) {
+        static const QRegularExpression re(R"(^(.*):(\d+)$)");
+        if (const auto m = re.match(q); m.hasMatch()) {
+            file = m.captured(1);
+            line = m.captured(2).toInt();
+        }
+    }
+    // Per string, not per row: a timeline has millions of rows and a few
+    // thousand strings.
+    std::vector<int8_t> hit(tl.strings.size(), -1);
+    auto textHit = [&](uint32_t i) {
+        if (i >= hit.size()) return false;
+        if (hit[i] < 0) hit[i] = tl.strings[i].contains(q, Qt::CaseInsensitive) ? 1 : 0;
+        return hit[i] == 1;
+    };
+    auto matches = [&](const InstrTimeline::Row& r) {
+        if (is_pc) return r.pc == pc;
+        if (line > 0)
+            return r.line == line && (file.isEmpty() || tl.str(r.file).endsWith(file, Qt::CaseInsensitive));
+        if (textHit(r.mnemonic) || textHit(r.function)) return true;
+        // "ldr r3" spans the mnemonic and its operands.
+        return q.contains(' ') &&
+               (tl.str(r.mnemonic) + ' ' + tl.str(r.operands)).contains(q, Qt::CaseInsensitive);
+    };
+    int at = from < 0 || from >= n ? (dir > 0 ? -1 : n) : from;
+    for (int k = 0; k < n; k++) {
+        at += dir;
+        if (at >= n) at = 0;
+        else if (at < 0) at = n - 1;
+        if (matches(tl.rows[static_cast<size_t>(at)])) return at;
+    }
+    return -1;
 }

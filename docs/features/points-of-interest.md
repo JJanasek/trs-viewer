@@ -52,8 +52,10 @@ button reopens it):
   sample. Points between instructions share a "(no instruction)" row. Needs
   the strip, with the result's samples the trace's raw samples. With a
   timeline emulated with `--dep-bits`, a **key dep** column says what flipping
-  a key bit changed in the instruction (*value*, *addr*, *control*, or *–*;
-  see [Key-bit dependency](instruction-timeline.md#key-bit-dependency)).
+  a key bit changed in the instruction (*value*, *addr*, *control*; *–* when
+  it was compared and nothing changed; empty when it was not compared because
+  it ran outside the flipped bits' iterations; see
+  [Key-bit dependency](instruction-timeline.md#key-bit-dependency)).
 - **Copy** puts the table on the clipboard, tab-separated, for notes or a
   spreadsheet; **Save CSV…** writes it as CSV.
 

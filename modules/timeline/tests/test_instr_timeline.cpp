@@ -11,7 +11,9 @@
 #include <QJsonArray>
 #include <QTemporaryDir>
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <random>
@@ -597,6 +599,32 @@ TEST(SiblingRow, KthRunMatchesTheKth) {
     EXPECT_EQ(siblingRow(t2, {0, 0, 0, 1}, 0, 1, RankBy::Pc), 3);
 }
 
+TEST(SiblingRow, FunctionAndLineStepToTheSamePc) {
+    // A ladder whose control flow depends on the key: iteration 1 runs an
+    // extra multiply (another pc, same function and line) before the load.
+    // Stepping by function or line must still land on the load, not on the
+    // row at the same position in the function.
+    std::vector<RowSpec> rs;
+    rs.push_back({0, 1, 0x400, "step", 0, 50});   // 0: entry
+    rs.push_back({1, 1, 0x408, "step", 0, 52});   // 1: the load
+    rs.push_back({2, 1, 0x400, "step", 1, 50});   // 2: entry
+    rs.push_back({3, 1, 0x404, "step", 1, 52});   // 3: extra mul, same line as the load
+    rs.push_back({4, 1, 0x408, "step", 1, 52});   // 4: the load
+    const InstrTimeline t = makeTimeline(rs);
+    const std::vector<int> iter{0, 0, 1, 1, 1};
+    EXPECT_EQ(siblingRow(t, iter, 1, 1, RankBy::Function), 4);
+    EXPECT_EQ(siblingRow(t, iter, 1, 1, RankBy::SourceLine), 4);
+    EXPECT_EQ(siblingRow(t, iter, 4, -1, RankBy::Function), 1);
+    EXPECT_EQ(siblingRow(t, iter, 3, -1, RankBy::Function), -1);   // the mul has no twin
+    // Without addresses Function keeps stepping by position; Pc and
+    // Execution have nothing to step by.
+    std::vector<RowSpec> nopc = rs;
+    for (auto& r : nopc) r.pc = 0;
+    const InstrTimeline t0 = makeTimeline(nopc);
+    EXPECT_EQ(siblingRow(t0, iter, 1, 1, RankBy::Function), 3);
+    EXPECT_EQ(siblingRow(t0, iter, 1, 1, RankBy::Execution), -1);
+}
+
 TEST(Iterations, GuessAndPrologue) {
     // Three iterations: "mask" (a cswap), then "step" with "helper" called inside it.
     std::vector<RowSpec> rs;
@@ -910,6 +938,31 @@ TEST(KeyDep, UncomparedBitsAndEmptyRowsAreNotNone) {
     EXPECT_TRUE(c.depTested(1));
 }
 
+TEST(KeyDep, RangeEndsAtTheControlFlowSplit) {
+    // A file written before the emulator cut ranges at the split: bit 5's
+    // range is its whole iteration [2, 8), but its flip branched away at row 4
+    // and nothing after that was compared.
+    QByteArray csv =
+        "# scasim-timeline 1\n"
+        "# {\"format\":\"scasim-timeline\",\"version\":1,\"entry\":\"f\",\"cycles\":10,"
+        "\"dep\":{\"bits\":[5,6],\"patched\":[2,2],\"rows\":{\"5\":[2,8],\"6\":[8,10]}}}\n"
+        "index,cycle,cycles,pc,mnemonic,operands,function,call,file,line,dep\n";
+    for (int i = 0; i < 10; i++)
+        csv += QByteArray::number(i) + "," + QByteArray::number(i) + ",1,0x00400010,eor.w,\"r0, r0, r1\",f,0,,,"
+             + (i == 4 ? "c5" : i == 9 ? "c6 v5" : "") + "\n";
+    QTemporaryDir d;
+    InstrTimeline tl;
+    QString err;
+    ASSERT_TRUE(loadTimeline(writeFile(d, csv), tl, err)) << err.toStdString();
+    EXPECT_FALSE(tl.depTested(1));
+    EXPECT_TRUE(tl.depTested(2));
+    EXPECT_TRUE(tl.depTested(4));   // the split row itself was compared
+    EXPECT_FALSE(tl.depTested(5));
+    EXPECT_FALSE(tl.depTested(7));
+    EXPECT_TRUE(tl.depTested(8));   // bit 6's range is untouched up to its own split
+    EXPECT_TRUE(tl.depTested(9));
+}
+
 TEST(KeyDep, RankGroupsOrTheirRows) {
     InstrTimeline t = threeIterations();
     t.strings.push_back("v62");
@@ -1012,6 +1065,32 @@ TEST(Mapping, TriggerLatencyKept) {
     ASSERT_TRUE(mappingFromJson(old, back, clock, rate, err, &latency));
     EXPECT_EQ(latency, 0);
     EXPECT_TRUE(mappingFromJson(old, back, clock, rate, err));   // not asked for
+}
+
+// The key doesn't cover the lead-in, so the mapping says which one its origin includes.
+TEST(Mapping, LeadInKept) {
+    TimelineMap m = mapR(625.0 / 7.37, 10000);
+    ASSERT_TRUE(m.addAnchor(100, 20000));
+    double clock = 0, rate = 0, lead = -1;
+    QString err;
+    TimelineMap back;
+    ASSERT_TRUE(mappingFromJson(mappingToJson(m, 7.37, 625, 15, 75), back, clock, rate, err, nullptr, &lead));
+    EXPECT_EQ(lead, 75);
+    // Saved before the lead-in was kept: none.
+    QJsonObject old = mappingToJson(m, 7.37, 625, 15);
+    old.remove("lead_cycles");
+    lead = -1;
+    ASSERT_TRUE(mappingFromJson(old, back, clock, rate, err, nullptr, &lead));
+    EXPECT_EQ(lead, 0);
+    old["lead_cycles"] = "x";
+    ASSERT_TRUE(mappingFromJson(old, back, clock, rate, err, nullptr, &lead));
+    EXPECT_EQ(lead, 0);
+    // Restoring at another lead-in slides cycle 0 and the anchors together.
+    back.shift(75 * rate / clock);
+    EXPECT_DOUBLE_EQ(back.origin, 10000 + 75 * 625.0 / 7.37);
+    ASSERT_EQ(back.anchors.size(), 1u);
+    EXPECT_DOUBLE_EQ(back.anchors[0].second, 20000 + 75 * 625.0 / 7.37);
+    EXPECT_DOUBLE_EQ(back.sampleOf(100), 20000 + 75 * 625.0 / 7.37);
 }
 
 TEST(Mapping, KeyFollowsCaptureAndEmulation) {
@@ -1283,6 +1362,46 @@ TEST(FitRepeats, PlacesHead0FromTheFittedRate) {
     EXPECT_DOUBLE_EQ(z.sample, 2000);
 }
 
+TEST(FitRepeats, PinInsideIteration0FixesHead0) {
+    // Cycle 600 pinned at sample 2500, a pin a hundred cycles into iteration 0
+    // (heads at 500, 1500, 2500): the map puts head 0 at 2100, where the device
+    // ran it, then 3 % slower: 6220, 10340. Placed from cycle 0 at the origin
+    // with the fitted rate, head 0 went to 2060 and every fit 40 samples early,
+    // past the pin's own reading: a kink at cycle 600.
+    const std::vector<int64_t> at{2100, 6220, 10340};
+    const std::vector<float> ref = repeatedPattern(14000, at, 3000, 0.3);
+    TimelineMap m = mapR(4);
+    ASSERT_TRUE(m.addAnchor(600, 2500));
+    RepeatFit z;
+    const auto fits = fitRepeats(ref.data(), 14000, 0, m, {500, 1500, 2500}, 500, 0.05, &z);
+    ASSERT_EQ(fits.size(), 2u);
+    EXPECT_NEAR(z.sample, 2100, 1);
+    EXPECT_NEAR(fits[0].sample, 6220, 1.5);
+    EXPECT_NEAR(fits[1].sample, 10340, 1.5);
+    // All of it pins: head 0 first (as applyFit does), then the fits.
+    ASSERT_TRUE(m.addAnchor(500, z.sample));
+    for (const auto& f : fits) EXPECT_TRUE(acceptFit(f) && m.addAnchor(f.cycle, f.sample));
+}
+
+TEST(FitRepeats, OnlyAnchorsAfterIteration0ReachHead0Backwards) {
+    // A single pin past the fitted heads, cycle 3000 at sample 12400; the device
+    // runs 2 % slower than R = 4: heads at 2200, 6280, 10360, the pin on the
+    // same line. sampleOf doesn't use the origin once there are anchors, so
+    // head 0 is reached back from the pin with the fitted rate, not forwards
+    // from cycle 0 at the origin (which gave 2040).
+    const std::vector<int64_t> at{2200, 6280, 10360};
+    const std::vector<float> ref = repeatedPattern(14000, at, 3000, 0.3, 3);
+    TimelineMap m = mapR(4);
+    ASSERT_TRUE(m.addAnchor(3000, 12400));
+    RepeatFit z;
+    const auto fits = fitRepeats(ref.data(), 14000, 0, m, {500, 1500, 2500}, 500, 0.05, &z);
+    ASSERT_EQ(fits.size(), 2u);
+    for (const auto& f : fits) EXPECT_TRUE(acceptFit(f));
+    EXPECT_NEAR(z.sample, 2200, 1.5);
+    EXPECT_NEAR(fits[0].sample, 6280, 1.5);
+    EXPECT_NEAR(fits[1].sample, 10360, 1.5);
+}
+
 TEST(FitRepeats, ConstantShiftOfHead0IsNotSeenByMatching) {
     // Every head 15 cycles (60 samples) later than the map has it, with the
     // nominal rate: the matching only sees the heads relative to each other,
@@ -1331,4 +1450,1073 @@ TEST(InstrTimeline, AxisPositionWarning) {
     const QString w = axisPositionWarning(false);
     EXPECT_FALSE(w.isEmpty());
     EXPECT_TRUE(w.contains("shifted"));
+}
+
+// --- Statistically sound ranking ---
+
+TEST(NullModel, CurveKindFromTheAxisLabel) {
+    EXPECT_EQ(curveKindOf("t-value"), CurveKind::TTest);
+    EXPECT_EQ(curveKindOf("|t|-value"), CurveKind::TTest);
+    EXPECT_EQ(curveKindOf("T"), CurveKind::TTest);   // a POI tab's method
+    EXPECT_EQ(curveKindOf(QString::fromUtf8("dcor z (≈ |t|)")), CurveKind::TTest);
+    EXPECT_EQ(curveKindOf("SNR"), CurveKind::Snr);
+    EXPECT_EQ(curveKindOf(QString::fromUtf8("|μ/σ|")), CurveKind::Snr);
+    EXPECT_EQ(curveKindOf("SOSD"), CurveKind::Snr);
+    EXPECT_EQ(curveKindOf("Correlation r"), CurveKind::Correlation);
+    EXPECT_EQ(curveKindOf("CORR"), CurveKind::Correlation);
+    EXPECT_EQ(curveKindOf("Value"), CurveKind::Other);
+    EXPECT_EQ(curveKindOf(""), CurveKind::Other);
+}
+
+TEST(NullModel, ScaleFromTheCurve) {
+    // A t-test is in units of its standard error: no estimate needed.
+    const NullModel t = nullModelFor(CurveKind::TTest, nullptr, 0);
+    ASSERT_TRUE(t.valid());
+    EXPECT_DOUBLE_EQ(nullThreshold(t), 4.5);
+
+    // A correlation of noise with sigma 0.01 (N = 10,000 traces) and a few
+    // leaking samples: the robust estimate ignores them.
+    std::mt19937 rng(7);
+    std::normal_distribution<float> noise(0.f, 0.01f);
+    std::vector<float> r(20000);
+    for (float& x : r) x = noise(rng);
+    for (int i = 0; i < 50; i++) r[static_cast<size_t>(i) * 400] = 0.3f;
+    const NullModel c = nullModelFor(CurveKind::Correlation, r.data(), static_cast<int64_t>(r.size()));
+    ASSERT_TRUE(c.valid());
+    EXPECT_TRUE(c.two_sided);
+    EXPECT_NEAR(c.sigma, 0.01, 0.0007);
+    EXPECT_NEAR(nullThreshold(c), 0.045, 0.004);   // the t-test's 4.5 on the correlation's scale
+
+    // An SNR is never negative: one-sided above its median.
+    std::vector<float> snr(20000);
+    for (float& x : snr) x = 0.02f + std::fabs(noise(rng));
+    const NullModel s = nullModelFor(CurveKind::Snr, snr.data(), static_cast<int64_t>(snr.size()));
+    ASSERT_TRUE(s.valid());
+    EXPECT_FALSE(s.two_sided);
+    EXPECT_GT(s.centre, 0.02);
+    EXPECT_GT(nullThreshold(s), s.centre);
+
+    // Nothing to estimate from: no model, so no threshold.
+    const std::vector<float> flat(100, 0.f);
+    EXPECT_FALSE(nullModelFor(CurveKind::Snr, flat.data(), 100).valid());
+    EXPECT_FALSE(nullModelFor(CurveKind::Other, nullptr, 0).valid());
+    EXPECT_TRUE(std::isnan(nullThreshold(NullModel{})));
+}
+
+TEST(NullModel, CorrectedForTheNumberOfLooks) {
+    const NullModel t = nullModelFor(CurveKind::TTest, nullptr, 0);
+    // One look at |t| = 4.5: p = 6.8e-6, -log10 = 5.17.
+    EXPECT_NEAR(correctedLog10P(t, 4.5, 1), 5.17, 0.01);
+    // A thousand looks make it a thousand times likelier (Sidak, small p).
+    EXPECT_NEAR(correctedLog10P(t, 4.5, 1000), 5.17 - 3, 0.01);
+    EXPECT_GT(correctedLog10P(t, 5, 1), correctedLog10P(t, 4.5, 1));
+    // Far out it stays finite and keeps growing (past erfc's underflow).
+    const double far = correctedLog10P(t, 60, 1);
+    EXPECT_TRUE(std::isfinite(far));
+    EXPECT_GT(far, 700);
+    EXPECT_GT(correctedLog10P(t, 61, 1), far);
+    EXPECT_DOUBLE_EQ(correctedLog10P(t, 0, 1), 0);
+    EXPECT_DOUBLE_EQ(correctedLog10P(NullModel{}, 9, 1), 0);
+    // What chance alone reaches: about 4.3 over 19,000 independent samples.
+    const double m = nullMax(t, 19000);
+    EXPECT_GT(m, 4.0);
+    EXPECT_LT(m, 4.6);
+    EXPECT_NEAR(correctedLog10P(t, m, 19000), std::log10(2.0), 1e-6);   // its median: p = 0.5
+    EXPECT_LT(nullMax(t, 10), m);
+    // Effective looks: a cycle's samples count once.
+    EXPECT_DOUBLE_EQ(effectiveLooks(40, 4), 10);
+    EXPECT_DOUBLE_EQ(effectiveLooks(3, 4), 1);
+    EXPECT_DOUBLE_EQ(effectiveLooks(5, 0.5), 5);   // under one sample a cycle: each sample
+}
+
+TEST(RankGroups, SizeCorrectedPutsTheShortLeakFirst) {
+    // A: a 1000-cycle stretch (a big function, say) with a chance 5.0; B: one
+    // cycle at 4.8. By max |value| A wins; corrected for its 1000 looks, B.
+    const InstrTimeline t = makeTimeline({{0, 1000, 0x100, "f", 0, 0}, {1000, 1, 0x200, "f", 0, 0}});
+    std::vector<float> curve(1001, 0.f);
+    curve[10] = 5.0f;
+    curve[1000] = 4.8f;
+    const RowScores s = scoreRows(t, mapR(1), curve.data(), 1001, 0, 0);
+    EXPECT_EQ(s.samples[0], 1000u);
+    EXPECT_EQ(s.samples[1], 1u);
+    const auto plain = rankGroups(t, s, RankBy::Pc, {}, 0, 4.5f);
+    ASSERT_EQ(plain.size(), 2u);
+    EXPECT_EQ(plain[0].best_row, 0);
+    EXPECT_TRUE(std::isnan(plain[0].sig));
+    const NullModel null = nullModelFor(CurveKind::TTest, nullptr, 0);
+    const auto corr = rankGroups(t, s, RankBy::Pc, {}, 0, 4.5f, RankAgg::Best, &null);
+    ASSERT_EQ(corr.size(), 2u);
+    EXPECT_EQ(corr[0].best_row, 1);
+    EXPECT_DOUBLE_EQ(corr[0].looks, 1);
+    EXPECT_DOUBLE_EQ(corr[1].looks, 1000);
+    EXPECT_FLOAT_EQ(corr[0].agg, corr[0].sig);
+    EXPECT_FLOAT_EQ(corr[1].best, 5.0f);   // the max is still there
+    // Oversampled (R = 4): the same samples are a quarter of the looks.
+    const RowScores s4 = scoreRows(t, mapR(4), std::vector<float>(4004, 0.f).data(), 4004, 0, 0);
+    for (const auto& g : rankGroups(t, s4, RankBy::Pc, {}, 0, 4.5f, RankAgg::Best, &null))
+        EXPECT_DOUBLE_EQ(g.looks, g.best_row == 0 ? 1000 : 1);
+}
+
+TEST(RankGroups, SizeCorrectedPerIteration) {
+    const InstrTimeline t = twoPcs();
+    const std::vector<int> iter{0, 0, 1, 1, 2, 2};
+    const RowScores s = scoresOf({1, 6, 9, 6, 1, 6});   // A spikes once, B repeats
+    const NullModel null = nullModelFor(CurveKind::TTest, nullptr, 0);
+    const auto g = rankGroups(t, s, RankBy::Pc, iter, 3, 4.5f, RankAgg::Median, &null);
+    ASSERT_EQ(g.size(), 2u);
+    EXPECT_EQ(t.rows[static_cast<size_t>(g[0].best_row)].pc, 0x204u);
+    EXPECT_NEAR(g[0].agg, correctedLog10P(null, 6, 1), 1e-3);   // one look per iteration (no counts)
+    EXPECT_EQ(g[0].per_iter_looks, (std::vector<float>{1, 1, 1}));
+    EXPECT_EQ(g[1].iters_above, 1);   // the threshold still counts raw values
+    // An invalid model ranks as without one.
+    const NullModel none;
+    EXPECT_FLOAT_EQ(rankGroups(t, s, RankBy::Pc, iter, 3, 4.5f, RankAgg::Best, &none)[0].agg, 9.f);
+}
+
+namespace {
+
+// Three iterations of A B C D (one cycle each, R = 1), A marked as depending
+// on a key bit, and a leak two cycles after each A.
+InstrTimeline lagTimeline(bool dep) {
+    InstrTimeline t = threeIterations();
+    if (dep) {
+        t.dep_column = true;
+        t.strings.push_back("v0");
+        for (int k = 0; k < 3; k++) {
+            t.rows[static_cast<size_t>(k) * 4].dep_kind = KeyDep::Value;
+            t.rows[static_cast<size_t>(k) * 4].dep = static_cast<uint32_t>(t.strings.size() - 1);
+        }
+    }
+    return t;
+}
+
+}  // namespace
+
+TEST(ScanLag, TheKeyDependentLagWins) {
+    std::vector<float> curve(16, 0.f);
+    for (int k = 0; k < 3; k++) curve[static_cast<size_t>(k) * 4 + 2] = 10.f;
+    for (const bool dep : {true, false}) {
+        const InstrTimeline t = lagTimeline(dep);
+        const std::vector<int> iter = iterationOfRows(t, guessPeriodFunction(t, 3), false);
+        const LagScan scan = scanLag(t, mapR(1), curve.data(), 16, 0, iter, 3, RankBy::Execution, 4.5f, 0, 3, 1);
+        ASSERT_EQ(scan.lags.size(), 4u);
+        EXPECT_DOUBLE_EQ(scan.lags[2].lag, 2);
+        // Lags 0, 1, 2 each put the peak on one pc in every iteration (C, B,
+        // A); lag 3 on D of the iteration before, so not in iteration 0.
+        for (int j = 0; j < 3; j++) EXPECT_EQ(scan.lags[static_cast<size_t>(j)].consistent, 1) << j;
+        EXPECT_EQ(scan.lags[3].consistent, 0);
+        EXPECT_EQ(scan.lags[2].hits, 3);
+        if (dep) {
+            EXPECT_EQ(scan.lags[2].dep_consistent, 1);
+            EXPECT_EQ(scan.best, 2);   // the dep column tells them apart
+        } else {
+            EXPECT_EQ(scan.best, 0);   // a tie: the smallest lag
+        }
+        // Without iterations there is nothing to be consistent across.
+        EXPECT_EQ(scanLag(t, mapR(1), curve.data(), 16, 0, iter, 0, RankBy::Pc, 4.5f, 0, 3, 1).best, -1);
+    }
+    // Nothing over the threshold: no pick.
+    const InstrTimeline t = lagTimeline(true);
+    const std::vector<int> iter = iterationOfRows(t, guessPeriodFunction(t, 3), false);
+    EXPECT_EQ(scanLag(t, mapR(1), curve.data(), 16, 0, iter, 3, RankBy::Pc, 50.f, 0, 3, 1).best, -1);
+}
+
+TEST(ScanLag, AVariableLengthBreaksConsistency) {
+    // X takes 1 or 3 cycles by iteration (a key-dependent branch, say), then
+    // A, B; the leak is one cycle after A. Lags 0, 1, 2 put it on B, A, X in
+    // every iteration; lag 3 reaches across X, into X itself where it is long
+    // and into the previous iteration's B where it is short: not consistent.
+    std::vector<RowSpec> rs;
+    int64_t c = 0;
+    std::vector<int64_t> a_at;
+    for (int k = 0; k < 3; k++) {
+        const int32_t xl = k == 1 ? 3 : 1;
+        rs.push_back({c, xl, 0x100, "step", k, 0});
+        c += xl;
+        a_at.push_back(c);
+        rs.push_back({c, 1, 0x104, "step", k, 0});
+        rs.push_back({c + 1, 1, 0x108, "step", k, 0});
+        c += 2;
+    }
+    const InstrTimeline t = makeTimeline(rs);
+    std::vector<float> curve(static_cast<size_t>(c) + 4, 0.f);
+    for (const int64_t a : a_at) curve[static_cast<size_t>(a) + 1] = 10.f;
+    const std::vector<int> iter = iterationOfRows(t, guessPeriodFunction(t, 3), false);
+    const LagScan scan = scanLag(t, mapR(1), curve.data(), static_cast<int64_t>(curve.size()), 0, iter, 3,
+                                 RankBy::Pc, 4.5f, 0, 3, 1);
+    ASSERT_EQ(scan.lags.size(), 4u);
+    for (int j = 0; j < 3; j++) EXPECT_EQ(scan.lags[static_cast<size_t>(j)].consistent, 1) << j;
+    EXPECT_EQ(scan.lags[3].consistent, 0);
+    EXPECT_EQ(scan.best, 0);   // without a dep column, a tie goes to the smallest lag
+}
+
+namespace {
+
+// The algorithm scoreRows replaced: a binary search (rowAtCycle) for each
+// sample. Kept here as the reference the sweep must agree with exactly.
+RowScores scoreRowsBySearch(const InstrTimeline& tl, const TimelineMap& map, const float* curve, int64_t n,
+                            double raw_offset, double lag_cycles) {
+    const size_t nr = tl.rows.size();
+    RowScores out;
+    out.score.assign(nr, std::numeric_limits<float>::quiet_NaN());
+    out.peak.assign(nr, -1);
+    out.samples.assign(nr, 0);
+    out.samples_per_cycle = map.samples_per_cycle;
+    for (int64_t s = 0; s < n; s++) {
+        const int r = tl.rowAtCycle(map.cycleOf(static_cast<double>(s) + raw_offset) - lag_cycles);
+        if (r < 0) continue;
+        const float v = std::fabs(curve[s]);
+        if (!std::isfinite(v)) continue;
+        const auto i = static_cast<size_t>(r);
+        out.samples[i]++;
+        if (out.peak[i] < 0 || v > out.score[i]) {
+            out.score[i] = v;
+            out.peak[i] = s + static_cast<int64_t>(std::llround(raw_offset));
+        }
+    }
+    return out;
+}
+
+void expectSameScores(const RowScores& a, const RowScores& b) {
+    ASSERT_EQ(a.score.size(), b.score.size());
+    size_t bad = 0;
+    for (size_t i = 0; i < a.score.size() && bad < 5; i++) {
+        const bool same = (std::isnan(a.score[i]) && std::isnan(b.score[i])) || a.score[i] == b.score[i];
+        if (!same || a.peak[i] != b.peak[i] || a.samples[i] != b.samples[i]) {
+            ADD_FAILURE() << "row " << i << ": " << a.score[i] << "@" << a.peak[i] << " x" << a.samples[i]
+                          << " vs " << b.score[i] << "@" << b.peak[i] << " x" << b.samples[i];
+            bad++;
+        }
+    }
+}
+
+}  // namespace
+
+// A full 255-iteration timeline has millions of rows: the one-sweep scoring
+// must give exactly what a search per sample gave, on a synthetic 1M-row
+// timeline with gaps, zero-length rows, anchors, a lag and an offset curve.
+TEST(ScoreRows, SweepMatchesSearchOnAMillionRows) {
+    InstrTimeline t;
+    t.strings = {QString(), "step", "ldr"};
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<int> len(0, 5), gap(0, 40);
+    int64_t c = 3;   // the first row not at cycle 0
+    for (int i = 0; i < 1000000; i++) {
+        InstrTimeline::Row r;
+        r.cycle = c;
+        r.cycles = len(rng);              // 0: a row the next one shares its cycle with
+        r.pc = 0x400000u + static_cast<uint32_t>(i % 4000) * 2;
+        r.mnemonic = 2;
+        r.function = 1;
+        r.call = i / 4000;                // 250 calls of "step"
+        t.rows.push_back(r);
+        c += r.cycles + (gap(rng) == 0 ? 7 : 0);   // now and then cycles no row covers
+    }
+    t.total_cycles = t.rows.back().cycle + t.rows.back().cycles;
+
+    TimelineMap map;
+    map.samples_per_cycle = 1.37;
+    map.origin = 250.25;
+    // Anchors that stretch and squeeze the mapping a little, as a fit does.
+    map.anchors = {{1000.0, 1620.0}, {1.0e6, 1.0e6 * 1.37 + 900.0}, {2.0e6, 2.0e6 * 1.33 + 3000.0}};
+    const auto n = static_cast<int64_t>(map.sampleOf(static_cast<double>(t.total_cycles))) + 500;
+    std::vector<float> curve(static_cast<size_t>(n));
+    std::normal_distribution<float> noise(0.f, 1.f);
+    for (auto& v : curve) v = noise(rng);
+    for (size_t i = 0; i < curve.size(); i += 9973) curve[i] = std::numeric_limits<float>::quiet_NaN();
+
+    for (const double raw_offset : {0.0, 700.5, -120.0})
+        for (const double lag : {0.0, 1.5, 3.0}) {
+            SCOPED_TRACE(testing::Message() << "raw_offset " << raw_offset << ", lag " << lag);
+            const auto t0 = std::chrono::steady_clock::now();
+            const RowScores sweep = scoreRows(t, map, curve.data(), n, raw_offset, lag);
+            const auto t1 = std::chrono::steady_clock::now();
+            const RowScores search = scoreRowsBySearch(t, map, curve.data(), n, raw_offset, lag);
+            const auto t2 = std::chrono::steady_clock::now();
+            expectSameScores(sweep, search);
+            const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+            std::printf("  %lld samples, 1M rows: sweep %.0f ms, search per sample %.0f ms\n",
+                        static_cast<long long>(n), ms(t1 - t0), ms(t2 - t1));
+            // Generous, so a loaded machine or a sanitizer build doesn't fail it;
+            // a search per sample with a few hash lookups would not get near.
+            EXPECT_LT(ms(t1 - t0), 5000.0);
+        }
+
+    // And the ranking over that many rows, with 250 iterations, stays fast enough
+    // to run on every lag or threshold change (off the GUI thread).
+    const RowScores s = scoreRows(t, map, curve.data(), n, 0, 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int> iter = iterationOfRows(t, 1, false);
+    const std::vector<RankGroup> g = rankGroups(t, s, RankBy::Pc, iter, 250, 4.5f, RankAgg::Median);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  iterations + ranking of 1M rows: %.0f ms, %zu groups\n", ms, g.size());
+    EXPECT_EQ(g.size(), 4000u);
+    EXPECT_LT(ms, 10000.0);
+}
+
+// --- The values sidecar ---
+
+namespace {
+
+// An .npy of a 1-D array of T, `descr` its dtype ("<u4", "|u1", ...).
+template <typename T>
+std::vector<uint8_t> npy1(const char* descr, const std::vector<T>& v) {
+    QByteArray hdr = QByteArray("{'descr': '") + descr + "', 'fortran_order': False, 'shape': (" +
+                     QByteArray::number(static_cast<qlonglong>(v.size())) + ",), }";
+    while ((10 + hdr.size() + 1) % 64) hdr += ' ';
+    hdr += '\n';
+    QByteArray b("\x93NUMPY\x01\x00", 8);
+    b += char(hdr.size() & 0xff);
+    b += char(hdr.size() >> 8);
+    b += hdr;
+    b += QByteArray(reinterpret_cast<const char*>(v.data()), static_cast<int>(v.size() * sizeof(T)));
+    return std::vector<uint8_t>(b.begin(), b.end());
+}
+
+// kSample with meta "key" and "values" (the sidecar's name, and its sha256 when given).
+QByteArray sampleWithValues(const QString& sha = {}, const char* key = "k1") {
+    QByteArray meta = QByteArray("{\"format\":\"scasim-timeline\",\"version\":1,\"entry\":\"f\",\"cycles\":9,"
+                                 "\"key\":\"") + key + "\",\"values\":{\"file\":\"t.timeline.values.npz\",\"rows\":5";
+    if (!sha.isEmpty()) meta += ",\"sha256\":\"" + sha.toLatin1() + "\"";
+    meta += "}}";
+    QByteArray t = kSample;
+    const int a = t.indexOf("# {"), e = t.indexOf('\n', a);
+    t.replace(a + 2, e - a - 2, meta);
+    return t;
+}
+
+// A sidecar for kSample's five rows: push {r4, r5, lr} (sp written, three
+// stores), umaal r0, r1 (two registers), bl (lr), str.w r0 (a store of
+// 0x7), eor r0 (0xff over 0x0f). `rows` and `key` go in its meta.
+void writeValues(const QString& path, int rows = 5, const char* key = "k1", bool tables = true) {
+    using P = std::pair<std::string, std::vector<uint8_t>>;
+    std::vector<P> e;
+    const QByteArray meta = QByteArray("{\"format\":\"scasim-timeline-values\",\"version\":1,\"rows\":") +
+                            QByteArray::number(rows) + ",\"key\":\"" + key +
+                            "\",\"reg_names\":[\"r0\",\"r1\",\"sp\",\"lr\"]}";
+    e.push_back({"meta.npy", npy1<uint8_t>("|u1", std::vector<uint8_t>(meta.begin(), meta.end()))});
+    const auto n = static_cast<size_t>(rows);
+    auto fit = [n](auto v) { v.resize(n); return v; };
+    e.push_back({"reg.npy", npy1<int16_t>("<i2", fit(std::vector<int16_t>{2, 0, 3, -1, 0}))});
+    e.push_back({"val.npy", npy1<uint32_t>("<u4", fit(std::vector<uint32_t>{0x20000ff4, 0x11, 0x0040001d, 0, 0xff}))});
+    e.push_back({"prev.npy", npy1<uint32_t>("<u4", fit(std::vector<uint32_t>{0x20001000, 0x1, 0, 0, 0x0f}))});
+    e.push_back({"reg2.npy", npy1<int16_t>("<i2", fit(std::vector<int16_t>{-1, 1, -1, -1, -1}))});
+    e.push_back({"val2.npy", npy1<uint32_t>("<u4", fit(std::vector<uint32_t>{0, 0x80000000, 0, 0, 0}))});
+    e.push_back({"prev2.npy", npy1<uint32_t>("<u4", fit(std::vector<uint32_t>{0, 0, 0, 0, 0}))});
+    e.push_back({"access.npy", npy1<uint8_t>("|u1", fit(std::vector<uint8_t>{2, 0, 0, 2, 0}))});
+    e.push_back({"addr.npy", npy1<uint32_t>("<u4", fit(std::vector<uint32_t>{0x20000ffc, 0, 0, 0x20000010, 0}))});
+    e.push_back({"data.npy", npy1<uint32_t>("<u4", fit(std::vector<uint32_t>{0x400033, 0, 0, 7, 0}))});
+    e.push_back({"hw.npy", npy1<uint16_t>("<u2", fit(std::vector<uint16_t>{3, 3, 9, 3, 8}))});
+    e.push_back({"hd.npy", npy1<uint16_t>("<u2", fit(std::vector<uint16_t>{12, 2, 9, 0xFFFF, 4}))});
+    if (tables) {
+        e.push_back({"beat_row.npy", npy1<int32_t>("<i4", {0, 0, 0, 3})});
+        e.push_back({"beat_access.npy", npy1<uint8_t>("|u1", {2, 2, 2, 2})});
+        e.push_back({"beat_addr.npy", npy1<uint32_t>("<u4", {0x20000ff4, 0x20000ff8, 0x20000ffc, 0x20000010})});
+        e.push_back({"beat_data.npy", npy1<uint32_t>("<u4", {4, 5, 0x400033, 7})});
+        e.push_back({"rw_row.npy", npy1<int32_t>("<i4", {0, 1, 1, 2, 4})});
+        e.push_back({"rw_reg.npy", npy1<int16_t>("<i2", {2, 0, 1, 3, 0})});
+        e.push_back({"rw_val.npy", npy1<uint32_t>("<u4", {0x20000ff4, 0x11, 0x80000000, 0x0040001d, 0xff})});
+        e.push_back({"rw_prev.npy", npy1<uint32_t>("<u4", {0x20001000, 0x1, 0, 0, 0x0f})});
+    }
+    QString err;
+    ASSERT_TRUE(saveNpz(path, e, err)) << err.toStdString();
+}
+
+}  // namespace
+
+TEST(TimelineValues, AttachedAndDescribed) {
+    QTemporaryDir dir;
+    InstrTimeline t;
+    QString err, note;
+    const QString csv = writeFile(dir, sampleWithValues());
+    ASSERT_TRUE(loadTimeline(csv, t, err)) << err.toStdString();
+    EXPECT_EQ(timelineValuesPath(csv, t), dir.filePath("t.timeline.values.npz"));
+    writeValues(dir.filePath("t.timeline.values.npz"));
+    ASSERT_TRUE(attachTimelineValues(csv, t, note)) << note.toStdString();
+    EXPECT_TRUE(note.isEmpty());
+    ASSERT_TRUE(t.hasValues());
+
+    // push: one register write, three stores, all listed
+    QStringList l = rowValueLines(t, 0);
+    ASSERT_EQ(l.size(), 3) << l.join(" | ").toStdString();
+    EXPECT_EQ(l[0], "writes sp = 0x20000ff4 (was 0x20001000)");
+    EXPECT_EQ(l[1], "stores [0x20000ff4] = 0x00000004, stores [0x20000ff8] = 0x00000005, "
+                    "stores [0x20000ffc] = 0x00400033");
+    EXPECT_EQ(l[2], "HW 3, HD 12");
+    // capped
+    l = rowValueLines(t, 0, 2);
+    EXPECT_TRUE(l[1].endsWith(", … 1 more")) << l[1].toStdString();
+    // umaal: both registers
+    EXPECT_EQ(rowValueLines(t, 1)[0], "writes r0 = 0x00000011 (was 0x00000001), r1 = 0x80000000 (was 0x00000000)");
+    // a store: its HW, no HD
+    l = rowValueLines(t, 3);
+    ASSERT_EQ(l.size(), 2);
+    EXPECT_EQ(l[0], "stores [0x20000010] = 0x00000007");
+    EXPECT_EQ(l[1], "HW 3");
+    EXPECT_TRUE(rowValueLines(t, 99).isEmpty());
+}
+
+TEST(TimelineValues, WithoutTablesUsesTheFirstTwoDestinations) {
+    QTemporaryDir dir;
+    InstrTimeline t;
+    QString err, note;
+    const QString csv = writeFile(dir, sampleWithValues());
+    ASSERT_TRUE(loadTimeline(csv, t, err));
+    writeValues(dir.filePath("t.timeline.values.npz"), 5, "k1", false);
+    ASSERT_TRUE(attachTimelineValues(csv, t, note)) << note.toStdString();
+    EXPECT_EQ(rowValueLines(t, 1)[0], "writes r0 = 0x00000011 (was 0x00000001), r1 = 0x80000000 (was 0x00000000)");
+    // only the last beat is known
+    EXPECT_EQ(rowValueLines(t, 0)[1], "stores [0x20000ffc] = 0x00400033");
+}
+
+TEST(TimelineValues, OldTimelineIgnoresAStaleSidecar) {
+    QTemporaryDir dir;
+    InstrTimeline t;
+    QString err, note = "x";
+    const QString csv = writeFile(dir, kSample);   // no meta "values"
+    writeValues(dir.filePath("t.timeline.values.npz"));
+    ASSERT_TRUE(loadTimeline(csv, t, err));
+    EXPECT_TRUE(timelineValuesPath(csv, t).isEmpty());
+    EXPECT_FALSE(attachTimelineValues(csv, t, note));
+    EXPECT_TRUE(note.isEmpty());
+    EXPECT_FALSE(t.hasValues());
+    EXPECT_TRUE(rowValueLines(t, 0).isEmpty());
+    EXPECT_TRUE(predictedLeakage(t, TimelineMap{}, 10, 0, 0, false).empty());
+}
+
+TEST(TimelineValues, RefusesOneThatDoesNotBelong) {
+    QString err, note;
+    {   // missing
+        QTemporaryDir dir;
+        InstrTimeline t;
+        const QString csv = writeFile(dir, sampleWithValues());
+        ASSERT_TRUE(loadTimeline(csv, t, err));
+        EXPECT_FALSE(attachTimelineValues(csv, t, note));
+        EXPECT_TRUE(note.contains("missing")) << note.toStdString();
+    }
+    {   // another row count
+        QTemporaryDir dir;
+        InstrTimeline t;
+        const QString csv = writeFile(dir, sampleWithValues());
+        ASSERT_TRUE(loadTimeline(csv, t, err));
+        writeValues(dir.filePath("t.timeline.values.npz"), 4);
+        EXPECT_FALSE(attachTimelineValues(csv, t, note));
+        EXPECT_TRUE(note.contains("4 rows")) << note.toStdString();
+        EXPECT_FALSE(t.hasValues());
+    }
+    {   // another emulation
+        QTemporaryDir dir;
+        InstrTimeline t;
+        const QString csv = writeFile(dir, sampleWithValues());
+        ASSERT_TRUE(loadTimeline(csv, t, err));
+        writeValues(dir.filePath("t.timeline.values.npz"), 5, "k2");
+        EXPECT_FALSE(attachTimelineValues(csv, t, note));
+        EXPECT_TRUE(note.contains("key")) << note.toStdString();
+    }
+    {   // the sha256 the timeline recorded: matching, then not
+        QTemporaryDir dir;
+        const QString npz = dir.filePath("t.timeline.values.npz");
+        writeValues(npz);
+        InstrTimeline t;
+        QString csv = writeFile(dir, sampleWithValues(fileSha256(npz)));
+        ASSERT_TRUE(loadTimeline(csv, t, err));
+        EXPECT_TRUE(attachTimelineValues(csv, t, note)) << note.toStdString();
+        csv = writeFile(dir, sampleWithValues(QString(64, '0')));
+        ASSERT_TRUE(loadTimeline(csv, t, err));
+        EXPECT_FALSE(attachTimelineValues(csv, t, note));
+        EXPECT_TRUE(note.contains("changed")) << note.toStdString();
+    }
+    {   // not an npz
+        QTemporaryDir dir;
+        InstrTimeline t;
+        const QString csv = writeFile(dir, sampleWithValues());
+        ASSERT_TRUE(loadTimeline(csv, t, err));
+        QFile f(dir.filePath("t.timeline.values.npz"));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("not a zip");
+        f.close();
+        EXPECT_FALSE(attachTimelineValues(csv, t, note));
+        EXPECT_FALSE(note.isEmpty());
+    }
+}
+
+TEST(TimelineValues, PredictedLeakageFollowsScoreRows) {
+    QTemporaryDir dir;
+    InstrTimeline t;
+    QString err, note;
+    const QString csv = writeFile(dir, sampleWithValues());
+    ASSERT_TRUE(loadTimeline(csv, t, err));
+    writeValues(dir.filePath("t.timeline.values.npz"));
+    ASSERT_TRUE(attachTimelineValues(csv, t, note));
+    TimelineMap map;
+    map.samples_per_cycle = 2;
+    // rows: cycles [0,3) hw 3, [3,4) 3, [4,6) 9, [6,8) 3 (store), [8,9) 8; plot index 0 = raw sample 2
+    const std::vector<float> hw = predictedLeakage(t, map, 20, 2, 0, false);
+    ASSERT_EQ(hw.size(), 20u);
+    EXPECT_EQ(hw[0], 3);    // raw 2 = cycle 1
+    EXPECT_EQ(hw[4], 3);    // raw 6 = cycle 3, umaal
+    EXPECT_EQ(hw[6], 9);    // raw 8 = cycle 4, bl
+    EXPECT_EQ(hw[14], 8);   // raw 16 = cycle 8, eor
+    EXPECT_TRUE(std::isnan(hw[16]));   // raw 18 = cycle 9: past the end
+    const std::vector<float> hd = predictedLeakage(t, map, 20, 2, 0, true);
+    EXPECT_TRUE(std::isnan(hd[10]));   // raw 12 = cycle 6: the store has no HD
+    EXPECT_EQ(hd[14], 4);
+    // a lag of one cycle credits each sample to the row a cycle earlier
+    const std::vector<float> lagged = predictedLeakage(t, map, 20, 2, 1, false);
+    EXPECT_EQ(lagged[16], 8);   // cycle 9 - 1 = 8
+    EXPECT_EQ(lagged[6], 3);    // cycle 4 - 1 = 3, umaal
+    // the same rows as scoreRows takes the curve's samples to
+    std::vector<float> curve(20);
+    for (size_t i = 0; i < curve.size(); i++) curve[i] = static_cast<float>(i);
+    const RowScores sc = scoreRows(t, map, curve.data(), 20, 2, 1);
+    EXPECT_EQ(sc.peak[4], 19);   // eor's last raw sample (index 17)...
+    EXPECT_EQ(lagged[17], 8);    // ...is eor's in the prediction too
+    EXPECT_TRUE(std::isnan(lagged[18]));
+}
+
+TEST(TimelineValues, FitPredicted) {
+    std::vector<float> pred{1, 2, std::nanf(""), 4, 5};
+    std::vector<float> curve{5, 7, 100, 11, 13};   // 3 + 2 * pred where pred is known
+    PredictedFit f = fitPredicted(pred, curve.data(), 5);
+    EXPECT_EQ(f.samples, 4);
+    EXPECT_NEAR(f.scale, 2, 1e-9);
+    EXPECT_NEAR(f.offset, 3, 1e-9);
+    EXPECT_NEAR(f.r, 1, 1e-9);
+    // inverted, on a large offset (ADC counts)
+    for (size_t i = 0; i < curve.size(); i++) curve[i] = 40000.f - 0.5f * (std::isnan(pred[i]) ? 0 : pred[i]);
+    f = fitPredicted(pred, curve.data(), 5);
+    EXPECT_NEAR(f.scale, -0.5, 1e-6);
+    EXPECT_NEAR(f.r, -1, 1e-6);
+    // constant prediction: no slope, no r, drawn at the curve's mean
+    f = fitPredicted({2, 2, 2}, curve.data(), 3);
+    EXPECT_EQ(f.scale, 0);
+    EXPECT_TRUE(std::isnan(f.r));
+    EXPECT_EQ(fitPredicted({1}, curve.data(), 1).samples, 1);
+    EXPECT_TRUE(std::isnan(fitPredicted({1}, curve.data(), 1).r));
+    EXPECT_EQ(fitPredicted(pred, nullptr, 5).samples, 0);
+}
+
+// A sidecar the emulator wrote (DEFLATE, numpy's own headers): set
+// TIMELINE_VALUES_CSV to a timeline written with --values to check it reads.
+TEST(TimelineValues, ReadsTheEmulatorsFile) {
+    const QString csv = qEnvironmentVariable("TIMELINE_VALUES_CSV");
+    if (csv.isEmpty()) GTEST_SKIP() << "TIMELINE_VALUES_CSV not set";
+    InstrTimeline t;
+    QString err, note;
+    ASSERT_TRUE(loadTimeline(csv, t, err)) << err.toStdString();
+    ASSERT_TRUE(attachTimelineValues(csv, t, note)) << note.toStdString();
+    int described = 0;
+    for (size_t i = 0; i < t.rows.size(); i++) described += rowValueLines(t, i).isEmpty() ? 0 : 1;
+    EXPECT_GT(described, static_cast<int>(t.rows.size()) / 2);
+    std::printf("%zu rows, %d with values; row 0: %s\n", t.rows.size(), described,
+                rowValueLines(t, 0).join(" | ").toUtf8().constData());
+}
+
+// --- Comparing timelines ---
+
+namespace {
+
+// A row of a diff fixture: its address, cycles, function, mnemonic, line, call.
+struct DRow { uint32_t pc; int32_t cycles; const char* fn; const char* mn; int32_t line = 0; int32_t call = 0; };
+
+uint32_t internStr(InstrTimeline& t, const QString& s) {
+    auto it = std::find(t.strings.begin(), t.strings.end(), s);
+    if (it != t.strings.end()) return static_cast<uint32_t>(it - t.strings.begin());
+    t.strings.push_back(s);
+    return static_cast<uint32_t>(t.strings.size() - 1);
+}
+
+InstrTimeline diffTimeline(const std::vector<DRow>& rs, const QString& sha = {}) {
+    InstrTimeline t;
+    t.strings = {QString()};
+    int64_t cycle = 0;
+    for (const auto& r : rs) {
+        InstrTimeline::Row row;
+        row.cycle = cycle;
+        row.cycles = r.cycles;
+        row.pc = r.pc;
+        row.function = internStr(t, QString::fromLatin1(r.fn));
+        row.mnemonic = internStr(t, QString::fromLatin1(r.mn));
+        row.line = r.line;
+        row.call = r.call;
+        cycle += r.cycles;
+        t.rows.push_back(row);
+    }
+    t.total_cycles = cycle;
+    if (!sha.isEmpty()) t.meta.insert("elf_sha256", sha);
+    return t;
+}
+
+// `n` instructions of "body", one cycle each but every 5th a 2-cycle load,
+// at pcs from 0x1000.
+std::vector<DRow> bodyRows(int n, uint32_t base = 0x1000, int call = 0) {
+    std::vector<DRow> rs;
+    for (int i = 0; i < n; i++)
+        rs.push_back({base + 4u * static_cast<uint32_t>(i), i % 5 == 0 ? 2 : 1, "body", i % 5 == 0 ? "ldr" : "add",
+                      100 + i, call});
+    return rs;
+}
+
+}  // namespace
+
+TEST(TimelineDiff, IdenticalTimelines) {
+    const InstrTimeline a = diffTimeline(bodyRows(50));
+    const TimelineDiff d = diffTimelines(a, a);
+    EXPECT_EQ(d.key, DiffKey::Pc);
+    EXPECT_TRUE(d.identical());
+    EXPECT_EQ(d.same, 50);
+    EXPECT_TRUE(d.hunks.empty());
+    EXPECT_EQ(d.pairs.size(), 50u);
+    EXPECT_EQ(d.cycles_a, d.cycles_b);
+    EXPECT_TRUE(diffSummary(d, "b.csv").startsWith("The same 50 instructions in the same cycles as b.csv"));
+}
+
+// The old CSV had one extra row at the start: by row index everything
+// mismatches; aligned, it is one row only in the other.
+TEST(TimelineDiff, LeadingRowShift) {
+    std::vector<DRow> rb = bodyRows(40);
+    std::vector<DRow> ra = rb;
+    rb.insert(rb.begin(), DRow{0x0ffc, 3, "trigger", "str"});
+    const InstrTimeline a = diffTimeline(ra), b = diffTimeline(rb);
+    const TimelineDiff d = diffTimelines(a, b);
+    EXPECT_EQ(d.only_b, 1);
+    EXPECT_EQ(d.only_a, 0);
+    EXPECT_EQ(d.timing, 0);
+    EXPECT_EQ(d.same, 40);
+    ASSERT_EQ(d.hunks.size(), 1u);
+    EXPECT_EQ(d.hunks[0].a0, 0);
+    EXPECT_EQ(d.hunks[0].a1, 0);
+    EXPECT_EQ(d.hunks[0].b0, 0);
+    EXPECT_EQ(d.hunks[0].b1, 1);
+    EXPECT_EQ(d.hunks[0].cycles_b, 3);
+    EXPECT_EQ(d.cycles_b - d.cycles_a, 3);
+    // Row k of A is row k + 1 of B.
+    DiffMarks m;
+    m.resize(a.rows.size());
+    markDiff(d, m);
+    EXPECT_EQ(m.other[0], 1);
+    EXPECT_EQ(m.other[39], 40);
+    ASSERT_EQ(m.gaps.size(), 1u);
+    EXPECT_EQ(m.gaps[0], std::make_pair(0, 1));
+    EXPECT_TRUE(diffSummary(d, "old.csv").contains("1 instruction only in old.csv"));
+    EXPECT_TRUE(diffSummary(d, "old.csv").contains("3 cycles shorter than old.csv"));
+}
+
+// An older emulator numbers calls differently: not a difference.
+TEST(TimelineDiff, IgnoresCallNumbers) {
+    std::vector<DRow> ra = bodyRows(20), rb = bodyRows(20);
+    for (auto& r : rb) r.call = 7;
+    EXPECT_TRUE(diffTimelines(diffTimeline(ra), diffTimeline(rb)).identical());
+}
+
+TEST(TimelineDiff, InsertedRemovedAndTiming) {
+    std::vector<DRow> ra = bodyRows(30), rb = bodyRows(30);
+    ra.insert(ra.begin() + 10, DRow{0x2000, 1, "body", "nop", 500});   // only in A
+    rb.erase(rb.begin() + 20);                                         // A's row 21 only in A
+    rb.insert(rb.begin() + 25, DRow{0x3000, 1, "body", "mul", 600});   // only in B
+    ra[3].cycles = 4;                                                  // slower in A
+    const InstrTimeline a = diffTimeline(ra), b = diffTimeline(rb);
+    const TimelineDiff d = diffTimelines(a, b);
+    EXPECT_EQ(d.only_a, 2);
+    EXPECT_EQ(d.only_b, 1);
+    EXPECT_EQ(d.timing, 1);
+    ASSERT_EQ(d.hunks.size(), 4u);
+    EXPECT_EQ(d.hunks[0].a0, 3);
+    EXPECT_EQ(d.hunks[0].timing, 1);
+    EXPECT_EQ(d.hunks[0].cycles_a - d.hunks[0].cycles_b, 3);
+    EXPECT_TRUE(diffHunkText(d.hunks[0], "b.csv").contains("+3 cycles here"));
+    EXPECT_EQ(d.hunks[1].a0, 10);
+    EXPECT_EQ(d.hunks[1].only_a, 1);
+    EXPECT_EQ(d.hunks[2].a0, 21);
+    EXPECT_EQ(d.hunks[3].only_b, 1);
+    EXPECT_EQ(d.hunks[3].a0, d.hunks[3].a1);   // a place in A, no rows
+    // Every row of each side appears once, in order.
+    int last_a = -1, last_b = -1, na = 0, nb = 0;
+    for (const auto& p : d.pairs) {
+        if (p.a >= 0) { EXPECT_EQ(p.a, last_a + 1); last_a = p.a; na++; }
+        if (p.b >= 0) { EXPECT_EQ(p.b, last_b + 1); last_b = p.b; nb++; }
+    }
+    EXPECT_EQ(na, static_cast<int>(a.rows.size()));
+    EXPECT_EQ(nb, static_cast<int>(b.rows.size()));
+    DiffMarks m;
+    m.resize(a.rows.size());
+    markDiff(d, m);
+    EXPECT_EQ(m.op[3], static_cast<uint8_t>(DiffOp::Timing));
+    EXPECT_EQ(m.op[10], static_cast<uint8_t>(DiffOp::OnlyA));
+    EXPECT_EQ(m.other[10], -1);
+    EXPECT_EQ(m.op[11], static_cast<uint8_t>(DiffOp::Same));
+    EXPECT_EQ(m.other[11], 10);
+    ASSERT_EQ(m.gaps.size(), 1u);
+    EXPECT_EQ(m.gaps[0].first, d.hunks[3].a0);
+}
+
+// Another build moves the code: matched by function, line and mnemonic.
+TEST(TimelineDiff, AnotherBuildMatchesByCode) {
+    std::vector<DRow> ra = bodyRows(20, 0x1000), rb = bodyRows(20, 0x1400);
+    const InstrTimeline a = diffTimeline(ra, "aa"), b = diffTimeline(rb, "bb");
+    EXPECT_EQ(diffKeyFor(a, b), DiffKey::Code);
+    EXPECT_TRUE(diffTimelines(a, b).identical());
+    // The same hash: by address (and then every row differs).
+    const InstrTimeline b2 = diffTimeline(rb, "AA"), a2 = diffTimeline(ra, "aa");
+    EXPECT_EQ(diffKeyFor(a2, b2), DiffKey::Pc);
+    EXPECT_EQ(diffTimelines(a2, b2).same, 0);
+    // No hashes: an address holding another instruction says another build.
+    std::vector<DRow> rc = ra;
+    rc[2].mn = "mul";
+    EXPECT_EQ(diffKeyFor(diffTimeline(ra), diffTimeline(rc)), DiffKey::Code);
+    EXPECT_EQ(diffKeyFor(diffTimeline(ra), diffTimeline(ra)), DiffKey::Pc);
+    // No addresses at all (an old CSV): by code.
+    std::vector<DRow> rn = ra;
+    for (auto& r : rn) r.pc = 0;
+    EXPECT_EQ(diffKeyFor(diffTimeline(rn), diffTimeline(ra)), DiffKey::Code);
+}
+
+// Many calls of one function, one of them with an extra instruction: the
+// function runs keep the rest in step.
+TEST(TimelineDiff, RunsKeepTheRestInStep) {
+    std::vector<DRow> ra, rb;
+    for (int k = 0; k < 50; k++) {
+        for (const auto& r : bodyRows(12, 0x1000, k)) { ra.push_back(r); rb.push_back(r); }
+        ra.push_back({0x5000, 1, "helper", "bx"});
+        rb.push_back({0x5000, 1, "helper", "bx"});
+        if (k == 30) rb.push_back({0x5004, 2, "helper", "pop"});
+    }
+    const TimelineDiff d = diffTimelines(diffTimeline(ra), diffTimeline(rb));
+    EXPECT_EQ(d.only_b, 1);
+    EXPECT_EQ(d.only_a, 0);
+    ASSERT_EQ(d.hunks.size(), 1u);
+    EXPECT_EQ(d.hunks[0].a0, 31 * 13);
+    EXPECT_FALSE(d.approximate);
+}
+
+// Large and fast; a stretch with nothing in common doesn't hang.
+TEST(TimelineDiff, LargeAndUnrelated) {
+    std::vector<DRow> ra, rb;
+    for (int k = 0; k < 2000; k++)
+        for (const auto& r : bodyRows(100, 0x1000, k)) { ra.push_back(r); rb.push_back(r); }
+    rb[123456].cycles = 9;
+    rb.erase(rb.begin() + 50000);
+    const auto t0 = std::chrono::steady_clock::now();
+    TimelineDiff d = diffTimelines(diffTimeline(ra), diffTimeline(rb));
+    EXPECT_EQ(d.only_a, 1);
+    EXPECT_EQ(d.timing, 1);
+    EXPECT_EQ(d.same, 200000 - 2);
+    // Two unrelated streams (every address differs).
+    std::vector<DRow> rc;
+    for (int i = 0; i < 100000; i++) rc.push_back({0x8000u + 4u * static_cast<uint32_t>(i), 1, "other", "eor"});
+    d = diffTimelines(diffTimeline(ra), diffTimeline(rc));
+    EXPECT_EQ(d.same + d.timing, 0);
+    EXPECT_EQ(d.only_a, 200000);
+    EXPECT_EQ(d.only_b, 100000);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(s, 20.0);
+    std::printf("two diffs of 200k rows: %.2f s\n", s);
+}
+
+TEST(TimelineDiff, RowRangesOfOneTimeline) {
+    std::vector<DRow> rs = bodyRows(10);
+    for (const auto& r : bodyRows(10)) rs.push_back(r);
+    rs[14].cycles = 5;
+    const InstrTimeline t = diffTimeline(rs);
+    const TimelineDiff d = diffTimelineRows(t, 10, 20, t, 0, 10, DiffKey::Pc);
+    EXPECT_EQ(d.timing, 1);
+    ASSERT_EQ(d.hunks.size(), 1u);
+    EXPECT_EQ(d.hunks[0].a0, 14);
+    EXPECT_EQ(d.hunks[0].b0, 4);
+    // Out-of-range bounds are clamped.
+    const TimelineDiff all = diffTimelineRows(t, -5, 99, t, 0, 20, DiffKey::Pc);
+    EXPECT_EQ(all.pairs.size(), 20u);
+    EXPECT_TRUE(all.identical());
+}
+
+namespace {
+// Iterations of "step" (8 rows each), with the exact heads in the meta so
+// iterationOfRows doesn't depend on call numbering.
+std::vector<DRow> stepRows(int k) {
+    std::vector<DRow> rs;
+    rs.push_back({0x100, 1, "step", "push", 10, k});
+    for (int j = 0; j < 6; j++) rs.push_back({0x104u + 4u * static_cast<uint32_t>(j), 1, "step", "add", 11 + j, k});
+    rs.push_back({0x11c, 2, "step", "pop", 17, k});
+    return rs;
+}
+std::vector<int> iterOf(const InstrTimeline& t) {
+    return iterationOfRows(t, internStr(const_cast<InstrTimeline&>(t), "step"), false);
+}
+}  // namespace
+
+TEST(IterationDiff, ConstantTime) {
+    std::vector<DRow> rs;
+    for (int k = 0; k < 6; k++) for (const auto& r : stepRows(k)) rs.push_back(r);
+    const InstrTimeline t = diffTimeline(rs);
+    const IterationDiff d = diffIterations(t, iterOf(t));
+    EXPECT_EQ(d.n_iter, 6);
+    EXPECT_TRUE(d.constantTime());
+    EXPECT_TRUE(d.differing.empty());
+    EXPECT_EQ(iterationDiffSummary(d), "All 6 iterations run the same instructions in the same cycles.");
+    // Fewer than two: nothing to say.
+    EXPECT_TRUE(iterationDiffSummary(diffIterations(t, std::vector<int>(t.rows.size(), 0))).isEmpty());
+    EXPECT_EQ(diffIterations(t, {}).n_iter, 0);   // not the timeline's rows
+}
+
+TEST(IterationDiff, FlagsTimingAndControlFlow) {
+    std::vector<DRow> rs;
+    for (int k = 0; k < 6; k++) {
+        std::vector<DRow> it = stepRows(k);
+        if (k == 2) it[3].cycles = 3;                                       // a data-dependent stall
+        if (k == 4) it.insert(it.begin() + 5, DRow{0x200, 1, "step", "b", 40, k});   // a branch taken
+        for (const auto& r : it) rs.push_back(r);
+    }
+    const InstrTimeline t = diffTimeline(rs);
+    const IterationDiff d = diffIterations(t, iterOf(t));
+    EXPECT_EQ(d.ref, 1);   // the first of the most common shape that isn't an edge
+    EXPECT_FALSE(d.constantTime());
+    EXPECT_EQ(d.timing, 1);
+    EXPECT_EQ(d.control, 1);
+    ASSERT_EQ(d.differing.size(), 2u);
+    EXPECT_EQ(d.differing[0].iter, 2);
+    EXPECT_EQ(d.differing[0].diff.hunks[0].a0, 2 * 8 + 3);
+    EXPECT_EQ(d.differing[0].diff.hunks[0].b0, 8 + 3);
+    EXPECT_EQ(d.differing[1].iter, 4);
+    EXPECT_EQ(d.differing[1].diff.only_a, 1);
+    const QString s = iterationDiffSummary(d);
+    EXPECT_TRUE(s.startsWith("Not constant time: compared with iteration 1")) << s.toStdString();
+    EXPECT_TRUE(s.contains("iteration 4 runs other instructions")) << s.toStdString();
+    EXPECT_TRUE(s.contains("iteration 2 takes a different number of cycles")) << s.toStdString();
+    // The marks of every differing iteration share one DiffMarks.
+    DiffMarks m;
+    m.resize(t.rows.size());
+    for (const auto& it : d.differing) markDiff(it.diff, m);
+    EXPECT_EQ(m.op[2 * 8 + 3], static_cast<uint8_t>(DiffOp::Timing));
+    EXPECT_EQ(m.other[2 * 8 + 3], 8 + 3);
+    EXPECT_EQ(m.op[4 * 8 + 5], static_cast<uint8_t>(DiffOp::OnlyA));
+    EXPECT_EQ(m.op[0], 0);
+}
+
+// The window's last iteration runs on into what follows the loop, the first
+// starts with the trigger code: edges, not a constant-time problem.
+TEST(IterationDiff, EdgesAreNotCounted) {
+    std::vector<DRow> rs;
+    for (int k = 0; k < 4; k++) {
+        std::vector<DRow> it = stepRows(k);
+        if (k == 0) it.erase(it.begin(), it.begin() + 2);   // the window opens mid-iteration
+        for (const auto& r : it) rs.push_back(r);
+    }
+    rs.pop_back();                                    // the window closes before the last pop
+    rs.push_back({0x400, 1, "step", "ret", 90, 3});   // after the loop, still counted with the last
+    const InstrTimeline t = diffTimeline(rs);
+    // Iteration 0 starts at row 0 (window_starts_iteration), the rest at each push.
+    std::vector<int> iter(t.rows.size());
+    for (size_t i = 0; i < iter.size(); i++) iter[i] = i < 6 ? 0 : std::min(3, static_cast<int>((i - 6) / 8) + 1);
+    const IterationDiff d = diffIterations(t, iter);
+    EXPECT_TRUE(d.constantTime()) << iterationDiffSummary(d).toStdString();
+    ASSERT_EQ(d.differing.size(), 2u);
+    EXPECT_TRUE(d.differing[0].edge);
+    EXPECT_TRUE(d.differing[1].edge);
+    EXPECT_TRUE(iterationDiffSummary(d).contains("apart from the window's start and end"));
+    // A difference in the middle of the last iteration is not an edge.
+    std::vector<DRow> rm = rs;
+    rm[6 + 2 * 8 + 3].cycles = 4;
+    const InstrTimeline tm = diffTimeline(rm);
+    EXPECT_EQ(diffIterations(tm, iter).timing + diffIterations(tm, iter).control, 1);
+}
+
+// A real timeline: set TIMELINE_DIFF_CSV to one with at least two ladder
+// iterations. Its iterations are compared, and it against itself with the
+// first row cut off (the leading-row shift of an older emulator).
+TEST(TimelineDiff, RealFile) {
+    const QString csv = qEnvironmentVariable("TIMELINE_DIFF_CSV");
+    if (csv.isEmpty()) GTEST_SKIP() << "TIMELINE_DIFF_CSV not set";
+    InstrTimeline t;
+    QString err;
+    ASSERT_TRUE(loadTimeline(csv, t, err)) << err.toStdString();
+    int first = -1, last = -1;
+    const int n = timelineIterations(t, first, last) ? std::abs(first - last) + 1 : 0;
+    const uint32_t fn = guessPeriodFunction(t, n);
+    const IterationDiff id = diffIterations(t, iterationOfRows(t, fn, t.meta.value("gated").toBool()));
+    std::printf("%s\n", iterationDiffSummary(id).toUtf8().constData());
+    for (const auto& it : id.differing)
+        for (const auto& h : it.diff.hunks)
+            std::printf("  iteration %d%s: rows %d-%d: %s\n", it.iter, it.edge ? " (edge)" : "", h.a0, h.a1,
+                        diffHunkText(h, QString("iteration %1").arg(id.ref)).toUtf8().constData());
+    InstrTimeline cut = t;
+    cut.rows.erase(cut.rows.begin());
+    const TimelineDiff d = diffTimelines(cut, t);
+    std::printf("%s\n", diffSummary(d, "the original").toUtf8().constData());
+    EXPECT_EQ(d.only_b, 1);
+    EXPECT_EQ(d.same, static_cast<int>(cut.rows.size()));
+}
+
+// --- Measuring the clock, and how straight the anchors lie ---
+
+namespace {
+
+// A mean trace as the device makes it: a spike at every clock edge, decaying
+// within the cycle, its height varying with what the cycle ran, plus noise.
+std::vector<float> clockedTrace(double clock_mhz, double rate_msps, int64_t n, double noise, unsigned seed = 1) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> amp(0.5f, 1.5f);
+    std::normal_distribution<float> nz(0.f, static_cast<float>(noise));
+    const auto cycles = static_cast<size_t>(static_cast<double>(n) * clock_mhz / rate_msps) + 2;
+    std::vector<float> a(cycles);
+    for (float& v : a) v = amp(rng);
+    std::vector<float> x(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; i++) {
+        const double t = static_cast<double>(i) * clock_mhz / rate_msps;
+        const double frac = t - std::floor(t);
+        x[static_cast<size_t>(i)] = 0.3f + a[static_cast<size_t>(t)] * static_cast<float>(std::exp(-8 * frac)) + nz(rng);
+    }
+    return x;
+}
+
+}  // namespace
+
+// The clock line is found between the FFT's bins: a 0.09 % error in the Clock
+// box (7.37 against the device's 7.3635 MHz) is what this has to tell.
+TEST(MeasureClock, FindsTheLineBetweenBins) {
+    const double clock = 7.3635, rate = 625;
+    const std::vector<float> x = clockedTrace(clock, rate, 300000, 0.5);
+    const ClockMeasure m = measureClock(x.data(), static_cast<int64_t>(x.size()), rate, 7.37);
+    ASSERT_FALSE(std::isnan(m.mhz)) << m.why.toStdString();
+    EXPECT_NEAR(m.mhz, clock, 1e-4);              // ~14 ppm, a sixth of a bin
+    EXPECT_LT(m.resolution_mhz, 1e-3);
+    EXPECT_GT(m.prominence_db, 20);
+    // From a guess 2.5 % off, too.
+    const ClockMeasure far = measureClock(x.data(), static_cast<int64_t>(x.size()), rate, clock * 1.025);
+    EXPECT_NEAR(far.mhz, clock, 1e-4);
+}
+
+// Another sample rate in the box scales the answer, but R = rate / clock (all
+// the mapping uses) comes out the same.
+TEST(MeasureClock, RIsRightWhateverTheRateBox) {
+    const std::vector<float> x = clockedTrace(7.3635, 625, 200000, 0.3, 2);
+    const ClockMeasure a = measureClock(x.data(), static_cast<int64_t>(x.size()), 625, 7.37);
+    const ClockMeasure b = measureClock(x.data(), static_cast<int64_t>(x.size()), 500, 7.37 * 500 / 625);
+    ASSERT_FALSE(std::isnan(a.mhz));
+    ASSERT_FALSE(std::isnan(b.mhz));
+    EXPECT_NEAR(625 / a.mhz, 500 / b.mhz, 1e-3);
+    EXPECT_NEAR(625 / a.mhz, 625 / 7.3635, 2e-3);
+}
+
+// Only the first max_samples are used; the line is still found.
+TEST(MeasureClock, CapsTheLength) {
+    const std::vector<float> x = clockedTrace(12.0, 500, 100000, 0.2, 3);
+    const ClockMeasure m = measureClock(x.data(), static_cast<int64_t>(x.size()), 500, 12.1, 0.03, 20000);
+    ASSERT_FALSE(std::isnan(m.mhz)) << m.why.toStdString();
+    EXPECT_NEAR(m.mhz, 12.0, 2e-3);
+    EXPECT_NEAR(m.resolution_mhz, 500.0 / 65536, 1e-9);   // 20000 → 32768, doubled
+}
+
+TEST(MeasureClock, NoLineNoAnswer) {
+    // Noise only: whatever wins the band stands barely above the rest.
+    std::mt19937 rng(4);
+    std::normal_distribution<float> nz(0.f, 1.f);
+    std::vector<float> noise(100000);
+    for (float& v : noise) v = nz(rng);
+    const ClockMeasure m = measureClock(noise.data(), 100000, 625, 7.37);
+    EXPECT_TRUE(std::isnan(m.mhz) || m.prominence_db < 15) << m.prominence_db;
+
+    // The guess far from the clock: the band holds no line, or only noise.
+    const std::vector<float> x = clockedTrace(7.3635, 625, 100000, 0.3, 5);
+    const ClockMeasure off = measureClock(x.data(), 100000, 625, 9.0);
+    EXPECT_TRUE(std::isnan(off.mhz) || off.prominence_db < 15) << off.mhz;
+
+    // The band runs into a line just outside it: on its edge, refused.
+    const ClockMeasure edge = measureClock(x.data(), 100000, 625, 7.3635 * 1.035);
+    EXPECT_TRUE(std::isnan(edge.mhz));
+    EXPECT_TRUE(edge.why.contains("edge")) << edge.why.toStdString();
+
+    std::vector<float> flat(1000, 2.f);
+    EXPECT_TRUE(std::isnan(measureClock(flat.data(), 1000, 625, 7.37).mhz));
+    EXPECT_TRUE(std::isnan(measureClock(x.data(), 100000, 10, 7.37).mhz));   // above Nyquist
+    EXPECT_TRUE(std::isnan(measureClock(x.data(), 10, 625, 7.37).mhz));      // too short
+    EXPECT_TRUE(std::isnan(measureClock(x.data(), 100000, 0, 7.37).mhz));
+}
+
+TEST(AnchorLine, SlopeAndResiduals) {
+    EXPECT_TRUE(std::isnan(anchorLine({}).slope));
+    EXPECT_TRUE(std::isnan(anchorLine({{5, 100}}).slope));
+    EXPECT_TRUE(std::isnan(anchorLine({{5, 100}, {5, 200}}).slope));   // one cycle: no line
+    const AnchorLine two = anchorLine({{0, 1000}, {5000, 1000 + 5000 * 84.88}});
+    EXPECT_NEAR(two.slope, 84.88, 1e-9);
+    EXPECT_NEAR(two.intercept, 1000, 1e-6);
+    EXPECT_NEAR(two.rms, 0, 1e-6);
+    // Heads 5004 cycles apart on R = 84.88, one 30 samples late, at cycles
+    // in the millions (the sums are centred, so no precision is lost).
+    std::vector<std::pair<double, double>> a;
+    for (int k = 0; k < 5; k++) {
+        const double c = 2e6 + 5004.0 * k;
+        a.emplace_back(c, 7e6 + 84.88 * c + (k == 2 ? 30 : 0));
+    }
+    const AnchorLine l = anchorLine(a);
+    ASSERT_EQ(l.residual.size(), 5u);
+    EXPECT_NEAR(l.slope, 84.88, 1e-6);   // the late one is in the middle: no tilt
+    EXPECT_NEAR(l.residual[2], 24, 1e-6);   // 30 less its share (30/5) of the shifted line
+    EXPECT_NEAR(l.residual[0], -6, 1e-6);
+    EXPECT_NEAR(l.rms, std::sqrt((24.0 * 24 + 4 * 36) / 5), 1e-6);
+}
+
+// --- Warnings by severity ---
+
+TEST(CheckTimeline, KindsSortMostSevereFirst) {
+    QTemporaryDir cap;
+    InstrTimeline t = threeIterations();
+    t.dep_column = true;
+    t.strings.push_back("c61");
+    t.rows[6].dep = static_cast<uint32_t>(t.strings.size() - 1);
+    t.rows[6].dep_kind = KeyDep::Control;
+    t.meta["entry"] = "f";
+    t.meta["instructions"] = 13;
+    t.meta["replay"] = QJsonObject{{"capture", cap.path()}, {"trace", 2}, {"match", false},
+                                   {"labels", QJsonObject{{"key", false}}}};
+    t.total_cycles = 16000;
+    // Found in this order: function (provenance), replay, control flow
+    // (finding), cut short, past the end of the plot (mapping).
+    const auto w = checkTimelineKinds(t, {}, "g", {}, {}, mapR(85, 10000), 1000000, 0);
+    ASSERT_EQ(w.size(), 5u);
+    EXPECT_EQ(w[0].kind, WarningKind::Replay);
+    EXPECT_EQ(w[1].kind, WarningKind::CutShort);
+    EXPECT_EQ(w[2].kind, WarningKind::Provenance);
+    EXPECT_TRUE(w[2].text.contains("not g")) << w[2].text.toStdString();
+    EXPECT_EQ(w[3].kind, WarningKind::Mapping);
+    EXPECT_EQ(w[4].kind, WarningKind::Finding);
+    // Emulating again helps only where the file and the setup disagree.
+    EXPECT_FALSE(w[0].emulateFixes());
+    EXPECT_TRUE(w[1].emulateFixes());
+    EXPECT_TRUE(w[2].emulateFixes());
+    EXPECT_FALSE(w[3].emulateFixes());
+    EXPECT_FALSE(w[4].emulateFixes());
+    // checkTimeline is the same texts in the same order.
+    const QStringList texts = checkTimeline(t, {}, "g", {}, {}, mapR(85, 10000), 1000000, 0);
+    ASSERT_EQ(texts.size(), 5);
+    for (int i = 0; i < 5; i++) EXPECT_EQ(texts[i], w[static_cast<size_t>(i)].text);
+}
+
+// --- Finding an instruction ---
+
+TEST(FindRow, ByTextAddressAndLine) {
+    QTemporaryDir dir;
+    InstrTimeline t;
+    QString err;
+    ASSERT_TRUE(loadTimeline(writeFile(dir, kSample), t, err)) << err.toStdString();
+    // Text: a part of the mnemonic or the function, any case; wraps around.
+    EXPECT_EQ(findRow(t, "UMAAL", -1), 1);
+    EXPECT_EQ(findRow(t, "eor", 1), 4);
+    EXPECT_EQ(findRow(t, "eor", 4), 4);            // the only one: itself, after wrapping
+    EXPECT_EQ(findRow(t, "g", -1), 3);             // the function g (no mnemonic has a g)
+    EXPECT_EQ(findRow(t, "str.w r0", -1), 3);      // mnemonic and operands
+    EXPECT_EQ(findRow(t, "xyz", -1), -1);
+    EXPECT_EQ(findRow(t, "  ", -1), -1);
+    // Backwards, and wrapping from the first.
+    EXPECT_EQ(findRow(t, "f", 4, -1), 2);   // rows 0-2 and 4 are in f (row 3 in g)
+    EXPECT_EQ(findRow(t, "push", 0, -1), 0);
+    EXPECT_EQ(findRow(t, "eor", -1, -1), 4);
+    // An address, with 0x or a trailing h.
+    EXPECT_EQ(findRow(t, "0x400100", -1), 3);
+    EXPECT_EQ(findRow(t, "0040001Ch", -1), 4);
+    EXPECT_EQ(findRow(t, "0x999", -1), -1);
+    // A source line, the file by the end of its name, or any file.
+    EXPECT_EQ(findRow(t, "f.c:13", -1), 1);
+    EXPECT_EQ(findRow(t, "f.c:13", 1), 2);
+    EXPECT_EQ(findRow(t, ":14", -1), 4);
+    EXPECT_EQ(findRow(t, "g.c:13", -1), -1);
 }

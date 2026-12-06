@@ -12,7 +12,9 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QToolTip>
 
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -346,6 +348,23 @@ TEST(InstructionTrack, DepUnderlinesInstructions) {
         ASSERT_EQ(c.pixel(x, kUnderY), a.pixel(x, kUnderY)) << "x " << x;
 }
 
+// dep_tested only tells "not compared" from "no dependency" for the POI table;
+// the strip draws exactly as from dep alone, whatever it holds.
+TEST(InstructionTrack, DepTestedDoesNotChangeTheStrip) {
+    auto fill = [](InstructionTrack& t) {
+        t.dep.assign(10, 0);
+        t.dep[3] = 1;
+        t.dep[5] = 3;
+    };
+    auto dep = makePlot(10, 1000, fill);
+    auto tested = makePlot(10, 1000, [&](InstructionTrack& t) {
+        fill(t);
+        t.dep_tested.assign(10, 0);   // none compared
+        t.dep_tested[3] = 1;
+    });
+    EXPECT_EQ(dep->grab().toImage(), tested->grab().toImage());
+}
+
 TEST(InstructionTrack, DepShowsZoomedOut) {
     constexpr int kUnderY = kStripTop + 13 + 20;
     // 3000 instructions on 723 px; one dependent instruction still shows.
@@ -354,6 +373,41 @@ TEST(InstructionTrack, DepShowsZoomedOut) {
         t.dep[1500] = 3;
     });
     EXPECT_EQ(pw->grab().toImage().pixelColor(xOfSample(1500.5, 3000), kUnderY), instructionDepColour(3));
+}
+
+// A comparison: a band along the top of the instruction row in the
+// difference's colour, a tick where the other has instructions this lacks;
+// a diff list of the wrong size is ignored.
+TEST(InstructionTrack, DiffBandsInstructions) {
+    constexpr int kBandY = kStripTop + 13 + 1;   // inside the 3 px band at the instruction row's top
+    auto plain = makePlot(10);
+    auto diff = makePlot(10, 1000, [](InstructionTrack& t) {
+        t.diff.assign(10, 0);
+        t.diff[3] = 1;   // other timing
+        t.diff[5] = 2;   // not in the other
+        t.diff_gaps = {800.0};
+    });
+    auto wrong = makePlot(10, 1000, [](InstructionTrack& t) { t.diff.assign(9, 2); });
+    const QImage a = plain->grab().toImage(), b = diff->grab().toImage(), c = wrong->grab().toImage();
+    EXPECT_EQ(b.pixelColor(xOfSample(350), kBandY), instructionDiffColour(1));
+    EXPECT_EQ(b.pixelColor(xOfSample(550), kBandY), instructionDiffColour(2));
+    EXPECT_EQ(b.pixelColor(xOfSample(800), kInsRowY), instructionDiffColour(3));
+    // Elsewhere, and below the band, the strip is as without.
+    EXPECT_EQ(b.pixel(xOfSample(150), kBandY), a.pixel(xOfSample(150), kBandY));
+    EXPECT_EQ(b.pixel(xOfSample(350), kInsRowY), a.pixel(xOfSample(350), kInsRowY));
+    for (int x = 0; x < kW; x++)
+        ASSERT_EQ(c.pixel(x, kBandY), a.pixel(x, kBandY)) << "x " << x;
+    EXPECT_FALSE(instructionDiffColour(0).isValid());
+}
+
+TEST(InstructionTrack, DiffShowsZoomedOut) {
+    constexpr int kBandY = kStripTop + 13 + 1;
+    // 3000 instructions on 723 px; one changed instruction still shows.
+    auto pw = makePlot(3000, 3000, [](InstructionTrack& t) {
+        t.diff.assign(3000, 0);
+        t.diff[1500] = 2;
+    });
+    EXPECT_EQ(pw->grab().toImage().pixelColor(xOfSample(1500.5, 3000), kBandY), instructionDiffColour(2));
 }
 
 TEST(InstructionTrack, SelectInstructionAtEmitsTheRow) {
@@ -422,6 +476,81 @@ TEST(InstructionTrack, PrimaryTraceIsWhatTheTabMarks) {
     pw->addTrace(first, Qt::gray, "other");
     EXPECT_EQ(pw->primaryTrace(), 0);
     EXPECT_EQ(pw->memTrace(pw->primaryTrace()), current);
+}
+
+// The timeline's predicted curve is appended to the tab: the curve it is
+// fitted on stays the primary one (the ranking keeps scoring it), and it is
+// found again by its data, so it is removed only while it is still last.
+TEST(InstructionTrack, AppendedOverlayLeavesThePrimaryTrace) {
+    auto pw = std::make_unique<PlotWidget>();
+    auto curve = std::make_shared<std::vector<float>>(100, 1.0f);
+    pw->addTrace(curve, Qt::white, "mean", true);
+    auto pred = std::make_shared<std::vector<float>>(100, std::numeric_limits<float>::quiet_NaN());
+    (*pred)[10] = 2.0f;   // gaps where nothing was written
+    pw->addTrace(pred, Qt::cyan, "Predicted HW", true);
+    EXPECT_EQ(pw->memTrace(pw->primaryTrace()), curve);
+    EXPECT_EQ(pw->memTrace(pw->traceCount() - 1), pred);
+    pw->resize(kW, kH);
+    pw->grab();   // draws a curve that is mostly NaN without trouble
+    pw->removeTracesFrom(pw->traceCount() - 1);
+    EXPECT_EQ(pw->traceCount(), 1);
+    EXPECT_EQ(pw->memTrace(0), curve);
+}
+
+TEST(InstructionTrack, EscClearsTheHighlight) {
+    auto pw = makePlot(10);
+    int cleared = 0;
+    QObject::connect(pw.get(), &PlotWidget::highlightCleared, [&] { cleared++; });
+    pressKey(*pw, Qt::Key_Escape);   // nothing highlighted: nothing to say
+    EXPECT_EQ(cleared, 0);
+    pw->setHighlightBand(300, 400);
+    pressKey(*pw, Qt::Key_Escape);
+    EXPECT_FALSE(pw->hasHighlight());
+    EXPECT_EQ(cleared, 1);
+    // And the arrows have nothing to step from.
+    EXPECT_EQ(pressKey(*pw, Qt::Key_Right).count, 0);
+}
+
+TEST(InstructionTrack, HighlightOutlineInTheThemesTextColour) {
+    // On the light theme the outline used to be white on white.
+    auto pw = makePlot(10);
+    pw->setTheme(PlotTheme::light());
+    pw->setHighlightBand(300, 400);
+    const QImage img = pw->grab().toImage();
+    const QColor want = PlotTheme::light().legend_text;
+    int dark = 0;
+    for (int y = kStripTop; y < kStripTop + 36; y++) {
+        const QColor c = img.pixelColor(xOfSample(350), y);
+        dark += std::abs(c.red() - want.red()) < 30 && std::abs(c.green() - want.green()) < 30 &&
+                std::abs(c.blue() - want.blue()) < 30;
+    }
+    EXPECT_GT(dark, 0);
+}
+
+TEST(InstructionTrack, AnchorMarkerShowsItsTooltip) {
+    auto pw = makePlot(10, 1000, [](InstructionTrack& t) {
+        t.anchors = {350};
+        t.anchor_tips = {"Anchor: cycle 7 -> sample 350"};
+        t.tooltip = [](const InstructionTrack::Span& sp, bool) { return QString("row %1").arg(sp.row); };
+    });
+    pw->show();
+    moveTo(*pw, xOfSample(350), kInsRowY + 8);   // on the marker, at the row's lower edge
+    EXPECT_EQ(QToolTip::text(), "Anchor: cycle 7 -> sample 350");
+    moveTo(*pw, xOfSample(150), kInsRowY + 8);   // elsewhere: the instruction's own
+    EXPECT_EQ(QToolTip::text(), "row 1");
+}
+
+TEST(ReadableText, PicksTheHigherContrast) {
+    const QColor dark(20, 20, 20), light(245, 245, 245);
+    EXPECT_EQ(readableTextOn(Qt::white), dark);
+    EXPECT_EQ(readableTextOn(Qt::black), light);
+    EXPECT_EQ(readableTextOn(QColor(0, 0, 255)), light);
+    // Saturated mid colours HSL lightness called dark: amber, a store's
+    // orange, pure red. Black text has the higher contrast on all of them.
+    EXPECT_EQ(readableTextOn(QColor(0xf5, 0x9e, 0x0b)), dark);
+    EXPECT_EQ(readableTextOn(QColor(0xea, 0x58, 0x0c)), dark);
+    EXPECT_EQ(readableTextOn(QColor(255, 0, 0)), dark);
+    EXPECT_EQ(readableTextOn(QColor(0x1f, 0x3a, 0x8a)), light);
 }
 
 int main(int argc, char** argv) {
@@ -565,4 +694,37 @@ TEST(AxisMeta, ResizedOrClearedCurveForgetsTheRawOffset) {
     EXPECT_EQ(changed, 1);
     pw->clearAxisPositions();   // nothing left to clear: no signal
     EXPECT_EQ(changed, 1);
+}
+
+// The t-test result tab trims and cuts its curve by editing the vector in
+// place and handing the same pointer back. The plot must still see the new
+// length, or a cut after a trim keeps the trim's raw offset and everything
+// after the cut sits at the wrong position.
+TEST(AxisMeta, InPlaceEditOfTheSameVectorStillForgetsTheRawOffset) {
+    auto pw  = makePlot(10, 1000);
+    auto cur = std::make_shared<std::vector<float>>(1000, 1.0f);
+    pw->replaceMemTrace(0, cur);            // the tab swaps in its own vector
+    pw->setAxisMeta(1e-9, 600);
+    EXPECT_TRUE(pw->axisPositionsKnown());
+
+    // Same vector, same length: positions still hold.
+    pw->replaceMemTrace(0, cur);
+    EXPECT_TRUE(pw->axisPositionsKnown());
+    EXPECT_EQ(pw->axisRawOffset(), 600);
+
+    // Cut 100 samples out of the middle of the same vector.
+    cur->erase(cur->begin() + 400, cur->begin() + 500);
+    pw->replaceMemTrace(0, cur);
+    EXPECT_FALSE(pw->axisPositionsKnown());
+    EXPECT_EQ(pw->axisRawOffset(), 0);
+    EXPECT_EQ(pw->totalSamples(), 900);
+}
+
+// The timeline's ranking reads what a result curve is from its y label
+// (curveKindOf), to scale its threshold: the label must come back as set.
+TEST(AxisMeta, YLabelReadsBack) {
+    auto pw = makePlot(10, 100);
+    EXPECT_TRUE(pw->axisLabelY().isEmpty());
+    pw->setAxisLabels("Sample Index", "Correlation r");
+    EXPECT_EQ(pw->axisLabelY(), "Correlation r");
 }

@@ -773,11 +773,13 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
         std::vector<std::pair<int64_t,int64_t>> cuts(cr.begin(), cr.end());
         std::sort(cuts.begin(), cuts.end(),
                   [](const auto& a, const auto& b){ return a.first > b.first; });
+        bool erased = false;
         for (const auto& r : cuts) {
             auto s = std::max<int64_t>(0, r.first);
             auto e = std::min<int64_t>((int64_t)current_ptr->size(), r.second);
             if (s < e) {
                 current_ptr->erase(current_ptr->begin() + s, current_ptr->begin() + e);
+                erased = true;
                 auto ds = std::min(s,  (int64_t)current_df->size());
                 auto de = std::min(e,  (int64_t)current_df->size());
                 if (ds < de) current_df->erase(current_df->begin() + ds, current_df->begin() + de);
@@ -785,6 +787,10 @@ void buildTTestResultTab(Workspace& ws, const std::shared_ptr<TTestAccumulator>&
         }
         *skip_tt = true; pw->clearCropRanges(); *skip_tt = false;
         pw->replaceMemTrace(0, current_ptr);
+        // A cut joins samples from different places, so no single raw offset
+        // describes the curve any more. Clear explicitly rather than rely on
+        // replaceMemTrace() noticing the length change of the edited vector.
+        if (erased) pw->clearAxisPositions();
         pw->setPatternBands({});   // positions moved; pattern labels no longer line up
         upd_lbl_tt();
     });
