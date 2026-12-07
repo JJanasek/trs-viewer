@@ -5,6 +5,7 @@
 // (inc/ttest_run.h and its neighbours).
 
 #include "align.h"
+#include "draw_on_plot.h"
 #include "analysis_registry.h"
 #include "bit_scan.h"
 #include "chain.h"
@@ -562,6 +563,13 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
         QObject::connect(picker->bitCombo(), QOverload<int>::of(&QComboBox::currentIndexChanged), &cfg, syncScan);
         syncScan();
     }
+    // The range "Draw on plot" left on the main plot: removed when this
+    // dialog is done (Run or Cancel), not left behind on the plot.
+    struct DrawnRange {
+        QPointer<PlotWidget> pw;
+        int64_t a = -1, b = -1;
+        ~DrawnRange() { if (pw && a >= 0) clearDrawnRange(pw, a, b); }
+    } drawn;
     for (;;) {
         // Shown non-modal, not exec(): GNOME attaches a modal dialog to its
         // main window, so it can't be moved apart from it. Run goes back to
@@ -586,6 +594,8 @@ void showTTestDialog(Workspace& ws, std::function<void(const ChainStep&)> onAddT
             const auto& ranges = pw->cropRanges();
             if (ranges.empty()) return;
             const auto [a, b] = ranges.back();
+            if (drawn.pw && drawn.a >= 0) clearDrawnRange(drawn.pw, drawn.a, drawn.b);   // a redraw replaces it
+            drawn = {pw, a, b};
             sp_s_first->setValue(static_cast<int>(a));
             sp_s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
             loop.quit();

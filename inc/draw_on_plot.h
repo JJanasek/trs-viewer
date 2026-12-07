@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 
+class PlotWidget;
 class QDialog;
 class QPushButton;
 class TrsFile;
@@ -19,3 +20,8 @@ class Workspace;
 QPushButton* makeDrawOnPlotButton(Workspace& ws, QDialog* dlg, std::shared_ptr<TrsFile> file,
                                   const QString& tooltip,
                                   std::function<void(int64_t start, int64_t end)> on_range);
+
+// Removes the crop range [start, end) a "Draw on plot" left on `plot`, when it
+// is still there (the user's own ranges stay). For a dialog that ends: the
+// drawn area should not outlive it.
+void clearDrawnRange(PlotWidget* plot, int64_t start, int64_t end);

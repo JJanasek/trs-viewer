@@ -4,6 +4,7 @@
 
 #include "align.h"
 #include "analysis_registry.h"
+#include "draw_on_plot.h"
 #include "figure_dialog.h"
 #include "file_format.h"
 #include "gui_common.h"
@@ -330,12 +331,21 @@ void runXCorr(Workspace& ws) {
     QObject::connect(btn_draw_tmpl,   &QPushButton::clicked, cfg, [=]() { startDraw(DrawTarget::Template); });
     QObject::connect(btn_draw_search, &QPushButton::clicked, cfg, [=]() { startDraw(DrawTarget::Search); });
 
+    // The ranges drawn here: removed from the plot when the dialog ends.
+    auto drawn = std::make_shared<std::vector<std::pair<int64_t, int64_t>>>();
+    auto clear_drawn = [draw_plot, drawn]() {
+        for (const auto& [a, b] : *drawn) clearDrawnRange(draw_plot, a, b);
+        drawn->clear();
+    };
+    QObject::connect(cfg, &QDialog::finished, cfg, [=](int) { clear_drawn(); });
+    QObject::connect(cfg, &QObject::destroyed, draw_plot, clear_drawn);
     auto* crop_guard = new QObject(cfg);
     QObject::connect(draw_plot, &PlotWidget::cropRangesChanged, crop_guard, [=]() {
         if (!draw_plot) return;
         const auto& ranges = draw_plot->cropRanges();
         if (ranges.empty() || *draw_target == DrawTarget::None) return;
         auto [s, e] = ranges.back();
+        drawn->push_back({s, e});
         if (*draw_target == DrawTarget::Template) {
             sp_tmpl_first->setValue(static_cast<int>(s));
             sp_tmpl_len->setValue(static_cast<int>(std::max<int64_t>(2, e - s)));

@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "draw_on_plot.h"
 #include "figure.h"
 #include "plot_widget.h"
 
@@ -727,4 +728,18 @@ TEST(AxisMeta, YLabelReadsBack) {
     EXPECT_TRUE(pw->axisLabelY().isEmpty());
     pw->setAxisLabels("Sample Index", "Correlation r");
     EXPECT_EQ(pw->axisLabelY(), "Correlation r");
+}
+
+// "Draw on plot": the range a dialog drew is removed when the dialog ends,
+// the user's own ranges stay (draw_on_plot.h).
+TEST(DrawOnPlot, ClearDrawnRangeRemovesOnlyThatRange) {
+    auto pw = makePlot(10);
+    pw->addCropRange(10, 20);    // the user's own
+    pw->addCropRange(100, 150);  // the drawn one
+    clearDrawnRange(pw.get(), 100, 150);
+    ASSERT_EQ(pw->cropRanges().size(), 1u);
+    EXPECT_EQ(pw->cropRanges()[0], std::make_pair(int64_t(10), int64_t(20)));
+    clearDrawnRange(pw.get(), 100, 150);   // gone already: nothing else is touched
+    EXPECT_EQ(pw->cropRanges().size(), 1u);
+    clearDrawnRange(nullptr, 0, 1);        // no plot: no crash
 }

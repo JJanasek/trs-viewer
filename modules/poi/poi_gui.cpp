@@ -603,6 +603,8 @@ void runPoiAnalysis(Workspace& ws) {
     le_targets->setToolTip("Targets as trs-cli takes them, separated by spaces:\n"
                            "  r_prep:bits          every bit of the label (one variable each)\n"
                            "  r_prep[7]:bits       the bits of byte 7\n"
+                           "  r_prep[7]:bits[5]    bit 5 of byte 7 (= r_prep.b61; 0 = least significant)\n"
+                           "  r_prep[7]:bits[0:4]  its bits 0 to 3\n"
                            "  itoh64[0]:byte       byte 0, 256 classes\n"
                            "  itoh64[0:4]:hw32     Hamming weight of a 32-bit word\n"
                            "  key[0]:low4          the low 4 bits\n"
@@ -617,19 +619,30 @@ void runPoiAnalysis(Workspace& ws) {
     sp_byte->setToolTip("Which byte of the label (all: the whole label, one variable per bit or byte).");
     auto* cb_kind = new QComboBox;
     cb_kind->addItems({"bits", "byte", "hw", "hw16", "hw32", "low4"});
+    auto* le_bits = new QLineEdit;
+    le_bits->setPlaceholderText("all");
+    le_bits->setMaximumWidth(60);
+    le_bits->setToolTip("Bits: which bits of the byte, 0 = least significant: 5, or 0:4 for bits 0 to 3 "
+                        "(empty: all 8). Bit b of byte i is the label's bit 8·i + b.");
+    QObject::connect(cb_kind, &QComboBox::currentTextChanged, le_bits,
+                     [le_bits](const QString& k) { le_bits->setEnabled(k == "bits"); });
     auto* btn_add = new QPushButton("Add");
     auto* row_add = new QHBoxLayout;
     row_add->addWidget(cb_label, 1);
     row_add->addWidget(new QLabel("byte"));
     row_add->addWidget(sp_byte);
     row_add->addWidget(cb_kind);
+    row_add->addWidget(le_bits);
     row_add->addWidget(btn_add);
     fl->addRow("Targets:", le_targets);
     fl->addRow("", row_add);
     QObject::connect(btn_add, &QPushButton::clicked, &cfg, [=] {
         if (cb_label->currentText().isEmpty()) return;
         const QString sel = sp_byte->value() < 0 ? QString() : QString("[%1]").arg(sp_byte->value());
-        const QString t = cb_label->currentText() + sel + ":" + cb_kind->currentText();
+        QString kind = cb_kind->currentText();
+        const QString bits = le_bits->text().trimmed();
+        if (kind == "bits" && !bits.isEmpty()) kind += "[" + bits + "]";
+        const QString t = cb_label->currentText() + sel + ":" + kind;
         le_targets->setText((le_targets->text().trimmed() + " " + t).trimmed());
     });
     auto* cb_require = new QComboBox;

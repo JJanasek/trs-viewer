@@ -30,6 +30,7 @@ struct TargetSpec {
     int64_t sel_lo = 0, sel_hi = -1;   // [lo, hi) bytes of the label (elements for value); -1 = all
     Kind kind = Kind::Byte;
     int  k = 0;                // lowK's K
+    int  bit_lo = 0, bit_hi = 8;   // bits: [lo, hi) bits of each selected byte (0 = least significant)
     int64_t v_lo = 0, v_hi = 0;// value's range (inclusive)
     std::string script;        // python: the script's path
 };

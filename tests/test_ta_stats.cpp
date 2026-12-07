@@ -141,6 +141,34 @@ TEST(TaTarget, BitNumberingMatchesLittleEndianWords) {
     EXPECT_FALSE(ta::buildVariables({"lam[0:3]:hw32"}, s.file, s.all(), bad, err));
 }
 
+// bits[i] / bits[i:j]: only those bits of each selected byte, named by the
+// label's global bit index.
+TEST(TaTarget, SelectedBitsOfAByte) {
+    Synthetic s(4);
+    ta::VariableSet vs;
+    std::string err;
+    ASSERT_TRUE(ta::buildVariables({"lam[7]:bits[5]", "lam[1:3]:bits[0:2]"}, s.file, s.all(), vs, err)) << err;
+    ASSERT_EQ(vs.vars.size(), 1u + 4u);
+    EXPECT_EQ(vs.vars[0].name, "lam.b61");
+    EXPECT_EQ(vs.vars[1].name, "lam.b8");
+    EXPECT_EQ(vs.vars[2].name, "lam.b9");
+    EXPECT_EQ(vs.vars[3].name, "lam.b16");
+    EXPECT_EQ(vs.vars[4].name, "lam.b17");
+    const size_t V = vs.vars.size();
+    for (int t = 0; t < s.n; t++) {
+        const uint8_t* d = s.data(t);
+        const uint16_t* c = vs.classes.data() + static_cast<size_t>(t) * V;
+        EXPECT_EQ(c[0], (d[7] >> 5) & 1);
+        EXPECT_EQ(c[1], d[1] & 1);
+        EXPECT_EQ(c[2], (d[1] >> 1) & 1);
+        EXPECT_EQ(c[3], d[2] & 1);
+        EXPECT_EQ(c[4], (d[2] >> 1) & 1);
+    }
+    ta::TargetSpec sp;
+    for (const char* bad : {"lam[7]:bits[8]", "lam[7]:bits[3:3]", "lam[7]:bits[-1]", "lam[7]:bits[0:9]", "lam[7]:bits[a]"})
+        EXPECT_FALSE(ta::parseTargetSpec(bad, sp, err)) << bad;
+}
+
 // Byte-wise targets read one byte: the last byte of a wider label (w, an
 // int16 ending at the end of the data) is still there.
 TEST(TaTarget, ByteTargetsOnTheLastByteOfAWideLabel) {

@@ -25,6 +25,7 @@ same passes over the traces.
 | Spec | Variables | Classes | Prior |
 |---|---|---|---|
 | `lam:bits`, `lam[0:4]:bits` | one per bit, `lam.b0`, … | 2 | uniform |
+| `lam[7]:bits[5]`, `lam[7]:bits[0:4]` | only those bits of each byte (0 = least significant): `lam.b61`; `lam.b56` … `lam.b59` | 2 | uniform |
 | `lam[3]:byte` | one per byte | 256 | uniform |
 | `lam[0]:low4` (`low1`–`low8`) | the byte's lowest K bits | 2^K | uniform |
 | `lam:hw`, `lam[0:4]:hw32`, `x:hw16` | Hamming weight of a byte, or of a little-endian 32- or 16-bit word | 9 / 33 / 17 | binomial |

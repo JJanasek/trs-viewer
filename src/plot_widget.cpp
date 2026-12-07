@@ -242,6 +242,11 @@ void PlotWidget::replaceMemTrace(int idx, std::shared_ptr<std::vector<float>> da
     te.mem_data    = std::move(data);
     if (te.mem_data) te.mem_size = te.mem_data->size();
     te.cache.valid = false;
+    // Another curve (a POI method, a trimmed t-test) can be on another scale:
+    // the sticky auto range, which only grows while panning, starts afresh
+    // (else a small curve after a large one sits flat at the bottom).
+    sticky_ymin_ =  std::numeric_limits<float>::infinity();
+    sticky_ymax_ = -std::numeric_limits<float>::infinity();
     total_samples_ = 0;
     for (const auto& t : traces_)
         if (t.mem_data) total_samples_ = std::max(total_samples_, static_cast<int64_t>(t.mem_data->size()));

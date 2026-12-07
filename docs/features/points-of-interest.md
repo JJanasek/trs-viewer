@@ -19,7 +19,8 @@ reading the traces again.
   before running; it is worked out from the tab's header, and for a file read
   whole, such as an .npz, it includes the second copy the computation opens).
 - **Targets**, as trs-cli takes them, separated by spaces: `r_prep:bits`
-  (every bit of the label), `r_prep[7]:bits` (one byte's bits),
+  (every bit of the label), `r_prep[7]:bits` (one byte's bits), `r_prep[7]:bits[5]` (bit 5 of byte 7,
+  i.e. `r_prep.b61`; `bits[0:4]` for bits 0–3; the **Add** row's bits box),
   `itoh64[0]:byte`, `itoh64[0:4]:hw32`, `key[0]:low4`, `data[3]:hw`. Pick a
   label, a byte (or all) and a kind and press **Add**, or type them. `SPEC@+A:+B` keeps a
   target's points in raw samples [A, B) of the window (no pipeline then).

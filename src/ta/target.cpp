@@ -115,6 +115,21 @@ bool parseTargetSpec(const std::string& full, TargetSpec& out, std::string& err)
     if (src.empty()) { err = "target '" + text + "': no label name"; return false; }
     out.source = src;
     if (kind == "bits" || kind == "bit") out.kind = Kind::Bits;
+    else if ((kind.rfind("bits[", 0) == 0 || kind.rfind("bit[", 0) == 0) && kind.back() == ']') {
+        // bits[i] / bits[i:j]: only those bits of each selected byte (0 = LSB)
+        const std::string r = kind.substr(kind.find('[') + 1, kind.size() - kind.find('[') - 2);
+        const auto c = r.find(':');
+        int64_t lo = 0, hi = 0;
+        bool ok = c == std::string::npos ? toInt(r, lo) && (hi = lo + 1, true)
+                                         : toInt(r.substr(0, c), lo) && toInt(r.substr(c + 1), hi);
+        if (!ok || lo < 0 || hi > 8 || hi <= lo) {
+            err = "target '" + text + "': bits[i] or bits[i:j] with bits 0..7 of each byte (0 = least significant)";
+            return false;
+        }
+        out.kind = Kind::Bits;
+        out.bit_lo = static_cast<int>(lo);
+        out.bit_hi = static_cast<int>(hi);
+    }
     else if (kind == "byte") out.kind = Kind::Byte;
     else if (kind == "hw") out.kind = Kind::Hw;
     else if (kind == "hw16") out.kind = Kind::Hw16;
@@ -134,7 +149,7 @@ bool parseTargetSpec(const std::string& full, TargetSpec& out, std::string& err)
         }
         out.kind = Kind::Value;
     } else {
-        err = "target '" + text + "': unknown kind '" + kind + "' (bits, byte, lowK, hw, hw16, hw32, value[lo..hi])";
+        err = "target '" + text + "': unknown kind '" + kind + "' (bits, bits[i:j], byte, lowK, hw, hw16, hw32, value[lo..hi])";
         return false;
     }
     return true;
@@ -232,7 +247,7 @@ void addVariables(const TargetSpec& s, int32_t spec_idx, const Source& src, cons
         const int64_t byte_in_label = p.at[i] - src.offset;
         switch (s.kind) {
         case Kind::Bits:
-            for (int b = 0; b < 8; b++)
+            for (int b = s.bit_lo; b < s.bit_hi; b++)
                 add(base + ".b" + std::to_string(byte_in_label * 8 + b), 2, {0, 1}, Prior::Uniform);
             break;
         case Kind::Byte:
@@ -347,7 +362,7 @@ bool specColumns(const TargetSpec& s, int32_t spec_idx, const TrsFile& file, con
             const uint8_t* q = have ? d.data() + at : nullptr;
             switch (s.kind) {
             case Kind::Bits:
-                for (int b = 0; b < 8; b++, v++) if (q) row[v] = (q[0] >> b) & 1;
+                for (int b = s.bit_lo; b < s.bit_hi; b++, v++) if (q) row[v] = (q[0] >> b) & 1;
                 continue;
             case Kind::Byte:  if (q) row[v] = q[0]; break;
             case Kind::LowK:  if (q) row[v] = static_cast<uint16_t>(q[0] & ((1 << s.k) - 1)); break;
