@@ -472,6 +472,12 @@ bool refillModel(const InstrTimeline& tl);
 // whether the firmware's labels matched the capture's. Empty if not a replay.
 QString replaySummary(const InstrTimeline& tl);
 
+// Which emulator wrote the timeline: "native" (the built-in one: meta
+// scasim.emulator, or an older native file's scasim.timeline_sha
+// "native-<N>"), "Python" (sca-sim-trace: a scasim block without either), or
+// empty when the meta doesn't say (no scasim block).
+QString timelineEmulator(const QJsonObject& meta);
+
 // --- Keeping the alignment ---
 
 // Which saved mapping applies: the capture folder and what the timeline was

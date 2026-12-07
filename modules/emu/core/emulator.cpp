@@ -161,7 +161,8 @@ void Emulator::hooksOff()
 void Emulator::resetLog()
 {
     cur_ = Trace();
-    pending_.reset();
+    ++traceGen_;
+    hasPending_ = false;
     pendMem_.clear();
     lastUnrecorded_.reset();
     overflow_ = false;
@@ -200,14 +201,16 @@ bool Emulator::read(uint32_t addr, void* data, size_t n)
     return uc_mem_read(uc_, addr, data, n) == UC_ERR_OK;
 }
 
-std::vector<int64_t> Emulator::readRegs(const std::vector<int>& regs)
+void Emulator::readRegs(const std::vector<int>& regs, std::vector<int64_t>& out)
 {
-    std::vector<int64_t> out(regs.size(), 0);
+    out.resize(regs.size());
     if (regs.empty())
-        return out;
+        return;
     // 16 bytes per value: Q registers are 128-bit (UcReg128 in Python)
-    std::vector<uint64_t> buf(regs.size() * 2, 0);
-    std::vector<void*> ptrs(regs.size());
+    std::vector<uint64_t>& buf = regBuf_;
+    std::vector<void*>& ptrs = regPtrs_;
+    buf.assign(regs.size() * 2, 0);
+    ptrs.resize(regs.size());
     for (size_t i = 0; i < regs.size(); ++i)
         ptrs[i] = &buf[2 * i];
     if (uc_reg_read_batch(uc_, regs.data(), ptrs.data(), static_cast<int>(regs.size())) != UC_ERR_OK) {
@@ -219,7 +222,6 @@ std::vector<int64_t> Emulator::readRegs(const std::vector<int>& regs)
         // keeps its low 64 bits (Python overflows its int64 column there).
         out[i] = static_cast<int64_t>(buf[2 * i]);
     }
-    return out;
 }
 
 uint32_t Emulator::insnSize(uint32_t pc)
@@ -343,6 +345,8 @@ const Decoded& Emulator::decode(uint32_t pc, uint32_t sizeHint)
             d.opcode = (d.opcode << 8) | code[i];
         a->free(insn, n);
     }
+    d.dst_apsr = d.dst;
+    d.dst_apsr.push_back(UC_ARM_REG_APSR);
     return decodeCache_.emplace(pc, std::move(d)).first->second;
 }
 
@@ -381,15 +385,15 @@ void Emulator::hookCode(uc_engine* uc, uint64_t address, uint32_t size, void* us
     }
     e->finalizePending(pc);
     const Decoded& d = e->decode(pc, size);
-    Pending p;
+    Pending& p = e->pending_;
     p.address = pc;
     p.size = size;
     p.entry = &d;
-    p.vals = e->readRegs(d.src);
-    p.mvals = e->readRegs(d.muls);
-    p.pre = e->readRegs(d.dst);
+    e->readRegs(d.src, p.vals);
+    e->readRegs(d.muls, p.mvals);
+    e->readRegs(d.dst, p.pre);
     p.trigIssue = e->triggerHigh_;
-    e->pending_ = std::move(p);
+    e->hasPending_ = true;
 }
 
 void Emulator::hookMem(uc_engine* uc, uc_mem_type type, uint64_t address, int size, int64_t value,
@@ -414,7 +418,7 @@ void Emulator::hookMem(uc_engine* uc, uc_mem_type type, uint64_t address, int si
             if (e->recordOnTrigger_) {
                 if (!nw) {
                     if (tc.strict_window) {
-                        e->pending_.reset();       // the lowering store is outside the window
+                        e->hasPending_ = false;    // the lowering store is outside the window
                         e->pendMem_.clear();
                     } else {
                         e->finalizePending(std::nullopt);
@@ -475,16 +479,15 @@ bool Emulator::hookUnmapped(uc_engine*, uc_mem_type, uint64_t, int, int64_t, voi
 
 void Emulator::finalizePending(std::optional<uint32_t> nextPc, bool returned)
 {
-    if (!pending_)
+    if (!hasPending_)
         return;
-    Pending p = std::move(*pending_);
-    pending_.reset();
+    hasPending_ = false;
+    const Pending& p = pending_;      // stays intact until the next code hook refills it
     const Decoded& d = *p.entry;
     const uint32_t address = p.address, size = p.size;
 
-    std::vector<int> rd = d.dst;
-    rd.push_back(UC_ARM_REG_APSR);
-    std::vector<int64_t> res = readRegs(rd);
+    std::vector<int64_t>& res = res_;
+    readRegs(d.dst_apsr, res);
     const int flags = static_cast<int>((static_cast<uint64_t>(res.back()) >> 28) & 0xF);
     res.pop_back();
     const std::string_view base = cycles::baseOf(d.mnemonic);
@@ -570,7 +573,11 @@ void Emulator::finalizePending(std::optional<uint32_t> nextPc, bool returned)
     r.trigger = static_cast<uint8_t>(tc_.strict_window ? (triggerHigh_ && p.trigIssue) : triggerHigh_ != 0);
     r.flags = static_cast<uint8_t>(flags);
     r.opcode = d.opcode;
-    r.mnem = cur_.intern(d.mnemonic);
+    if (d.mnem_gen != traceGen_) {
+        d.mnem_id = cur_.intern(d.mnemonic);
+        d.mnem_gen = traceGen_;
+    }
+    r.mnem = d.mnem_id;
     if (cur_.rows.size() == cur_.rows.capacity())
         cur_.rows.reserve(cur_.rows.size() + std::max<size_t>(4096, cur_.rows.size() / 4));
     cur_.rows.push_back(r);
@@ -632,6 +639,20 @@ Status Emulator::call(uint32_t entry, const std::vector<int64_t>& args, std::opt
             budget = avail > 0 ? static_cast<size_t>(avail / 10 * 4) : 0;
         }
         rowCap_ = budget ? std::max<uint64_t>(budget / Trace::kBytesPerRow, 1) : 0;
+        // With a row limit, one reservation up front replaces the regrowth
+        // (no old + new buffer at once). Untouched pages cost no memory.
+        // The return closes one more row after the limit check: +1.
+        // Only with a memory cap known: a bare --max-rows (2e9, say) on a
+        // system without one must not ask for it all at once. Capped at
+        // 1<<24 rows too; past that the buffer grows as before.
+        if (maxRecord_ && rowCap_) {
+            const uint64_t cap = std::min<uint64_t>(std::min(maxRecord_, rowCap_) + 1, uint64_t(1) << 24);
+            try {
+                cur_.rows.reserve(static_cast<size_t>(cap));
+            } catch (const std::exception&) {
+                // grows on demand instead; running out then is reported as usual
+            }
+        }
     }
 
     // Fast pre-runs have no hook of ours to poll the cancel flag: a
@@ -671,15 +692,20 @@ Status Emulator::call(uint32_t entry, const std::vector<int64_t>& args, std::opt
         hooksOn();
     ctx_ = nullptr;
 
-    if (cancelled_)
+    if (cancelled_) {
+        resetLog();   // nothing of a failed run is kept (nor its row reservation)
         return Status::cancelled();
+    }
     if (ue != UC_ERR_OK) {
         uint64_t pc = 0;
         uc_reg_read(uc_, UC_ARM_REG_PC, &pc);
+        resetLog();
         return Status::error("emulation fault at pc=" + hex8(pc & 0xFFFFFFFFu) + ": " + uc_strerror(ue));
     }
-    if (!hookStatus_)
+    if (!hookStatus_) {
+        resetLog();
         return hookStatus_;
+    }
     if (overflow_) {
         resetLog();
         return Status::error("the recorded window passed " + std::to_string(maxRecord)
@@ -703,6 +729,7 @@ Status Emulator::call(uint32_t entry, const std::vector<int64_t>& args, std::opt
     if (out)
         *out = std::move(cur_);
     cur_ = Trace();
+    ++traceGen_;
     return Status::ok();
 }
 

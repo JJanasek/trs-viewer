@@ -1569,6 +1569,15 @@ QString replaySummary(const InstrTimeline& tl) {
     return QString("Trace %1 replayed%2, unchecked (the ELF records no labels).").arg(r.value("trace").toInt()).arg(runs);
 }
 
+QString timelineEmulator(const QJsonObject& meta) {
+    const QJsonValue sv = meta.value("scasim");
+    if (!sv.isObject()) return {};
+    const QJsonObject s = sv.toObject();
+    const QString named = s.value("emulator").toString();
+    if (!named.isEmpty()) return named;
+    return s.value("timeline_sha").toString().startsWith("native-") ? QString("native") : QString("Python");
+}
+
 namespace {
 const QRegularExpression& traceOption() {
     static const QRegularExpression re(R"((?:^|\s)--trace(?:=|\s+)(\S+))");

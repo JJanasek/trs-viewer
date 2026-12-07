@@ -66,6 +66,20 @@ bool captureReplayWanted(const QString& emulatorMode, bool pythonReplays, bool n
     return pythonReplays;   // Python, or no native emulator
 }
 
+TimelineEmulatorPick pickTimelineEmulator(const QString& emulatorMode, bool nativeSupports) {
+    if (emulatorMode == "Auto") return nativeSupports ? TimelineEmulatorPick::Native : TimelineEmulatorPick::Python;
+    if (emulatorMode == "Native") return nativeSupports ? TimelineEmulatorPick::Native : TimelineEmulatorPick::Refuse;
+    return TimelineEmulatorPick::Python;   // Python, or no native emulator
+}
+
+QString timelineEmulatorNote(const QString& emulator, const QString& fallbackWhy) {
+    if (emulator.isEmpty()) return {};
+    QString note = QString(", by the %1 emulator").arg(emulator);
+    if (emulator == "Python" && !fallbackWhy.isEmpty())
+        note += " (the built-in one can't do this run: " + fallbackWhy + ")";
+    return note;
+}
+
 QString timelineCacheFile(const QString& dir, const QString& elf, const QString& fn, const QString& userArgs,
                           const QString& window, const QString& target, bool native) {
     QByteArray what = (userArgs.simplified() + '|' + window + '|' + target).toUtf8();

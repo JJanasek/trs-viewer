@@ -20,6 +20,7 @@ namespace emu {
 
 // meta.scasim.timeline_sha of native timelines: "native-<N>", or
 // $TRS_EMU_TIMELINE_SHA when set (tests pin Python's to compare keys).
+// Native metas also carry scasim.emulator = "native" (Python's have none).
 std::string nativeTimelineSha();
 
 // list_functions as json.dump writes it (", "/": "), without the newline

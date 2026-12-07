@@ -103,6 +103,42 @@ TEST(TimelineNative, CaptureReplayWanted) {
     EXPECT_FALSE(captureReplayWanted("", false, true));       // no native emulator built in
 }
 
+TEST(TimelineNative, PickAndStatusNote) {
+    using P = TimelineEmulatorPick;
+    // Auto: native whenever it takes the run, else Python; Native: never Python
+    EXPECT_EQ(pickTimelineEmulator("Auto", true), P::Native);
+    EXPECT_EQ(pickTimelineEmulator("Auto", false), P::Python);
+    EXPECT_EQ(pickTimelineEmulator("Native", true), P::Native);
+    EXPECT_EQ(pickTimelineEmulator("Native", false), P::Refuse);
+    EXPECT_EQ(pickTimelineEmulator("Python", true), P::Python);
+    EXPECT_EQ(pickTimelineEmulator("", true), P::Python);   // no native emulator built in
+
+    EXPECT_EQ(timelineEmulatorNote("native", ""), ", by the native emulator");
+    EXPECT_EQ(timelineEmulatorNote("native", "ignored"), ", by the native emulator");
+    EXPECT_EQ(timelineEmulatorNote("Python", ""), ", by the Python emulator");
+    EXPECT_EQ(timelineEmulatorNote("Python", "capture replay (--capture): x"),
+              ", by the Python emulator (the built-in one can't do this run: capture replay (--capture): x)");
+    EXPECT_EQ(timelineEmulatorNote("", "x"), "");
+}
+
+// The native file says which emulator wrote it, and the viewer reads that.
+TEST(TimelineNative, MetaNamesTheEmulator) {
+    if (!QFileInfo::exists(aesElf())) GTEST_SKIP() << "sca-sim-trace's AES ELF not on this machine";
+    const QString dir = tempDir(), out = dir + "/m.timeline.csv";
+    QString why;
+    const QStringList args = timelineRunArgs(aesElf(), "aes128_encrypt_with_key", out, "auto", "sim-m3",
+                                             "--buf 16 --buf 16 --buf 176", false);
+    const NativeTimelineResult r = runNativeTimeline(args, nullptr, {}, {});
+    ASSERT_EQ(r.code, 0) << r.errors.toStdString();
+    InstrTimeline tl;
+    QString err;
+    ASSERT_TRUE(loadTimeline(out, tl, err)) << err.toStdString();
+    EXPECT_EQ(tl.meta.value("scasim").toObject().value("emulator").toString(), "native");
+    EXPECT_EQ(timelineEmulator(tl.meta), "native");
+    QFile::remove(out);
+    EXPECT_TRUE(QDir().rmdir(dir));
+}
+
 // What Fill in asks in Auto on a real capture: its --capture arguments run natively.
 TEST(TimelineNative, AutoFillInReplaysARealCapture) {
     const QString cap = home() + "/sca/pico_capture/out/stock_ladder64_15k";

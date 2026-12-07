@@ -33,6 +33,19 @@ QString timelineUserArgsProblem(const QString& userArgs);
 // In Auto a run the native emulator accepts never falls back to Python.
 bool captureReplayWanted(const QString& emulatorMode, bool pythonReplays, bool nativeAcceptsReplay);
 
+// Which emulator the dialog's Emulate runs, given its Emulator choice (as
+// above; empty without the native emulator) and whether the native emulator
+// takes these arguments (nativeTimelineSupports). Auto is native whenever it
+// can be; Native refuses (Refuse) what it can't do instead of falling back.
+enum class TimelineEmulatorPick { Native, Python, Refuse };
+TimelineEmulatorPick pickTimelineEmulator(const QString& emulatorMode, bool nativeSupports);
+
+// The end of the dialog's status line on a loaded timeline: which emulator
+// wrote it (timelineEmulator of its meta: "native", "Python" or empty), and,
+// for a Python run Auto fell back to, why the native emulator didn't do it.
+// Empty when the emulator is unknown. Starts with ", ".
+QString timelineEmulatorNote(const QString& emulator, const QString& fallbackWhy);
+
 // <dir>/<elf base>_<fn>_<sha1(args|window|target[|native])[:8]>.timeline.csv:
 // named for what it emulates, so other arguments keep their own file, and a
 // native run never takes the place of a Python one (they can be compared).

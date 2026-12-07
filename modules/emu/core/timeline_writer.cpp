@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -79,6 +80,20 @@ void csvField(std::string& o, const std::string& f)
     o += '"';
 }
 
+std::string csvQuoted(const std::string& f)
+{
+    std::string o;
+    csvField(o, f);
+    return o;
+}
+
+void appendInt(std::string& o, int64_t v)
+{
+    char b[24];
+    const auto r = std::to_chars(b, b + sizeof(b), v);
+    o.append(b, r.ptr);
+}
+
 std::string utcNow()
 {
     std::time_t t = std::time(nullptr);
@@ -140,7 +155,8 @@ struct TempFile {
 struct Static {
     size_t fn;               // index into the function names
     bool entered;
-    std::string pcHex, ops, file, line, inl;
+    std::string pcHex, line;
+    std::string ops, file, inl;   // CSV-ready (quoted where csv.writer quotes)
 };
 
 template <typename T>
@@ -504,6 +520,9 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
     meta.set("created_utc", utcNow());
     json::Value scasim = json::Value::object();
     scasim.set("timeline_sha", nativeTimelineSha());
+    // The one key Python's meta lacks: which emulator wrote the file, also
+    // when the sha is pinned (TRS_EMU_TIMELINE_SHA).
+    scasim.set("emulator", "native");
     meta.set("scasim", scasim);
     if (run.triggered) {
         json::Value t = json::Value::object();
@@ -567,13 +586,14 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
     for (const auto& f : funcs)
         fstarts.push_back(f.start);
 
-    std::vector<std::string> fnNames;
+    std::vector<std::string> fnNames, fnCsv;
     std::unordered_map<std::string, size_t> fnIndex;
     auto fnId = [&](const std::string& name) {
         auto it = fnIndex.find(name);
         if (it != fnIndex.end())
             return it->second;
         fnNames.push_back(name);
+        fnCsv.push_back(csvQuoted(name));
         fnIndex.emplace(name, fnNames.size() - 1);
         return fnNames.size() - 1;
     };
@@ -600,17 +620,17 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
             cs_insn* insn = nullptr;
             const size_t got = cs.api()->disasm(cs.handle(), seg->data.data() + off, len, pc, 1, &insn);
             if (got) {
-                s.ops = insn[0].op_str;
+                s.ops = csvQuoted(insn[0].op_str);
                 cs.api()->free(insn, got);
             }
         }
         if (!lines.empty())
             if (const auto* l = lines.at(pc); l && !l->first.empty()) {
-                s.file = l->first;
+                s.file = csvQuoted(l->first);
                 s.line = std::to_string(l->second);
             }
         if (req.inlineOf)
-            s.inl = req.inlineOf(pc);
+            s.inl = csvQuoted(req.inlineOf(pc));
         return statics.emplace(pc, std::move(s)).first->second;
     };
 
@@ -634,6 +654,18 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
     json::Value found = json::Value::array();
     std::vector<int64_t> foundIndex, foundCycle;
 
+    std::vector<std::string> mnemCsv;
+    mnemCsv.reserve(tr.mnemonics.size());
+    for (const std::string& m : tr.mnemonics)
+        mnemCsv.push_back(csvQuoted(m));
+    // rows go out in blocks, not one fwrite per row
+    std::string rowsBuf;
+    rowsBuf.reserve(1 << 17);
+    auto flushRows = [&] {
+        std::fwrite(rowsBuf.data(), 1, rowsBuf.size(), body);
+        rowsBuf.clear();
+    };
+
     int64_t cycle = 0;
     for (size_t i = 0; i < n; ++i) {
         if ((i & 0xFFFF) == 0 && ctx.cancelled())
@@ -651,36 +683,37 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
             calls[s.fn] = current[s.fn];
         }
         const int64_t call = current[s.fn];
-        line.clear();
-        line += std::to_string(i);
-        line += ',';
-        line += std::to_string(cycle);
-        line += ',';
-        line += std::to_string(r.cycles);
-        line += ',';
-        line += s.pcHex;
-        line += ',';
-        csvField(line, tr.mnemonic(i));
-        line += ',';
-        csvField(line, s.ops);
-        line += ',';
-        csvField(line, fnNames[s.fn]);
-        line += ',';
-        line += std::to_string(call);
-        line += ',';
-        csvField(line, s.file);
-        line += ',';
-        line += s.line;
+        std::string& o = rowsBuf;
+        appendInt(o, static_cast<int64_t>(i));
+        o += ',';
+        appendInt(o, cycle);
+        o += ',';
+        appendInt(o, r.cycles);
+        o += ',';
+        o += s.pcHex;
+        o += ',';
+        o += mnemCsv[r.mnem];
+        o += ',';
+        o += s.ops;
+        o += ',';
+        o += fnCsv[s.fn];
+        o += ',';
+        appendInt(o, call);
+        o += ',';
+        o += s.file;
+        o += ',';
+        o += s.line;
         if (req.inlineOf) {
-            line += ',';
-            csvField(line, s.inl);
+            o += ',';
+            o += s.inl;
         }
         if (req.dep) {
-            line += ',';
-            csvField(line, (*req.dep)[i]);
+            o += ',';
+            csvField(o, (*req.dep)[i]);
         }
-        line += '\n';
-        std::fwrite(line.data(), 1, line.size(), body);
+        o += '\n';
+        if (o.size() >= (1 << 16))
+            flushRows();
 
         PerFn& pf = perFn[s.fn];
         if (pf.instructions == 0)
@@ -702,6 +735,7 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
         }
         cycle += r.cycles;
     }
+    flushRows();
     if (std::ferror(body))
         return Status::error("writing the rows failed", "OSError");
 

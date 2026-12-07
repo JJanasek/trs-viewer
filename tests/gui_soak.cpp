@@ -1437,6 +1437,100 @@ struct GuiTestAccess {
         closeResultTabs();
     }
 
+    // The Instruction Timeline dialog with the built-in emulator (modules/emu):
+    // Auto emulates sca-sim-trace's AES firmware natively, and the status
+    // line, read from the file's meta, says so; a run the native emulator
+    // can't do goes to Python in Auto (here: no sca-sim-trace folder, so a
+    // box that gives the reason) and is refused in Native. Nothing to do
+    // without the native emulator or the ELF.
+    void scenarioTimelineNative() {
+#ifdef TRS_HAVE_NATIVE_EMU
+        const QString elf = QDir::homePath() + "/sca/sca-sim-trace/firmware/aes128/aes128.elf";
+        if (!QFileInfo::exists(elf)) {
+            drv.then([elf]() { std::fprintf(stderr, "  skipped: no %s\n", qPrintable(elf)); });
+            return;
+        }
+        useFileTab();
+        drv.then([this]() { w.runAnalysis("instruction_timeline"); });
+        auto dialog = []() -> QDialog* {
+            for (QWidget* t : QApplication::topLevelWidgets())
+                if (auto* d = qobject_cast<QDialog*>(t);
+                    d && !qobject_cast<QMessageBox*>(d) && d->isVisible() && d->windowTitle() == "Instruction Timeline")
+                    return d;
+            return nullptr;
+        };
+        drv.step([dialog]() { return dialog() != nullptr; });
+        // The status line once the run and the load are over.
+        auto status = [dialog]() -> QString {
+            QDialog* d = dialog();
+            auto* l = d ? d->findChild<QLabel*>("timeline_status") : nullptr;
+            return l ? l->text() : QString();
+        };
+        auto setUp = [this, dialog, elf](const QString& mode, const QString& args) {
+            drv.then([this, dialog, elf, mode, args]() {
+                QDialog* d = dialog();
+                if (!d) return drv.fail("the Instruction Timeline dialog is gone");
+                auto* em = d->findChild<QComboBox*>("timeline_emulator");
+                if (!em) return drv.fail("no Emulator choice in a build with the native emulator");
+                if (!em->isEnabled()) return drv.fail("the native emulator is not available: " + em->toolTip());
+                em->setCurrentText(mode);
+                d->findChild<QLineEdit*>("timeline_scasim")->clear();
+                auto* le_elf = d->findChild<QLineEdit*>("timeline_elf");
+                le_elf->setText(elf);
+                emit le_elf->editingFinished();   // lists the functions (natively)
+                auto* fn = d->findChild<QComboBox*>("timeline_function");
+                if (fn->findText("aes128_encrypt_with_key") < 0)
+                    return drv.fail("the native function list has no aes128_encrypt_with_key");
+                fn->setEditText("aes128_encrypt_with_key");
+                d->findChild<QComboBox*>("timeline_target")->setCurrentText("sim-m3");
+                d->findChild<QComboBox*>("timeline_window")->setCurrentText("auto");
+                d->findChild<QLineEdit*>("timeline_args")->setText(args);
+                d->findChild<QLabel*>("timeline_status")->clear();
+                clickLater(d->findChild<QPushButton*>("timeline_emulate"));
+            });
+        };
+        // A box about the run: its text must hold every one of `want`.
+        auto expectBox = [this](const QStringList& want) {
+            drv.onDialog("Instruction Timeline", [this, want](QDialog*) {
+                for (QWidget* t : QApplication::topLevelWidgets()) {
+                    auto* mb = qobject_cast<QMessageBox*>(t);
+                    if (!mb || !mb->isVisible() || mb->windowTitle() != "Instruction Timeline") continue;
+                    for (const QString& s : want)
+                        if (!mb->text().contains(s)) drv.fail(QString("the box lacks '%1': %2").arg(s, mb->text()));
+                    QMetaObject::invokeMethod(mb, "accept", Qt::QueuedConnection);
+                    return true;
+                }
+                return false;   // the dialog itself, not yet the box
+            });
+        };
+
+        setUp("Auto", "--buf 00112233445566778899aabbccddeeff --buf 000102030405060708090a0b0c0d0e0f --buf 176");
+        drv.step([this, status]() {
+            const QString s = status();
+            return jobsIdle() && !s.isEmpty() && !s.startsWith("Emulating") && !s.startsWith("Reading");
+        });
+        drv.then([this, status]() {
+            const QString s = status();
+            if (!s.contains(" instructions, ") || !s.contains(", by the native emulator"))
+                drv.fail("Auto did not emulate natively, or the status doesn't say so: " + s);
+        });
+
+        // Not for the native emulator (a usage error here): Auto hands it to Python.
+        expectBox({"Set the sca-sim-trace folder", "The built-in emulator can't do this run: error:"});
+        setUp("Auto", "--bogus");
+        drv.step([this]() { return drv.dialogsAnswered(); });
+        // Native alone refuses it.
+        expectBox({"The built-in emulator can't do this run: error:", "Pick Emulator: Auto or Python"});
+        setUp("Native", "--bogus");
+        drv.step([this]() { return drv.dialogsAnswered(); });
+        drv.then([dialog]() {
+            if (QDialog* d = dialog()) d->findChild<QComboBox*>("timeline_emulator")->setCurrentText("Auto");
+        });
+#else
+        drv.then([]() { std::fprintf(stderr, "  skipped: built without the native emulator\n"); });
+#endif
+    }
+
     void scenarioCombined() {
         drv.then([this]() { w.openFile(list); });
         drv.step([this]() { return tabs() == 2; });
@@ -1566,6 +1660,8 @@ int main(int argc, char** argv) {
     // and every file opened here would land in their recent files.
     QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, dir.path());
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    // Nor the user's cache (the timeline dialog emulates into <cache>/timelines).
+    qputenv("XDG_CACHE_HOME", QFile::encodeName(dir.filePath("cache")));
     const QString file = dir.filePath("soak.trs");
     writeTrs(file, 400, 4000, 1);
     writeTrs(dir.filePath("soak_part000.trs"), 100, 4000, 2);
@@ -1627,6 +1723,7 @@ int main(int argc, char** argv) {
             else if (scenario == "module_chain_step") t.scenarioModuleChainStep();
             else if (scenario == "module_file_format") t.scenarioModuleFileFormat();
             else if (scenario == "patterns")     t.scenarioPatterns();
+            else if (scenario == "timeline_native") t.scenarioTimelineNative();
             else if (scenario == "combined")     t.scenarioCombined();
             else if (scenario == "quit_dialogs") { t.scenarioQuitDialogs(); loops = 1; break; }
             else if (scenario == "sigterm_during_job") { t.scenarioSigtermDuringJob(); loops = 1; break; }

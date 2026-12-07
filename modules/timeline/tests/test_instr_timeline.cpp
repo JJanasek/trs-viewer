@@ -805,6 +805,14 @@ TEST(CheckTimeline, ReplayedTrace) {
     EXPECT_TRUE(replaySummary(t).contains("unchecked"));
     EXPECT_TRUE(replaySummary(threeIterations()).isEmpty());
 
+    // Which emulator wrote it: the native marker, an older native sha, Python's sha, nothing.
+    EXPECT_EQ(timelineEmulator(QJsonObject{{"scasim", QJsonObject{{"timeline_sha", "native-1"}, {"emulator", "native"}}}}),
+              "native");
+    EXPECT_EQ(timelineEmulator(QJsonObject{{"scasim", QJsonObject{{"timeline_sha", "native-1"}}}}), "native");
+    EXPECT_EQ(timelineEmulator(QJsonObject{{"scasim", QJsonObject{{"timeline_sha", "6c8435a43491"}}}}), "Python");
+    EXPECT_EQ(timelineEmulator(QJsonObject{{"scasim", QJsonObject{}}}), "Python");
+    EXPECT_EQ(timelineEmulator(QJsonObject{}), "");
+
     // The iterations come from the replay when there is no --set.
     int first = -1, last = -1;
     ASSERT_TRUE(timelineIterations(t, first, last));

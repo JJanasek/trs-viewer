@@ -87,7 +87,8 @@ public:
     void window();
 
     // Budget per row: the row itself, with headroom for the regrowth of
-    // rows (old + new buffer at once, the grow step is 1/4), plus typical
+    // rows (old + new buffer at once, the grow step is 1/4; only without a
+    // row limit: with one, Emulator::call reserves rows once), plus typical
     // beats/rw side-table entries (24 B each).
     static constexpr size_t kBytesPerRow = sizeof(TraceRow) * 9 / 4 + 3 * 24;
 

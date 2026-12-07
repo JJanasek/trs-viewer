@@ -8,9 +8,12 @@ instructions, at any zoom. Over a t-test, SNR or TA score curve, it answers
 "which instruction leaks here", and colours the strip by how much each
 instruction leaks.
 
-The timeline comes from sca-sim-trace, which runs the
+The timeline comes from sca-sim-trace's emulator, which runs the
 device's own ELF on an emulated Cortex-M core and records every instruction
-with its clock cycles, function and source line.
+with its clock cycles, function and source line. A build with the
+[native emulator](#native-emulator) runs the same emulation inside the
+viewer, without Python; sca-sim-trace is then only needed for what the
+native one can't do.
 
 ## Getting a timeline
 
@@ -75,7 +78,8 @@ placement. Then set the sca-sim-trace folder once and **Emulate**.
 
 **From the ELF, in the dialog:**
 1. Set the **sca-sim-trace** folder once (or `SCASIM_DIR`). Python defaults
-   to its `.venv/bin/python`.
+   to its `.venv/bin/python`. With the [native emulator](#native-emulator)
+   it is only needed for the runs that go to Python.
 2. **Firmware ELF:** the file the device runs. Its functions fill the
    **Function** list.
 3. **Function** and its **Arguments**: `--arg INT` for a register value,
@@ -145,6 +149,91 @@ isn't known (a pipeline that resamples, joined patterns, a curve with a cut,
 an older result) a standing orange line under the status says so: the strip
 is then placed as if the first point were sample 0, and may be shifted by the
 start of the analysed window.
+
+## Native emulator
+
+A C++ port of sca-sim-trace's timeline emulator (`modules/emu`), built into
+the viewer when its libraries are found (Linux only). It reads the same arguments and
+writes the same files as `python -m scasim.timeline`, so everything below
+works the same with either.
+
+**How it is found.** At configure time CMake looks for the sca-sim-trace
+venv's `site-packages` (`TRS_SCASIM_SITE`, else `$SCASIM_DIR/.venv`, else
+`~/sca/sca-sim-trace/.venv`) and needs there unicorn 2.1.4 as a static
+library (`unicorn/lib/libunicorn.a`, linked in) and capstone 5.0
+(`capstone/lib/libcapstone.so` and its headers). Both versions are
+checked, on the headers and by running the libraries. Capstone is copied
+beside the binaries as `trs-capstone.so` (installed in
+`<libdir>/trs-viewer/`) and loaded at run time only if its SHA-256 is the
+one configured, so the viewer does not depend on the venv once built. The
+configure output says which libraries it took, or why it fell back.
+
+**`-DTRS_NATIVE_EMU=AUTO|ON|OFF`.** `AUTO` (the default) builds it in when
+the libraries are found and otherwise builds without it, with a warning
+when it does build it (the licence, below). `ON` requires it: a missing or
+wrong library stops the configure. `OFF` leaves it out; the dialog then has
+no **Emulator** choice and runs sca-sim-trace.
+
+**Licence.** unicorn is GPLv2 (its `COPYING` and `COPYING.LGPL2` are in
+`modules/emu/third_party/unicorn-2.1.4/` and installed beside
+`trs-capstone.so`). A trs-viewer binary built with the native emulator
+contains it, so that binary is covered by the GPLv2. Build with
+`-DTRS_NATIVE_EMU=OFF` for a binary without it.
+
+**In the dialog.** **Emulator: Auto** (the default) runs a run natively
+whenever the native emulator takes its arguments, and otherwise runs
+sca-sim-trace through Python. **Native** runs only natively: a run it can't
+do is refused, with the reason, instead of going to Python. **Python** always
+runs sca-sim-trace. When the built-in emulator can't start (its capstone
+doesn't load) the choice is locked to Python and its tooltip says why. While
+it runs, the status says which emulator is working (`Emulating (native)…`,
+`Emulating (Python)…`); a Python run that Auto chose says why the native
+emulator didn't take it. Once loaded, the status ends with the emulator that
+wrote the file (`…, by the native emulator.`), read from the file itself, so
+an opened file says so too; after a fallback the reason stays there.
+Native and Python runs of the same setup keep their own cache files, so the
+two can be [compared](#comparing-timelines). The function list is read
+natively too.
+
+**Parity.** On the same arguments the native emulator writes the rows of
+the timeline byte for byte as sca-sim-trace does, and the same meta line,
+apart from `created_utc`, `elf`, `argv`, the values file's `sha256`,
+`scasim.timeline_sha` (`native-<N>` instead of the sca-sim-trace commit,
+which also changes the run `key`) and the one key Python's meta doesn't
+have: `"scasim": {..., "emulator": "native"}`, which is how the viewer
+tells a native file. The values sidecar holds the same arrays. The error
+messages and exit codes are Python's too. This was checked on reference
+runs of the AES, multiplication, cycle-bench and sca25519 ladder firmware
+(call, trigger and gate windows, each cycle model, values, `--mark`,
+key-bit dependency and capture replays); `modules/emu/tests` keep
+some of them as tests.
+
+**`trs-emu-timeline`.** The build also makes this command-line drop-in for
+`python -m scasim.timeline`: the same arguments, files, `--list-functions`
+and `--features` output, error texts and exit codes, e.g.
+
+```
+build/trs-emu-timeline fw.elf crypto_scalarmult_curve25519 --capture <folder> --trace 2 \
+    --window gate --values --out x.timeline.csv
+```
+
+It adds `--cycles-only` (only index, cycle, cycles, pc and mnemonic), and
+is how parity is checked: run both on the same arguments and compare.
+
+**What still needs Python.** The native emulator refuses these, and Auto
+sends them to sca-sim-trace:
+
+- capture replay (`--capture`) for any firmware but sca25519's: the AES
+  target has no replay;
+- an sca25519 capture it can't read the way Python does: a `labels.npz`
+  array in a dtype it doesn't know or in Fortran order, a `point` that isn't
+  `uint8`, a float in `meta.json`'s region, iteration, seed or mode fields,
+  or an `x25519_host.py` other than the one the native key generation was
+  ported from;
+- arguments it rejects as a usage error (Python then reports its own).
+
+The other sca-sim-trace tools (`python -m scasim.api` and the rest) have no
+native version.
 
 ## Placing it on the samples
 

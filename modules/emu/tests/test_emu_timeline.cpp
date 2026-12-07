@@ -4,7 +4,8 @@
 //  * ref10_timeline.csv: `python -m scasim.timeline cyclebench.elf
 //    bench_core --arg 106 --values` (timeline_sha 6c8435a43491); the native
 //    run must give the same rows byte for byte and the same meta text (but
-//    created_utc, elf, argv and the sidecar's sha256), and with
+//    created_utc, elf, argv, the sidecar's sha256 and the native marker
+//    scasim.emulator), and with
 //    TRS_EMU_TIMELINE_SHA pinned the same key.
 //  * ref10_values_digest.json: dtype, length and sha256 of each array of
 //    that run's sidecar.
@@ -79,6 +80,8 @@ std::string normalizedMeta(const std::string& file)
     const size_t b = file.find('\n', a + 1);
     std::string m = file.substr(a + 1, b - a - 1);
     m = std::regex_replace(m, std::regex("\"created_utc\":\"[^\"]*\""), "\"created_utc\":X");
+    // the native marker, the one key Python's meta lacks
+    m = std::regex_replace(m, std::regex(",\"emulator\":\"native\""), "");
     m = std::regex_replace(m, std::regex("\"elf\":\"[^\"]*\""), "\"elf\":X");
     m = std::regex_replace(m, std::regex("\"argv\":\\[[^\\]]*\\]"), "\"argv\":X");
     m = std::regex_replace(m, std::regex("\"sha256\":\"[0-9a-f]{64}\",\"rows\""), "\"sha256\":X,\"rows\"");
@@ -271,6 +274,7 @@ TEST(EmuTimelineWriter, MatchesPythonRef10)
     // the sidecar: what the viewer checks, and every array as Python's
     const QJsonObject meta = QJsonDocument::fromJson(QByteArray::fromStdString(
         got.substr(got.find('\n') + 3, got.find('\n', got.find('\n') + 1) - got.find('\n') - 3))).object();
+    EXPECT_EQ(meta["scasim"].toObject()["emulator"].toString(), "native");
     const std::string npz = dir + "/" + meta["values"].toObject()["file"].toString().toStdString();
     const QByteArray bytes = QByteArray::fromStdString(readFile(npz));
     EXPECT_EQ(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex().toStdString(),

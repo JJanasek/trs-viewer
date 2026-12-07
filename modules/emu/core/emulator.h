@@ -44,6 +44,11 @@ struct Decoded {
     uint64_t opcode = 0;
     int n_op = 0;                   // op1..op3 come from src[:n_op]
     std::vector<int> addr_regs;     // registers the bus address is formed from (sorted, unique)
+    std::vector<int> dst_apsr;      // dst + APSR: what a row reads back when it closes
+    // the mnemonic's id in the trace being recorded (valid while mnem_gen
+    // equals the emulator's trace generation)
+    mutable uint64_t mnem_gen = 0;
+    mutable uint16_t mnem_id = 0;
 };
 
 class Emulator {
@@ -94,7 +99,8 @@ private:
     void hooksOn();
     void hooksOff();
     void resetLog();
-    std::vector<int64_t> readRegs(const std::vector<int>& regs);
+    // reads regs into out (resized; its capacity is reused)
+    void readRegs(const std::vector<int>& regs, std::vector<int64_t>& out);
     uint32_t insnSize(uint32_t pc);
     uint32_t spanEnd(uint32_t pc, int n);
     int countInsns(uint32_t lo, uint32_t hi);
@@ -131,13 +137,19 @@ private:
     uint64_t maxRecord_ = 0;
     uint64_t rowCap_ = 0;            // memory cap on rows (0 = none)
     Trace cur_;
+    uint64_t traceGen_ = 1;          // bumped whenever cur_ starts afresh (mnemonic ids)
     struct Pending {
         uint32_t address = 0, size = 0;
         const Decoded* entry = nullptr;
         std::vector<int64_t> vals, pre, mvals;
         int trigIssue = 0;
     };
-    std::optional<Pending> pending_;
+    // the open row; its vectors keep their capacity from row to row
+    Pending pending_;
+    bool hasPending_ = false;
+    std::vector<int64_t> res_;               // finalizePending's read-back
+    std::vector<uint64_t> regBuf_;           // readRegs scratch
+    std::vector<void*> regPtrs_;
     struct Beat { uint8_t access; uint32_t addr; int64_t data; };
     std::vector<Beat> pendMem_;
     std::optional<std::pair<uint32_t, uint32_t>> lastUnrecorded_;
