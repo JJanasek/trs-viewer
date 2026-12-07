@@ -779,7 +779,17 @@ Status planCapture(const CaptureRequest& req, ReplayPlan& plan)
         hd = findHostDir(req.elf, cap, req.hostDir, err);
         if (!err)
             return err;
-        if (hd) {
+        if (!hd) {
+            // No x25519_host.py next to the ELF or capture (a machine without
+            // sca-sim-trace / pico_capture): its draws are ported here
+            // (HostKeys, genStaticKey, drawPoint; pinned to kX25519HostSha256),
+            // so the built-in copy regenerates them. Python would stop here.
+            // The draws are still checked against the recorded static_key and
+            // points below, so another generator would fail loudly.
+            hd = std::string();
+            notes.push_back(std::string("host keys: built-in port of x25519_host.py (sha256 ")
+                            + std::string(kX25519HostSha256).substr(0, 12) + ")");
+        } else {
             std::string sha;
             if (!sha256File(joinPath(*hd, "x25519_host.py"), sha) || sha != kX25519HostSha256)
                 return notNative(*hd + "/x25519_host.py is not the host key generator the native replay "

@@ -168,6 +168,20 @@ beside the binaries as `trs-capstone.so` (installed in
 one configured, so the viewer does not depend on the venv once built. The
 configure output says which libraries it took, or why it fell back.
 
+**On a machine without sca-sim-trace.** Run `tools/setup_native_emu.sh`
+once: it makes a venv in `~/.local/share/trs-viewer/emu-venv` with pip's
+`unicorn==2.1.4` and `capstone` 5.0 wheels (they carry the static library
+and headers), which CMake then finds by itself (as it does a `pip --user`
+install of both). Reconfigure (`cmake -S . -B build`) and build. The built
+viewer needs neither the venv nor sca-sim-trace at run time. Capture replay
+does not need sca-sim-trace either: when no `x25519_host.py` is found next
+to the ELF or the capture (nor `--host-dir` / `SCASIM_HOST_DIR`), the native
+replay regenerates the host keys and points with its built-in port of it
+(checked against the capture's recorded keys and points) and notes
+"host keys: built-in port of x25519_host.py" in the timeline. Python
+sca-sim-trace is then needed only for what the native emulator refuses
+(the status line names the reason).
+
 **`-DTRS_NATIVE_EMU=AUTO|ON|OFF`.** `AUTO` (the default) builds it in when
 the libraries are found and otherwise builds without it, with a warning
 when it does build it (the licence, below). `ON` requires it: a missing or

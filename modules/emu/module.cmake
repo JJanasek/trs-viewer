@@ -37,8 +37,8 @@ if(_emu_mode STREQUAL "OFF")
     return()
 endif()
 
-# Where the venv is: TRS_SCASIM_SITE, else $SCASIM_DIR/.venv, else
-# ~/sca/sca-sim-trace/.venv.
+# Where unicorn + capstone are: TRS_SCASIM_SITE, else $SCASIM_DIR/.venv,
+# ~/sca/sca-sim-trace/.venv, the tools/setup_native_emu.sh venv, python3's own.
 set(_emu_site "${TRS_SCASIM_SITE}")
 if(NOT _emu_site)
     set(_emu_cands)
@@ -48,6 +48,26 @@ if(NOT _emu_site)
     endif()
     file(GLOB _g "$ENV{HOME}/sca/sca-sim-trace/.venv/lib/python3*/site-packages")
     list(APPEND _emu_cands ${_g})
+    # Without sca-sim-trace: the venv tools/setup_native_emu.sh makes
+    # (pip's unicorn 2.1.4 + capstone 5.0 wheels ship the static library and
+    # the headers), then wherever python3 itself finds them (pip --user, a
+    # system install).
+    file(GLOB _g "$ENV{HOME}/.local/share/trs-viewer/emu-venv/lib/python3*/site-packages")
+    list(APPEND _emu_cands ${_g})
+    find_program(_emu_py NAMES python3 python)
+    if(_emu_py)
+        execute_process(COMMAND ${_emu_py} -c
+            "import os,unicorn,capstone;print(os.path.dirname(os.path.dirname(unicorn.__file__)));print(os.path.dirname(os.path.dirname(capstone.__file__)))"
+            OUTPUT_VARIABLE _emu_py_out ERROR_QUIET RESULT_VARIABLE _emu_py_rc
+            OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(_emu_py_rc EQUAL 0)
+            string(REPLACE "\n" ";" _emu_py_out "${_emu_py_out}")
+            list(GET _emu_py_out 0 _emu_py_uc)
+            list(APPEND _emu_cands "${_emu_py_uc}")
+        endif()
+        file(GLOB _g "$ENV{HOME}/.local/lib/python3*/site-packages")
+        list(APPEND _emu_cands ${_g})
+    endif()
     foreach(_c ${_emu_cands})
         if(EXISTS "${_c}/unicorn/lib/libunicorn.a" AND EXISTS "${_c}/capstone/lib/libcapstone.so")
             set(_emu_site "${_c}")
@@ -103,7 +123,7 @@ if(_emu_missing)
     if(_emu_site)
         _trs_emu_not_found("missing in ${_emu_site}:${_emu_missing}")
     else()
-        _trs_emu_not_found("no sca-sim-trace venv found; set TRS_SCASIM_SITE")
+        _trs_emu_not_found("unicorn 2.1.4 + capstone 5.0 not found: run tools/setup_native_emu.sh, or set TRS_SCASIM_SITE")
     endif()
 endif()
 
