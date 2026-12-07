@@ -523,13 +523,23 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
         meta.set("inline", true);
 
     // the rows, into a temporary file (the meta goes before them)
+    // As write_timeline: "/dev/stdout" and other existing files that are not
+    // regular (a FIFO, a device) are opened and written in place; any other
+    // path gets a temporary file beside its resolved target (a symlink is
+    // written through, not replaced), renamed over it at the end.
     const bool toStdout = req.out.empty();
+    const bool devStdout = req.out == "/dev/stdout";
+    struct stat outStat;
+    const bool inPlace = !toStdout
+        && (devStdout || (::stat(req.out.c_str(), &outStat) == 0 && !S_ISREG(outStat.st_mode)));
+    const std::string target = toStdout || inPlace ? req.out : py::resolvePath(req.out);
+    const std::string tmpDir = toStdout || devStdout ? std::string() : dirOf(py::resolvePath(req.out));
     FILE* body = nullptr;
     std::string bodyPath;
-    if (toStdout) {
+    if (toStdout || devStdout) {
         body = std::tmpfile();
     } else {
-        std::string tmpl = dirOf(req.out) + "/.trs-emu-rows.XXXXXX";
+        std::string tmpl = tmpDir + "/.trs-emu-rows.XXXXXX";
         std::vector<char> b(tmpl.begin(), tmpl.end());
         b.push_back(0);
         const int fd = ::mkstemp(b.data());
@@ -540,7 +550,7 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
     }
     if (!body)
         return Status::error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": "
-                                 + py::repr(dirOf(req.out)),
+                                 + py::repr(tmpDir),
                              errno == ENOENT ? "FileNotFoundError" : "OSError");
     struct Closer {
         FILE* f;
@@ -794,13 +804,22 @@ Status writeTimeline(const EmulateResult& run, const ElfImage& img, const WriteR
         if (!copyBody(so))
             return Status::error("writing the timeline failed", "OSError");
         std::fflush(so);
+    } else if (inPlace) {
+        FILE* f = std::fopen(req.out.c_str(), "wb");
+        if (!f)
+            return Status::error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": "
+                                     + py::repr(req.out),
+                                 errno == ENOENT ? "FileNotFoundError" : "OSError");
+        const bool ok = std::fwrite(head.data(), 1, head.size(), f) == head.size() && copyBody(f);
+        if (std::fclose(f) != 0 || !ok)
+            return Status::error("writing " + req.out + " failed", "OSError");
     } else {
         TempFile out;
-        if (!out.open(req.out, err))
+        if (!out.open(target, err))
             return Status::error(err, "OSError");
         if (std::fwrite(head.data(), 1, head.size(), out.f) != head.size() || !copyBody(out.f))
             return Status::error("writing " + req.out + " failed", "OSError");
-        if (!out.commit(req.out, err))
+        if (!out.commit(target, err))
             return Status::error(err, "OSError");
     }
     if (metaOut)

@@ -89,6 +89,28 @@ TEST(EmuPyCompat, IntBase0)
     EXPECT_FALSE(py::intBase0("1.5"));
     EXPECT_EQ(py::intBase0Error("062"), "invalid literal for int() with base 0: '062'");
     EXPECT_EQ(py::toString(*py::intBase0("0xffffffffffffffffff")), "4722366482869645213695");
+
+    // int(s, 0) is arbitrary precision; the port's BigInt keeps every bit
+    EXPECT_FALSE(py::intBase0("0x80000000000000000000000000000000"));   // past __int128
+    auto big = py::intBase0Big("0x80000000000000000000000000000000");
+    ASSERT_TRUE(big);
+    EXPECT_FALSE(big->neg);
+    ASSERT_EQ(big->mag.size(), 16u);
+    EXPECT_EQ(big->mag[15], 0x80);
+    EXPECT_EQ(big->toBytes(2), (std::vector<uint8_t>{0, 0}));
+    EXPECT_EQ(py::intBase0Big("-1")->toBytes(3), (std::vector<uint8_t>{0xFF, 0xFF, 0xFF}));
+    EXPECT_EQ(py::intBase0Big("-256")->toBytes(2), (std::vector<uint8_t>{0x00, 0xFF}));
+    EXPECT_EQ(py::intBase0Big("-0")->toBytes(2), (std::vector<uint8_t>{0, 0}));
+    EXPECT_EQ(py::intBase0Big("1_000")->toBytes(2), (std::vector<uint8_t>{0xE8, 0x03}));
+    EXPECT_EQ(py::intBase0Big("0o777")->toBytes(2), (std::vector<uint8_t>{0xFF, 0x01}));
+    EXPECT_EQ(py::intBase0Big("0b1_0000_0000")->toBytes(2), (std::vector<uint8_t>{0x00, 0x01}));
+    // 2^200 + 5 in decimal
+    EXPECT_EQ(py::intBase0Big("1606938044258990275541962092341162602522202993782792835301381")
+                  ->toBytes(26).back(), 0x01);
+    EXPECT_FALSE(py::intBase0Big("062"));
+    EXPECT_FALSE(py::intBase0Big("0x"));
+    EXPECT_FALSE(py::intBase0Big("1__0"));
+    EXPECT_TRUE(py::intBase0Big("00"));
 }
 
 TEST(EmuPyCompat, BytesAndDigits)
@@ -604,6 +626,21 @@ TEST(EmuEmulate, Sets)
     EXPECT_EQ(st.message, "--set 'novalue=': expected SYMBOL=VALUE[:SIZE]");
     st = parseSets({"a=062"}, w);
     EXPECT_EQ(st.message, "invalid literal for int() with base 0: '062'");
+    // values past 2^127: a 16-byte key with the top bit set, a 32-byte scalar
+    ASSERT_TRUE(parseSets({"k=0x80000000000000000000000000000001:16",
+                           "s=0x" + std::string(64, 'f') + ":32",
+                           "t=-0x" + std::string(40, 'f') + ":24"}, w));
+    ASSERT_EQ(w.size(), 3u);
+    EXPECT_EQ(w[0].data.size(), 16u);
+    EXPECT_EQ(w[0].data[0], 0x01);
+    EXPECT_EQ(w[0].data[15], 0x80);
+    EXPECT_EQ(w[1].data, std::vector<uint8_t>(32, 0xFF));
+    // -(2^160 - 1) mod 2^192: 01 00 .. 00 (20 bytes) then FF x4
+    std::vector<uint8_t> t(24, 0);
+    t[0] = 1;
+    for (size_t i = 20; i < 24; ++i)
+        t[i] = 0xFF;
+    EXPECT_EQ(w[2].data, t);
 
     const ElfImage img = coreImage();
     std::string err;
@@ -615,6 +652,20 @@ TEST(EmuEmulate, Sets)
     e->read(0x20000010, got, 4);
     EXPECT_EQ(got[0], 4);
     EXPECT_EQ(got[3], 1);
+    // addresses past 4 GiB fail as unicorn does, not wrap into SRAM;
+    // ctypes keeps the low 64 bits, so 2^64 + addr does wrap in Python
+    ASSERT_TRUE(parseSets({"0x120000010=7:1"}, w));
+    st = applySets(*e, w);
+    EXPECT_EQ(st.pyType, "unicorn.unicorn_py3.unicorn.UcError");
+    EXPECT_EQ(st.message, "Invalid memory write (UC_ERR_WRITE_UNMAPPED)");
+    e->read(0x20000010, got, 4);
+    EXPECT_EQ(got[0], 4);
+    ASSERT_TRUE(parseSets({"0x120000010=7:0"}, w));      // size 0: no write, no error
+    ASSERT_TRUE(applySets(*e, w));
+    ASSERT_TRUE(parseSets({"0x10000000020000010=9:1"}, w));
+    ASSERT_TRUE(applySets(*e, w));
+    e->read(0x20000010, got, 4);
+    EXPECT_EQ(got[0], 9);
     ASSERT_TRUE(parseSets({"nosuch=1"}, w));
     st = applySets(*e, w);
     EXPECT_EQ(st.pyType, "KeyError");

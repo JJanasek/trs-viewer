@@ -30,60 +30,79 @@ int digitValue(char c)
     return 99;
 }
 
+// A literal int() accepts: sign, base and the digit values in order.
+struct Literal {
+    bool neg = false;
+    int base = 10;
+    std::vector<uint8_t> digits;
+};
+
 // Digits in `base` with single underscores between them; `leadingUnderscore`
 // allows one underscore before the first digit (after a 0x/0o/0b prefix).
-std::optional<unsigned __int128> digits(std::string_view s, int base, bool leadingUnderscore)
+bool digits(std::string_view s, int base, bool leadingUnderscore, std::vector<uint8_t>& out)
 {
+    out.clear();
     if (s.empty())
-        return std::nullopt;
-    unsigned __int128 v = 0;
-    const unsigned __int128 limit = ~static_cast<unsigned __int128>(0) >> 1;
-    bool prevUnderscore = false, any = false;
+        return false;
+    bool prevUnderscore = false;
     for (size_t i = 0; i < s.size(); ++i) {
         const char c = s[i];
         if (c == '_') {
-            if (prevUnderscore || (!any && !(leadingUnderscore && i == 0)))
-                return std::nullopt;
+            if (prevUnderscore || (out.empty() && !(leadingUnderscore && i == 0)))
+                return false;
             prevUnderscore = true;
             continue;
         }
         const int d = digitValue(c);
         if (d >= base)
-            return std::nullopt;
-        if (v > (limit - static_cast<unsigned>(d)) / static_cast<unsigned>(base))
-            return std::nullopt;            // too big for the port
-        v = v * static_cast<unsigned>(base) + static_cast<unsigned>(d);
+            return false;
+        out.push_back(static_cast<uint8_t>(d));
         prevUnderscore = false;
-        any = true;
     }
-    if (prevUnderscore || !any)
-        return std::nullopt;
-    return v;
+    return !prevUnderscore && !out.empty();
+}
+
+std::optional<Literal> literal(std::string_view s, bool base0)
+{
+    s = strip(s);
+    Literal lit;
+    if (!s.empty() && (s.front() == '+' || s.front() == '-')) {
+        lit.neg = s.front() == '-';
+        s.remove_prefix(1);
+    }
+    if (base0 && s.size() >= 2 && s[0] == '0'
+        && (s[1] == 'x' || s[1] == 'X' || s[1] == 'o' || s[1] == 'O' || s[1] == 'b' || s[1] == 'B')) {
+        const char p = static_cast<char>(s[1] | 0x20);
+        lit.base = p == 'x' ? 16 : p == 'o' ? 8 : 2;
+        if (!digits(s.substr(2), lit.base, true, lit.digits))
+            return std::nullopt;
+    } else {
+        if (!digits(s, 10, false, lit.digits))
+            return std::nullopt;
+        // base 0: a decimal literal may not start with 0 unless it is all
+        // zeros ("0", "00", "0_0")
+        if (base0 && lit.digits.front() == 0)
+            for (uint8_t d : lit.digits)
+                if (d != 0)
+                    return std::nullopt;
+    }
+    return lit;
 }
 
 std::optional<__int128> signed_(std::string_view s, bool base0)
 {
-    s = strip(s);
-    bool neg = false;
-    if (!s.empty() && (s.front() == '+' || s.front() == '-')) {
-        neg = s.front() == '-';
-        s.remove_prefix(1);
-    }
-    std::optional<unsigned __int128> mag;
-    if (base0 && s.size() >= 2 && s[0] == '0'
-        && (s[1] == 'x' || s[1] == 'X' || s[1] == 'o' || s[1] == 'O' || s[1] == 'b' || s[1] == 'B')) {
-        const char p = static_cast<char>(s[1] | 0x20);
-        mag = digits(s.substr(2), p == 'x' ? 16 : p == 'o' ? 8 : 2, true);
-    } else {
-        mag = digits(s, 10, false);
-        // base 0: a decimal literal may not start with 0 unless it is all
-        // zeros ("0", "00", "0_0")
-        if (mag && base0 && !s.empty() && s[0] == '0' && *mag != 0)
-            return std::nullopt;
-    }
-    if (!mag)
+    const auto lit = literal(s, base0);
+    if (!lit)
         return std::nullopt;
-    return neg ? -static_cast<__int128>(*mag) : static_cast<__int128>(*mag);
+    unsigned __int128 v = 0;
+    const unsigned __int128 limit = ~static_cast<unsigned __int128>(0) >> 1;
+    const unsigned base = static_cast<unsigned>(lit->base);
+    for (uint8_t d : lit->digits) {
+        if (v > (limit - d) / base)
+            return std::nullopt;            // too big for the port
+        v = v * base + d;
+    }
+    return lit->neg ? -static_cast<__int128>(v) : static_cast<__int128>(v);
 }
 
 } // namespace
@@ -96,6 +115,49 @@ std::optional<__int128> intBase0(std::string_view s)
 std::optional<__int128> intBase10(std::string_view s)
 {
     return signed_(s, false);
+}
+
+std::optional<BigInt> intBase0Big(std::string_view s)
+{
+    const auto lit = literal(s, true);
+    if (!lit)
+        return std::nullopt;
+    BigInt r;
+    r.neg = lit->neg;
+    const unsigned base = static_cast<unsigned>(lit->base);
+    for (uint8_t d : lit->digits) {
+        unsigned carry = d;                 // mag = mag * base + d
+        for (uint8_t& b : r.mag) {
+            const unsigned t = b * base + carry;
+            b = static_cast<uint8_t>(t & 0xFF);
+            carry = t >> 8;
+        }
+        while (carry) {
+            r.mag.push_back(static_cast<uint8_t>(carry & 0xFF));
+            carry >>= 8;
+        }
+    }
+    while (!r.mag.empty() && r.mag.back() == 0)
+        r.mag.pop_back();
+    if (r.mag.empty())
+        r.neg = false;                      // -0 == 0
+    return r;
+}
+
+std::vector<uint8_t> BigInt::toBytes(size_t n) const
+{
+    std::vector<uint8_t> out(n, 0);
+    for (size_t i = 0; i < n && i < mag.size(); ++i)
+        out[i] = mag[i];
+    if (neg) {                              // two's complement mod 2^(8n)
+        unsigned carry = 1;
+        for (uint8_t& b : out) {
+            const unsigned t = static_cast<uint8_t>(~b) + carry;
+            b = static_cast<uint8_t>(t & 0xFF);
+            carry = t >> 8;
+        }
+    }
+    return out;
 }
 
 std::string intBase0Error(std::string_view s)

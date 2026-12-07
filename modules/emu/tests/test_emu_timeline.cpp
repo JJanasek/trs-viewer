@@ -28,6 +28,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <fstream>
@@ -35,6 +36,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vector>
 
@@ -369,4 +371,186 @@ TEST(EmuInlineTable, MatchesPythonProfFull)
         EXPECT_EQ(t.addrs[k], static_cast<uint64_t>(ra[static_cast<int>(k)].toDouble())) << k;
         EXPECT_EQ(t.names[k], rn[static_cast<int>(k)].toString().toStdString()) << k;
     }
+}
+
+namespace {
+
+// An ELF32 LE with .text, a .symtab of `entries` entries `entsize` apart
+// (every name at string-table offset 1) and a .strtab of `strLen` 'A's with
+// no terminating NUL (scratchpad mk_hostile.py).
+std::vector<uint8_t> hostileSymtabElf(uint32_t entsize, uint32_t entries, uint32_t strLen)
+{
+    auto put32 = [](std::vector<uint8_t>& v, size_t o, uint32_t x) {
+        for (int i = 0; i < 4; ++i)
+            v[o + i] = static_cast<uint8_t>(x >> (8 * i));
+    };
+    auto put16 = [](std::vector<uint8_t>& v, size_t o, uint32_t x) {
+        v[o] = static_cast<uint8_t>(x);
+        v[o + 1] = static_cast<uint8_t>(x >> 8);
+    };
+    const std::string shstr = std::string("\0.text\0.symtab\0.strtab\0.shstrtab\0", 34);
+    std::vector<uint8_t> f(52);
+    const uint32_t offText = 52;
+    for (int i = 0; i < 8; ++i) {
+        f.push_back(0x70);
+        f.push_back(0x47);
+    }
+    const uint32_t offSym = static_cast<uint32_t>(f.size());
+    const uint32_t symSize = entsize * (entries - 1) + 16;
+    f.resize(f.size() + symSize);
+    for (uint32_t k = 0; k < entries; ++k)
+        put32(f, offSym + k * entsize, 1);
+    const uint32_t offStr = static_cast<uint32_t>(f.size());
+    f.push_back(0);
+    f.resize(f.size() + strLen, 'A');
+    const uint32_t offShs = static_cast<uint32_t>(f.size());
+    f.insert(f.end(), shstr.begin(), shstr.end());
+    while (f.size() % 4)
+        f.push_back(0);
+    const uint32_t shoff = static_cast<uint32_t>(f.size());
+    const uint32_t sh[5][10] = {
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {1, 1, 6, 0x08000000, offText, 16, 0, 0, 2, 0},
+        {7, 2, 0, 0, offSym, symSize, 3, 0, 4, entsize},
+        {15, 3, 0, 0, offStr, strLen + 1, 0, 0, 1, 0},
+        {23, 3, 0, 0, offShs, static_cast<uint32_t>(shstr.size()), 0, 0, 1, 0},
+    };
+    for (const auto& h : sh) {
+        const size_t o = f.size();
+        f.resize(o + 40);
+        for (int i = 0; i < 10; ++i)
+            put32(f, o + 4 * i, h[i]);
+    }
+    const uint8_t ident[16] = {0x7f, 'E', 'L', 'F', 1, 1, 1};
+    std::copy(ident, ident + 16, f.begin());
+    put16(f, 16, 2);
+    put16(f, 18, 40);
+    put32(f, 20, 1);
+    put32(f, 24, 0x08000001);
+    put32(f, 32, shoff);
+    put16(f, 40, 52);
+    put16(f, 46, 40);
+    put16(f, 48, 5);
+    put16(f, 50, 4);
+    return f;
+}
+
+} // namespace
+
+// A symbol table that would copy its string table once per entry: one
+// entry per byte (entsize 1) is no symbol table; 16-byte entries all naming
+// a 200 KB unterminated string are refused instead of copying 400 MB.
+TEST(EmuElfImage, HostileSymbolTables)
+{
+    ElfImage img;
+    std::string err;
+    ASSERT_TRUE(ElfImage::parse(hostileSymtabElf(1, 60000, 60000), "ent1.elf", img, err)) << err;
+    EXPECT_TRUE(img.rawSymbols().empty());
+    EXPECT_FALSE(ElfImage::parse(hostileSymtabElf(16, 2000, 200000), "ent16.elf", img, err));
+    EXPECT_NE(err.find("broken ELF"), std::string::npos) << err;
+    // a few long names are fine, each copied once and bounded by .strtab
+    ASSERT_TRUE(ElfImage::parse(hostileSymtabElf(16, 50, 1000), "ok.elf", img, err)) << err;
+    ASSERT_EQ(img.rawSymbols().size(), 50u);
+    EXPECT_EQ(img.rawSymbols().back().name, std::string(1000, 'A'));
+}
+
+// load() checks the magic before it reads the file, and refuses files over
+// kMaxFileBytes without reading them.
+TEST(EmuElfImage, LoadChecksTheHeaderFirst)
+{
+    const std::string dir = tempDir();
+    ElfImage img;
+    std::string err;
+    const std::string txt = dir + "/data.trs";
+    std::ofstream(txt) << std::string(1000, 'x');
+    EXPECT_FALSE(ElfImage::load(txt, img, err));
+    EXPECT_EQ(err, "Magic number does not match");
+    if (exists("/dev/zero")) {                  // never ends: only the header is read
+        EXPECT_FALSE(ElfImage::load("/dev/zero", img, err));
+        EXPECT_EQ(err, "Magic number does not match");
+    }
+    const std::string big = dir + "/big.elf";   // sparse: takes no space
+    {
+        std::ofstream o(big, std::ios::binary);
+        o.write("\x7f" "ELF\x01\x01\x01", 7);
+    }
+    ASSERT_EQ(::truncate(big.c_str(), static_cast<off_t>(ElfImage::kMaxFileBytes) + 1), 0);
+    EXPECT_FALSE(ElfImage::load(big, img, err));
+    EXPECT_NE(err.find("too large"), std::string::npos) << err;
+    ::unlink(txt.c_str());
+    ::unlink(big.c_str());
+    ::rmdir(dir.c_str());
+}
+
+// A DWARF 5 directory table whose entries read no bytes, 2^63 of them: the
+// line program is given up on instead of growing without end.
+TEST(EmuLineTable, ZeroByteEntriesStop)
+{
+    ElfImage img;
+    std::string err;
+    ASSERT_TRUE(ElfImage::load(TRS_EMU_TEST_DATA "/line5_zero_entries.elf", img, err)) << err;
+    EXPECT_TRUE(dwarfLines(img).empty());
+}
+
+// mk_dwarf_fixtures.py: DWARF 5 with strx/addrx/rnglistx (clang's default)
+// and the same compressed (-gz), against sca-sim-trace's inline_table().
+TEST(EmuInlineTable, Dwarf5IndexedFormsAndCompressed)
+{
+    const std::vector<uint64_t> addrs = {0x08000010, 0x08000040, 0x08000050, 0x08000060, 0x08000080, 0x08000090};
+    const std::vector<std::string> names = {"inl_a", "inl_b", "inl_a", "", "inl_b", ""};
+    for (const char* f : {"/dwarf5_indexed.elf", "/dwarf5_indexed_gz.elf"}) {
+        ElfImage img;
+        std::string err;
+        ASSERT_TRUE(ElfImage::load(std::string(TRS_EMU_TEST_DATA) + f, img, err)) << err;
+        const InlineTable t = inlineTable(img);
+        EXPECT_EQ(t.addrs, addrs) << f;
+        EXPECT_EQ(t.names, names) << f;
+    }
+}
+
+// --out through a symlink writes the link's target (the link stays);
+// --out /dev/stdout writes to the standard output as Python does.
+TEST(EmuTimelineWriter, OutSymlinkAndDevStdout)
+{
+    if (!exists(cyclebenchElf()))
+        GTEST_SKIP() << "cyclebench ELF not on this machine";
+    const std::string dir = tempDir();
+    const std::string real = dir + "/real.csv", link = dir + "/link.csv";
+    std::ofstream(real) << "old";
+    ASSERT_EQ(::symlink("real.csv", link.c_str()), 0);
+    Status st;
+    ASSERT_EQ(run({cyclebenchElf(), "bench_core", "--arg", "106", "--out", link}, st), 0) << st.message;
+    struct stat sb;
+    ASSERT_EQ(::lstat(link.c_str(), &sb), 0);
+    EXPECT_TRUE(S_ISLNK(sb.st_mode));
+    const std::string want = readFile(real);
+    EXPECT_EQ(want.rfind("# scasim-timeline 1\n", 0), 0u);
+
+    const std::string cap = dir + "/stdout.txt";
+    std::fflush(stdout);
+    const int saved = ::dup(1);
+    const int fd = ::open(cap.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    ::dup2(fd, 1);
+    ::close(fd);
+    const int rc = run({cyclebenchElf(), "bench_core", "--arg", "106", "--out", "/dev/stdout"}, st);
+    ::dup2(saved, 1);
+    ::close(saved);
+    ASSERT_EQ(rc, 0) << st.message;
+    EXPECT_EQ(body(readFile(cap)), body(want));
+    for (const std::string& p : {cap, link, real})
+        ::unlink(p.c_str());
+    EXPECT_EQ(::rmdir(dir.c_str()), 0);       // no temporary file left
+}
+
+// --max-rows -1 is not "no limit": Python's emulator stops at the first
+// recorded instruction.
+TEST(EmuTimelineCli, NegativeMaxRowsFails)
+{
+    if (!exists(cyclebenchElf()))
+        GTEST_SKIP() << "cyclebench ELF not on this machine";
+    Status st;
+    EXPECT_EQ(run({cyclebenchElf(), "bench_core", "--arg", "106", "--max-rows", "-1"}, st), 1);
+    EXPECT_EQ(st.pyType, "RuntimeError");
+    EXPECT_EQ(st.message.rfind("the recorded window passed -1 instructions;", 0), 0u) << st.message;
 }

@@ -22,6 +22,16 @@ namespace emu::py {
 // do not fit an __int128 (Python would accept those; the port reports them).
 std::optional<__int128> intBase0(std::string_view s);
 
+// int(s, 0) without a size limit: the same syntax as intBase0, the value as
+// a sign and a little-endian magnitude (no trailing zero bytes; zero is
+// {false, {}}). toBytes(n) is (v & ((1 << 8n) - 1)).to_bytes(n, "little").
+struct BigInt {
+    bool neg = false;
+    std::vector<uint8_t> mag;
+    std::vector<uint8_t> toBytes(size_t n) const;
+};
+std::optional<BigInt> intBase0Big(std::string_view s);
+
 // int(s) for base 10 (used for --buf counts, sizes): same whitespace, sign
 // and underscore rules, digits only.
 std::optional<__int128> intBase10(std::string_view s);

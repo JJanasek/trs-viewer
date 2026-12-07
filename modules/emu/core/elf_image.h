@@ -43,11 +43,18 @@ struct SizedFunction {
 
 class ElfImage {
 public:
-    static constexpr uint32_t SHT_SYMTAB = 2, SHT_NOBITS = 8, SHF_ALLOC = 2;
+    static constexpr uint32_t SHT_SYMTAB = 2, SHT_NOBITS = 8, SHF_ALLOC = 2, SHF_COMPRESSED = 0x800;
+    static constexpr uint32_t ELFCOMPRESS_ZLIB = 1;
+    // the largest file load() reads (a firmware ELF with debug info is a
+    // few MiB; a data file picked by mistake is refused, not read)
+    static constexpr size_t kMaxFileBytes = size_t(512) << 20;
     static constexpr int STT_FUNC = 2, STB_GLOBAL = 1;
 
     // Parse an ELF32 (LE or BE) file. false with err set on failure; "no
-    // loadable sections in PATH" as Python says when nothing loads.
+    // loadable sections in PATH" as Python says when nothing loads. The
+    // magic is checked before the rest is read; files over kMaxFileBytes
+    // and tables that would copy far more than the file holds (a broken or
+    // hostile ELF) are refused.
     static bool load(const std::string& path, ElfImage& out, std::string& err);
     // Parse from memory (path is only used in messages).
     static bool parse(std::vector<uint8_t> bytes, const std::string& path, ElfImage& out,
@@ -62,7 +69,8 @@ public:
     const std::vector<uint8_t>& bytes() const { return bytes_; }
     const std::vector<ElfSection>& sections() const { return sections_; }
     const ElfSection* section(const std::string& name) const;
-    // the section's file bytes (empty for NOBITS or out of range)
+    // the section's bytes (empty for NOBITS or out of range); an
+    // SHF_COMPRESSED (zlib) section inflated, as pyelftools reads it
     std::vector<uint8_t> sectionData(const ElfSection& s) const;
     const std::vector<Segment>& segments() const { return segments_; }
     // every SHT_SYMTAB entry, in file order (index 0 and nameless ones too)

@@ -12,6 +12,12 @@
 
 #include <capstone/capstone.h>
 
+// module.cmake refuses other versions at configure time; this catches a
+// header swapped in the venv after configuring.
+#if CS_API_MAJOR != 5 || CS_API_MINOR != 0
+#error "modules/emu needs the capstone 5.0 headers"
+#endif
+
 #include <string>
 
 namespace emu {

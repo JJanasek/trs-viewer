@@ -107,6 +107,33 @@ if(_emu_missing)
     endif()
 endif()
 
+# Capstone must be 5.0 (core/ is written against its cs_arm and register
+# enums; capstone_rt.cpp refuses anything else at run time). Checked here, on
+# the header and on the library, so a venv upgraded to capstone 6 makes AUTO
+# fall back to Python instead of failing to compile, or linking the GPLv2
+# unicorn into a binary whose native path could never run.
+include(${_emu_dir}/cmake/capstone_version.cmake)
+trs_capstone_header_version("${TRS_CAPSTONE_INCLUDE_DIR}/capstone/capstone.h" _emu_cs_hver)
+if(NOT _emu_cs_hver STREQUAL "5.0")
+    if(_emu_cs_hver STREQUAL "")
+        set(_emu_cs_hver "unknown")
+    endif()
+    _trs_emu_not_found("${TRS_CAPSTONE_INCLUDE_DIR}/capstone/capstone.h is capstone ${_emu_cs_hver}, need 5.0")
+endif()
+try_run(_emu_cs_run _emu_cs_compile
+        SOURCES ${_emu_dir}/cmake/cs_version_check.cpp
+        LINK_LIBRARIES ${CMAKE_DL_LIBS}
+        COMPILE_OUTPUT_VARIABLE _emu_cs_cout
+        RUN_OUTPUT_VARIABLE _emu_cs_rout
+        ARGS "${TRS_CAPSTONE_RUNTIME}")
+string(STRIP "${_emu_cs_rout}" _emu_cs_rout)
+if(NOT _emu_cs_compile)
+    _trs_emu_not_found("the capstone version check does not build: ${_emu_cs_cout}")
+endif()
+if(NOT _emu_cs_run EQUAL 0)
+    _trs_emu_not_found("${TRS_CAPSTONE_RUNTIME} is capstone '${_emu_cs_rout}' (exit ${_emu_cs_run}), need 5.0")
+endif()
+
 # libunicorn.a holds QEMU plus a private copy of glib (g_hash_table_new,
 # g_free, ...) and a crc32. Linked as is into an executable that exports its
 # symbols (-rdynamic) and loads the real glib through Qt, those would
@@ -184,6 +211,11 @@ file(COPY_FILE ${TRS_CAPSTONE_RUNTIME} ${_emu_lib_dir}/trs-capstone.so ONLY_IF_D
 file(SHA256 ${_emu_lib_dir}/trs-capstone.so TRS_CAPSTONE_SHA256)
 
 include(GNUInstallDirs)
+# Where the installed binaries find trs-capstone.so, relative to their own
+# directory: CMAKE_INSTALL_LIBDIR may be absolute (e.g. /usr/lib64), so take
+# the path from bindir to libdir rather than assuming <bindir>/../<libdir>.
+file(RELATIVE_PATH _emu_cs_install_rel "${CMAKE_INSTALL_FULL_BINDIR}"
+     "${CMAKE_INSTALL_FULL_LIBDIR}/trs-viewer/trs-capstone.so")
 add_library(trs-unicorn STATIC IMPORTED GLOBAL)
 set_target_properties(trs-unicorn PROPERTIES
     IMPORTED_LOCATION ${_emu_ulib}
@@ -200,7 +232,7 @@ target_compile_definitions(trs-emu
     PUBLIC TRS_HAVE_NATIVE_EMU=1
     PRIVATE TRS_CAPSTONE_SHA256="${TRS_CAPSTONE_SHA256}"
             TRS_CAPSTONE_BUILD_PATH="${_emu_lib_dir}/trs-capstone.so"
-            TRS_CAPSTONE_INSTALL_REL="${CMAKE_INSTALL_LIBDIR}/trs-viewer/trs-capstone.so")
+            TRS_CAPSTONE_INSTALL_REL="${_emu_cs_install_rel}")
 target_compile_options(trs-emu PRIVATE -g -Wall -Wextra -Wno-unused-parameter)
 
 # Cycle-model conformance bench (the port of gen_cyclebench_ref.py)
@@ -218,8 +250,18 @@ target_link_libraries(trs-modules-gui PRIVATE trs-emu)
 
 install(FILES ${_emu_lib_dir}/trs-capstone.so
               ${_emu_dir}/third_party/capstone-LICENSE.TXT
+              ${_emu_dir}/third_party/unicorn-2.1.4/COPYING
+              ${_emu_dir}/third_party/unicorn-2.1.4/COPYING.LGPL2
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/trs-viewer)
 
 set(TRS_EMU_FOUND TRUE)
+if(_emu_mode STREQUAL "AUTO")
+    message(WARNING "Native emulator: TRS_NATIVE_EMU=AUTO found unicorn and turned the "
+                    "native emulator on. unicorn is GPLv2, so the trs-viewer binary built "
+                    "here is covered by the GPLv2 (licence: "
+                    "modules/emu/third_party/unicorn-2.1.4/COPYING). Configure with "
+                    "-DTRS_NATIVE_EMU=ON to accept this without the warning, or "
+                    "-DTRS_NATIVE_EMU=OFF to build without it.")
+endif()
 message(STATUS "Native emulator: unicorn ${_emu_rout} (${TRS_UNICORN_LIBRARY}), "
-               "capstone ${TRS_CAPSTONE_RUNTIME} (sha256 ${TRS_CAPSTONE_SHA256})")
+               "capstone ${_emu_cs_rout} ${TRS_CAPSTONE_RUNTIME} (sha256 ${TRS_CAPSTONE_SHA256})")

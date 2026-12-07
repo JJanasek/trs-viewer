@@ -8,6 +8,7 @@
 //    without it those two tests skip. The ELF-based tests skip when the ELFs
 //    are not on this machine.
 #include "instr_timeline.h"
+#include "timeline_cli.h"
 #include "timeline_native_gui.h"
 
 #include <QCryptographicHash>
@@ -69,6 +70,53 @@ TEST(TimelineNative, ArgsAndCacheNames) {
     EXPECT_EQ(nat, "/c/x_fn_" + QString::fromLatin1(QCryptographicHash::hash(what + "|native",
                                                                              QCryptographicHash::Sha1)
                                                          .toHex().left(8)) + ".timeline.csv");
+}
+
+// The dialog loads the file it named (--out <cache>): Arguments that write
+// elsewhere, another kind of file or none are refused before the run.
+TEST(TimelineNative, UserArgsProblem) {
+    for (const char* ok : {"", "--buf 32 --set \"a=1:1\"", "--capture /d --trace 2", "--values --inline",
+                           "--c /d",            // --capture to Python, ambiguous natively: a usage error
+                           "--h x", "--l",      // ambiguous (--host-dir, --legacy-window)
+                           "--arg -1", "--set x -- --out"})
+        EXPECT_TRUE(timelineUserArgsProblem(ok).isEmpty()) << ok;
+    for (const char* bad : {"--out x.csv", "--out=x.csv", "-o x.csv", "-ox.csv", "--o x", "--ou=x",
+                            "--cycles-only", "--cy", "--list-functions", "--li", "--features", "--f",
+                            "-h", "--help", "--he", "--buf 32 --out \"a b.csv\""})
+        EXPECT_FALSE(timelineUserArgsProblem(bad).isEmpty()) << bad;
+    // what the native parser takes for --out is refused (it would have won over the cache's)
+    emu::TimelineRequest req;
+    std::string err;
+    ASSERT_EQ(emu::parseTimelineArgs({"e.elf", "f", "--out", "c.csv", "--o", "u.csv"}, req, err), 0) << err;
+    EXPECT_EQ(req.out.value_or(""), "u.csv");
+}
+
+// Fill in from a capture: --capture whenever the emulator that will run it replays.
+TEST(TimelineNative, CaptureReplayWanted) {
+    // Auto: native runs what it accepts, Python only what native refuses
+    EXPECT_TRUE(captureReplayWanted("Auto", false, true));    // no sca-sim-trace (or no replay.py)
+    EXPECT_TRUE(captureReplayWanted("Auto", true, false));
+    EXPECT_FALSE(captureReplayWanted("Auto", false, false));  // native refuses, Python can't replay
+    EXPECT_TRUE(captureReplayWanted("Native", false, false));
+    EXPECT_FALSE(captureReplayWanted("Python", false, true));
+    EXPECT_TRUE(captureReplayWanted("Python", true, false));
+    EXPECT_FALSE(captureReplayWanted("", false, true));       // no native emulator built in
+}
+
+// What Fill in asks in Auto on a real capture: its --capture arguments run natively.
+TEST(TimelineNative, AutoFillInReplaysARealCapture) {
+    const QString cap = home() + "/sca/pico_capture/out/stock_ladder64_15k";
+    if (!QFileInfo::exists(cap + "/meta.json") || !QFileInfo::exists(profFullElf()))
+        GTEST_SKIP() << "capture or ELF not on this machine";
+    CaptureSetup c;
+    QString err, why;
+    ASSERT_TRUE(readCaptureSetup(cap, c, err, true)) << err.toStdString();
+    ASSERT_TRUE(c.args.startsWith("--capture ")) << c.args.toStdString();
+    EXPECT_TRUE(nativeTimelineSupports(timelineRunArgs(profFullElf(), c.function, "-", c.window, "auto", c.args,
+                                                       false),
+                                       why))
+        << why.toStdString();
+    EXPECT_TRUE(captureReplayWanted("Auto", false, true));
 }
 
 TEST(TimelineNative, Supports) {

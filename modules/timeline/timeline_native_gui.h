@@ -17,6 +17,22 @@
 QStringList timelineRunArgs(const QString& elf, const QString& fn, const QString& out, const QString& window,
                             const QString& target, const QString& userArgs, bool values);
 
+// Why the user's Arguments can't be run by the dialog, or empty. The dialog
+// names the output itself (--out <cache>) and loads that file afterwards, so
+// an option that writes elsewhere (--out/-o), writes another kind of file
+// (--cycles-only) or writes none (--list-functions, --features, -h/--help)
+// would have it load a stale or unreadable file. Abbreviations count, as
+// argparse (and the native parser) take them.
+QString timelineUserArgsProblem(const QString& userArgs);
+
+// Whether 'Fill in' should make the capture's Arguments replay it (--capture)
+// rather than set its key and point by hand. emulatorMode is the dialog's
+// Emulator choice ("Auto", "Native", "Python"; empty when there is no native
+// emulator); pythonReplays: sca-sim-trace has src/scasim/replay.py;
+// nativeAcceptsReplay: the native emulator takes this capture's --capture run.
+// In Auto a run the native emulator accepts never falls back to Python.
+bool captureReplayWanted(const QString& emulatorMode, bool pythonReplays, bool nativeAcceptsReplay);
+
 // <dir>/<elf base>_<fn>_<sha1(args|window|target[|native])[:8]>.timeline.csv:
 // named for what it emulates, so other arguments keep their own file, and a
 // native run never takes the place of a Python one (they can be compared).

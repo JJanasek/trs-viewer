@@ -86,7 +86,9 @@ Status parseSets(const std::vector<std::string>& specs, std::vector<SetWrite>& o
                 return Status::error("invalid literal for int() with base 10: " + py::repr(size), "ValueError");
             n = *v;
         }
-        const auto v = py::intBase0(value);
+        // int(value, 0) is arbitrary precision: a 32-byte scalar or a
+        // 16-byte key with the top bit set must parse
+        const auto v = py::intBase0Big(value);
         if (!v)
             return Status::error(py::intBase0Error(value), "ValueError");
         if (n < 0)
@@ -94,14 +96,7 @@ Status parseSets(const std::vector<std::string>& specs, std::vector<SetWrite>& o
         if (n > 4096)
             return Status::error("--set " + py::repr(spec) + ": SIZE too large", "OverflowError");
         // (v & ((1 << 8n) - 1)).to_bytes(n, "little"): two's complement bytes
-        std::vector<uint8_t> data(static_cast<size_t>(n));
-        for (size_t i = 0; i < data.size(); ++i) {
-            if (i < 16)
-                data[i] = static_cast<uint8_t>(static_cast<unsigned __int128>(*v >> (8 * i)) & 0xFF);
-            else
-                data[i] = *v < 0 ? 0xFF : 0x00;
-        }
-        out.push_back({strip(name), std::move(data)});
+        out.push_back({strip(name), v->toBytes(static_cast<size_t>(n))});
     }
     return Status::ok();
 }
@@ -111,10 +106,19 @@ Status applySets(Emulator& emu, const std::vector<SetWrite>& writes)
     for (const SetWrite& w : writes) {
         uint32_t addr;
         if (w.name.rfind("0x", 0) == 0) {
-            const auto v = py::intBase0(w.name);
+            const auto v = py::intBase0Big(w.name);
             if (!v)
                 return Status::error("invalid literal for int() with base 16: " + py::repr(w.name), "ValueError");
-            addr = static_cast<uint32_t>(*v);
+            // uc.mem_write takes the address as a ctypes u64, which keeps the
+            // low 64 bits; past 4 GiB nothing is mapped on these targets, so
+            // unicorn reports an unmapped write instead of wrapping into SRAM
+            uint64_t a64 = 0;
+            for (size_t i = 0; i < 8 && i < v->mag.size(); ++i)
+                a64 |= static_cast<uint64_t>(v->mag[i]) << (8 * i);
+            if (a64 > 0xFFFFFFFFull && !w.data.empty())     // size 0 is a no-op
+                return Status::error("Invalid memory write (UC_ERR_WRITE_UNMAPPED)",
+                                     "unicorn.unicorn_py3.unicorn.UcError");
+            addr = static_cast<uint32_t>(a64);
         } else {
             const auto a = emu.image().resolve(w.name);
             if (!a)

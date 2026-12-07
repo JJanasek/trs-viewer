@@ -1396,14 +1396,27 @@ void TimelineDialog::fillFromCapture() {
     switchCapture(expandHome(le_capture_->text()));
     CaptureSetup c;
     QString err;
-    // An sca-sim-trace that can replay a captured trace gets --capture: the exact key, seed and point.
-    bool replay = QFileInfo::exists(QDir(scasimDir()).filePath("src/scasim/replay.py"));
+    // An emulator that can replay a captured trace gets --capture: the exact key, seed and point.
+    const QString capture = expandHome(le_capture_->text());
+    const bool py_replay = QFileInfo::exists(QDir(scasimDir()).filePath("src/scasim/replay.py"));
+    QString mode;            // no native emulator: what sca-sim-trace can do decides
+    bool native_ok = false;  // the built-in emulator replays this capture (targets/sca25519)
 #ifdef TRS_HAVE_NATIVE_EMU
-    // the built-in emulator replays captures itself (targets/sca25519)
-    // (only when Native is chosen: Auto may fall back to a Python without replay.py)
-    if (cb_emulator_ && cb_emulator_->isEnabled() && cb_emulator_->currentText() == "Native") replay = true;
+    if (cb_emulator_ && cb_emulator_->isEnabled()) mode = cb_emulator_->currentText();
+    if (mode == "Auto" && !py_replay) {
+        // Auto runs natively whatever the native emulator accepts, so a Python
+        // without replay.py (or none at all) only matters when it doesn't.
+        CaptureSetup r;
+        QString e, why;
+        if (readCaptureSetup(capture, r, e, true))
+            native_ok = nativeTimelineSupports(timelineRunArgs(expandHome(le_elf_->text()), r.function, "-",
+                                                               r.window, cb_target_->currentText(), r.args,
+                                                               false),
+                                               why);
+    }
 #endif
-    if (!readCaptureSetup(expandHome(le_capture_->text()), c, err, replay)) {
+    const bool replay = captureReplayWanted(mode, py_replay, native_ok);
+    if (!readCaptureSetup(capture, c, err, replay)) {
         lbl_status_->setText(err);
         return;
     }
@@ -1633,6 +1646,10 @@ void TimelineDialog::emulate() {
         return;
     }
     if (emulating()) return;
+    if (const QString bad = timelineUserArgsProblem(le_args_->text()); !bad.isEmpty()) {
+        QMessageBox::information(this, "Instruction Timeline", bad);
+        return;
+    }
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/timelines";
     // Named for what it emulates too, so two captures (other iterations) keep their own file.
     auto outFor = [&](bool native) {

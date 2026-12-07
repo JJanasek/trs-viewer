@@ -20,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <sys/stat.h>
@@ -337,6 +338,61 @@ TEST(EmuCapturePlan, RealCaptures)
         EXPECT_EQ(planIdentity(p), "358957dac8806eedda9c3ae3b3ba92decc591f008ff21972326b4abcaf471fb3");
         ASSERT_EQ(p.labelsRow.size(), 3u);
         EXPECT_EQ(p.labelsRow[1].first, "lambda");   // from 'lam'
+    }
+}
+
+// A labels.npz array the native reader can't read (a dtype it doesn't parse,
+// or Fortran order) stops planCapture itself: the drop-in CLI plans without
+// asking captureNativeOk first. It used to read the empty payload (a crash) or
+// slice Fortran-order rows as C order.
+TEST(EmuCapturePlan, UnreadableLabelsAreRefused)
+{
+    auto base = [](Capture& c) {
+        c.add("point", "|u1", {2, 32}, std::vector<uint8_t>(64, 1));
+    };
+    const std::string meta = R"({"region": "ladder", "key_mode": "none", "point_mode": "fixed"})";
+    ReplayPlan p;
+    std::string why;
+    {   // big-endian ok: np.load reads it, the native reader doesn't
+        Capture c;
+        base(c);
+        c.add("ok", ">i8", {2}, std::vector<int64_t>{0, 0});
+        const std::string dir = c.write(meta);
+        const Status st = planCapture(req(dir, 0), p);
+        EXPECT_EQ(st.pyType, "NotImplementedError");
+        EXPECT_NE(st.message.find("labels.npz's ok has a dtype"), std::string::npos) << st.message;
+        EXPECT_NE(st.message.find(">i8"), std::string::npos) << st.message;
+        EXPECT_FALSE(captureNativeOk(req(dir, 0), why));
+    }
+    {   // a big-endian seed, read on the per-trace path
+        Capture c;
+        base(c);
+        c.add("seed", ">i8", {2}, std::vector<int64_t>{0, 0});
+        const Status st = planCapture(req(c.write(meta), 0), p);
+        EXPECT_EQ(st.pyType, "NotImplementedError");
+        EXPECT_NE(st.message.find("labels.npz's seed"), std::string::npos) << st.message;
+    }
+    {   // a Fortran-order 2-D label: rowBytes would slice it as C order
+        Capture c;
+        base(c);
+        c.add("r_prep", "|u1", {2, 32}, std::vector<uint8_t>(64, 3));
+        std::vector<uint8_t>& npy = c.entries.back().second;
+        const std::string from = "'fortran_order': False", to = "'fortran_order': True ";
+        auto at = std::search(npy.begin(), npy.end(), from.begin(), from.end());
+        ASSERT_NE(at, npy.end());
+        std::copy(to.begin(), to.end(), at);
+        const std::string dir = c.write(meta);
+        const Status st = planCapture(req(dir, 0), p);
+        EXPECT_EQ(st.pyType, "NotImplementedError");
+        EXPECT_NE(st.message.find("labels.npz's r_prep is a Fortran-order array"), std::string::npos) << st.message;
+        EXPECT_FALSE(captureNativeOk(req(dir, 0), why));
+    }
+    {   // the same folders with readable arrays plan
+        Capture c;
+        base(c);
+        c.add("ok", "<i8", {2}, std::vector<int64_t>{1, 1});
+        c.add("r_prep", "|u1", {2, 32}, std::vector<uint8_t>(64, 3));
+        ASSERT_TRUE(planCapture(req(c.write(meta), 0), p));
     }
 }
 

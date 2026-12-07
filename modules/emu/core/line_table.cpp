@@ -113,6 +113,7 @@ void lineProgram(const std::vector<uint8_t>& sec, bool big, uint64_t off, const 
             files.push_back(fe);
         }
     } else {
+        constexpr uint64_t kMaxEntries = 1u << 16;
         auto table = [&](auto&& take) {
             const unsigned nfmt = c.u8();
             std::vector<dwarf::AttrSpec> fmt;
@@ -123,7 +124,16 @@ void lineProgram(const std::vector<uint8_t>& sec, bool big, uint64_t off, const 
                 fmt.push_back(s);
             }
             const uint64_t count = c.uleb();
+            const size_t before = c.pos;
             for (uint64_t k = 0; k < count && c.ok; ++k) {
+                // An entry whose format reads no bytes (no formats, or only
+                // flag_present / implicit_const) never runs the cursor out:
+                // a broken count would loop on. Real tables hold a few
+                // hundred entries.
+                if (k >= kMaxEntries && c.pos == before) {
+                    c.ok = false;
+                    return;
+                }
                 FileEntry fe;
                 for (const auto& s : fmt) {
                     dwarf::AttrValue v;

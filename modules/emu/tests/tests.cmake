@@ -17,3 +17,10 @@ target_include_directories(test_emu_gui PRIVATE ${CMAKE_SOURCE_DIR}/modules/time
 trs_link_modules(test_emu_gui)
 target_compile_definitions(test_emu_gui PRIVATE TRS_EMU_TEST_DATA="${CMAKE_CURRENT_LIST_DIR}/data")
 gtest_discover_tests(test_emu_gui)
+
+# The configure-time capstone version check (cmake/capstone_version.cmake)
+add_test(NAME test_emu_capstone_version
+         COMMAND ${CMAKE_COMMAND} -DEMU_DIR=${CMAKE_CURRENT_LIST_DIR}/..
+                 -DWORK=${CMAKE_CURRENT_BINARY_DIR}/emu_capstone_version
+                 -DREAL_HEADER=${TRS_CAPSTONE_INCLUDE_DIR}/capstone/capstone.h
+                 -P ${CMAKE_CURRENT_LIST_DIR}/capstone_version_test.cmake)

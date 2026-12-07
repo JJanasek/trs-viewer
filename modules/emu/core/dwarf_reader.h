@@ -85,6 +85,7 @@ struct AttrValue {
     uint64_t u = 0;
     std::string s;
     bool isString = false;
+    bool bad = false;            // an indexed form (strx, addrx, rnglistx) that did not resolve
     std::vector<uint8_t> block;
 };
 

@@ -576,6 +576,32 @@ struct HostKeys {
 
 // ---- captureNativeOk -------------------------------------------------------
 
+namespace {
+
+// Every labels.npz array the plan reads must have parsed (a dtype the native
+// reader knows, C order): an unparsed one has no payload, and a Fortran-order
+// one would be sliced as C order.
+bool labelsReadable(const Folder& f, std::string& whyNot)
+{
+    std::vector<std::string> used = {"point", "ok", "seed", "static_key", "lam"};
+    for (const auto& [n, o] : kLabelOffsets)
+        used.push_back(n);
+    for (const std::string& k : used) {
+        auto it = f.lab.find(k);
+        if (it != f.lab.end() && !it->second.usable) {
+            const NpyArray& a = it->second.a;
+            whyNot = "labels.npz's " + k
+                + (a.fortran_order && a.elem_size > 0
+                       ? std::string(" is a Fortran-order array, which the native replay doesn't read")
+                       : " has a dtype the native replay doesn't read (" + a.descr + ")");
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 bool captureNativeOk(const CaptureRequest& req, std::string& whyNot)
 {
     Folder f;
@@ -587,17 +613,8 @@ bool captureNativeOk(const CaptureRequest& req, std::string& whyNot)
             whyNot = std::string("meta.json's ") + k + " is a float";
             return false;
         }
-    std::vector<std::string> used = {"point", "ok", "seed", "static_key", "lam"};
-    for (const auto& [n, o] : kLabelOffsets)
-        used.push_back(n);
-    for (const std::string& k : used) {
-        auto it = f.lab.find(k);
-        if (it != f.lab.end() && !it->second.usable) {
-            whyNot = "labels.npz's " + k + " has a dtype the native replay doesn't read ("
-                + it->second.a.descr + ")";
-            return false;
-        }
-    }
+    if (!labelsReadable(f, whyNot))
+        return false;
     if (has(f, "point") && f.lab.at("point").a.descr.find("u1") == std::string::npos) {
         whyNot = "labels.npz's point is not uint8";
         return false;
@@ -657,6 +674,9 @@ Status planCapture(const CaptureRequest& req, ReplayPlan& plan)
     const LabelArray& pa = f.lab.at("point");
     if (!pa.usable || pa.a.descr.find("u1") == std::string::npos || pa.a.shape.size() != 2)
         return notNative("labels.npz's point is not a 2-D uint8 array");
+    // captureNativeOk's check, which only the GUI asks before planning
+    if (std::string why; !labelsReadable(f, why))
+        return notNative(why);
     const int64_t np = pa.rows();
     std::vector<Bytes> points(static_cast<size_t>(np));
     for (int64_t j = 0; j < np; ++j)

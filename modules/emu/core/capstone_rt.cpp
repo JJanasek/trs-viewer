@@ -27,7 +27,7 @@
 #define TRS_CAPSTONE_BUILD_PATH ""
 #endif
 #ifndef TRS_CAPSTONE_INSTALL_REL
-#define TRS_CAPSTONE_INSTALL_REL "lib/trs-viewer/trs-capstone.so"
+#define TRS_CAPSTONE_INSTALL_REL "../lib/trs-viewer/trs-capstone.so"
 #endif
 
 namespace emu {
@@ -79,7 +79,7 @@ void load()
     if (!dir.empty()) {
         cands.push_back(dir + "/lib/trs-capstone.so");          // build tree: <build>/<exe>
         cands.push_back(dir + "/../lib/trs-capstone.so");       // build tree: <build>/tests/<exe>
-        cands.push_back(dir + "/../" TRS_CAPSTONE_INSTALL_REL); // installed
+        cands.push_back(dir + "/" TRS_CAPSTONE_INSTALL_REL); // installed: bindir -> libdir
     }
     if (*TRS_CAPSTONE_BUILD_PATH)
         cands.push_back(TRS_CAPSTONE_BUILD_PATH);

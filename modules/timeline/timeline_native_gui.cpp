@@ -30,6 +30,42 @@ QStringList timelineRunArgs(const QString& elf, const QString& fn, const QString
     return args;
 }
 
+QString timelineUserArgsProblem(const QString& userArgs) {
+    // Every long option either parser knows (the native one adds --cycles-only):
+    // a prefix of a reserved one that is a prefix of no other option is it.
+    static const QStringList reserved{"--out", "--cycles-only", "--list-functions", "--features", "--help"};
+    static const QStringList others{"--arg",      "--buf",     "--target",  "--window",     "--set",
+                                    "--legacy-window", "--refill", "--max-rows", "--mark", "--capture",
+                                    "--trace",    "--host-dir", "--no-key",  "--max-replay", "--dep-bits",
+                                    "--inline",   "--values"};
+    const QString why = "%1 can't be given in Arguments: the dialog writes the timeline to its own file "
+                        "and loads that.";
+    for (const QString& t : QProcess::splitCommand(userArgs)) {
+        if (t == "--") break;   // the rest are positionals
+        if (t.startsWith("--")) {
+            const QString name = t.section('=', 0, 0);
+            if (name.size() < 3) continue;
+            const auto prefixOf = [&](const QStringList& l) {
+                for (const QString& o : l)
+                    if (o.startsWith(name)) return o;
+                return QString();
+            };
+            const QString r = prefixOf(reserved);
+            if (r.isEmpty()) continue;
+            if (reserved.contains(name) || prefixOf(others).isEmpty()) return why.arg(r);
+        } else if (t.size() > 1 && t[0] == '-' && (t[1] == 'o' || t[1] == 'h')) {
+            return why.arg(t[1] == 'o' ? "-o/--out" : "-h/--help");
+        }
+    }
+    return {};
+}
+
+bool captureReplayWanted(const QString& emulatorMode, bool pythonReplays, bool nativeAcceptsReplay) {
+    if (emulatorMode == "Native") return true;
+    if (emulatorMode == "Auto") return pythonReplays || nativeAcceptsReplay;
+    return pythonReplays;   // Python, or no native emulator
+}
+
 QString timelineCacheFile(const QString& dir, const QString& elf, const QString& fn, const QString& userArgs,
                           const QString& window, const QString& target, bool native) {
     QByteArray what = (userArgs.simplified() + '|' + window + '|' + target).toUtf8();
@@ -146,13 +182,28 @@ NativeTimelineResult runNativeTimeline(const QStringList& args, const std::atomi
 }
 
 bool nativeListFunctions(const QString& elf, QStringList& names, QString& err) {
-    emu::ElfImage img;
-    std::string e;
-    if (!emu::ElfImage::load(elf.toStdString(), img, e)) {
-        err = QString::fromStdString(e);
+    // On the GUI thread: a FIFO or device would block or never end, so
+    // regular files only (ElfImage::load checks the magic and the size).
+    if (!QFileInfo(elf).isFile()) {
+        err = elf + ": not a regular file";
         return false;
     }
-    const std::string j = emu::listFunctionsJson(img);
+    emu::ElfImage img;
+    std::string j;
+    try {
+        std::string e;
+        if (!emu::ElfImage::load(elf.toStdString(), img, e)) {
+            err = QString::fromStdString(e);
+            return false;
+        }
+        j = emu::listFunctionsJson(img);
+    } catch (const std::bad_alloc&) {
+        err = "not enough memory to read " + elf;
+        return false;
+    } catch (const std::exception& ex) {
+        err = QString::fromUtf8(ex.what());
+        return false;
+    }
     const QJsonArray fns = QJsonDocument::fromJson(QByteArray::fromStdString(j)).array();
     names.clear();
     for (const auto& f : fns) {

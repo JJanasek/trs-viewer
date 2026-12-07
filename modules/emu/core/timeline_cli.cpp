@@ -23,6 +23,16 @@ const char* const kTimelineFeatures =
 
 namespace {
 
+// Python's emulator keeps a negative max_record (it is truthy) and stops at
+// the first recorded instruction, len(pc) >= -1: the run fails, it is not
+// unlimited.
+Status negativeMaxRows(long long n)
+{
+    return Status::error("the recorded window passed " + std::to_string(n)
+                         + " instructions; narrow the window (fewer iterations, a gate) or raise the limit "
+                           "(--max-rows, 0 = none)");
+}
+
 const char* kProg = "python -m scasim.timeline";
 
 enum class Kind { Flag, Value, Int, Choice };
@@ -357,6 +367,8 @@ int runCapture(const TimelineRequest& a, const RunContext& ctx, std::string& sum
     opt.window = whole ? "call" : "trigger";
     opt.gate = !whole;
     opt.maxRecord = a.maxRows > 0 ? static_cast<uint64_t>(a.maxRows) : 0;
+    if (a.maxRows < 0)
+        return error(negativeMaxRows(a.maxRows));
     const CaptureReplay& pl = *plan;
     opt.setup = [&](Emulator& e) {
         if (Status s = pl.apply(e, ctx, true); !s)
@@ -595,6 +607,8 @@ int runTimeline(const TimelineRequest& a, const RunContext& ctx, std::string& su
     opt.gate = gate;
     opt.window = gate ? "trigger" : a.window;
     opt.maxRecord = a.maxRows > 0 ? static_cast<uint64_t>(a.maxRows) : 0;
+    if (a.maxRows < 0)
+        return error(negativeMaxRows(a.maxRows));
     if (!sets.empty())
         opt.setup = [&](Emulator& e) { return applySets(e, sets); };
 

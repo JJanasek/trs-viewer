@@ -13,14 +13,20 @@ of the same version; `module.cmake` checks the version with `try_run`.
 
 unicorn is licensed under the GPLv2 (nine of these headers say LGPLv2,
 s390x.h and tricore.h carry no notice; the library is GPLv2; unicorn's COPYING
-and COPYING.LGPL2 are not in the venv wheel and are not vendored yet). trs-viewer itself is MIT, but a binary built with the
+and COPYING.LGPL2 are not in the venv wheel, so they are vendored here from
+upstream tag 2.1.4 and installed next to trs-capstone.so). trs-viewer itself is MIT, but a binary built with the
 native emulator (`TRS_NATIVE_EMU` AUTO when found, or ON) links unicorn and
 is therefore covered by the GPLv2. Configure with `-DTRS_NATIVE_EMU=OFF` to
 build without it; the timeline then runs sca-sim-trace through Python.
 
 ## sha256
 
+Headers (include/unicorn/) and licence files
+(https://raw.githubusercontent.com/unicorn-engine/unicorn/2.1.4/COPYING, .../COPYING.LGPL2):
+
 ```
+6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100  COPYING
+b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c  COPYING.LGPL2
 7fc1a00cfe6234ea8859026e4e27cb625e4cecedbc95a06bec9c694137831981  arm64.h
 de68a0b8f91035baa32cf76fdbd677a16dac433e93c75b084ecd0eeef67be7de  arm.h
 1511ee296557a3de03f71e25b1378761dc7213bfb2f5b2df7aa2d3ef8722b449  m68k.h
