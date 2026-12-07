@@ -705,6 +705,29 @@ bool instructionTrackHasIterations(const InstructionTrack& t) {
     return !t.iteration.empty() && t.iteration.size() == t.instructions.size();
 }
 
+bool iterationSampleSpan(const InstructionTrack& t, int k0, int k1, double& s0, double& s1) {
+    if (!instructionTrackHasIterations(t) || k1 < k0) return false;
+    bool any = false;
+    for (size_t i = 0; i < t.instructions.size(); i++) {
+        const int k = t.iteration[i];
+        if (k < k0 || k > k1) continue;
+        const auto& sp = t.instructions[i];
+        if (!any) { s0 = sp.start; s1 = sp.end; any = true; }
+        else { s0 = std::min(s0, sp.start); s1 = std::max(s1, sp.end); }
+    }
+    if (!any) return false;
+    s0 += t.value_lag;
+    s1 += t.value_lag;
+    return true;
+}
+
+int iterationCount(const InstructionTrack& t) {
+    if (!instructionTrackHasIterations(t)) return 0;
+    int hi = -1;
+    for (int16_t k : t.iteration) hi = std::max(hi, static_cast<int>(k));
+    return hi + 1;
+}
+
 QColor instructionDepColour(uint8_t dep) {
     // Blue for a value, magenta for an address, orange for control flow: apart
     // from each other and from the heat ramp's amber and red on most spans.

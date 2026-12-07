@@ -18,6 +18,10 @@ reading the traces again.
   sample trace with many variables is large (the memory needed is asked
   before running; it is worked out from the tab's header, and for a file read
   whole, such as an .npz, it includes the second copy the computation opens).
+  **Timeline iterations from … to … → Use** (shown when the plot has an
+  [instruction timeline](instruction-timeline.md) with *Iterations of* set)
+  takes the samples of those iterations instead, with the timeline's value
+  lag, so only, say, one ladder step is scored rather than the whole trace.
 - **Targets**, as trs-cli takes them, separated by spaces: `r_prep:bits`
   (every bit of the label), `r_prep[7]:bits` (one byte's bits), `r_prep[7]:bits[5]` (bit 5 of byte 7,
   i.e. `r_prep.b61`; `bits[0:4]` for bits 0–3; the **Add** row's bits box),
@@ -112,6 +116,18 @@ variable; this list joins the two.
   hand) or that lacks one (from an older trs-cli) is refused with the
   array that is wrong or missing; save it again with
   `trs-cli ta poi --stats-out` or the panel's Save statistics.
+
+- **Load Result → trs-cli Template Model Weights (.npz)…** opens a model from
+  `trs-cli ta profile` (`--reduce samples|pca|lda`). PCA and LDA work on
+  covariances between samples, so they run after a POI method (`--pre-k`)
+  has picked a few hundred points, not on whole traces. A component is a
+  weighted sum of those points and has no single time; the tab puts it back
+  on the sample axis: per variable, each point's weight is the length of its
+  row of the projection, scaled to that variable's largest (1). The toolbar
+  picks a variable (its points are marked, largest first) or the largest
+  weight of any variable. With the model's window in raw samples (no
+  pipeline that moves samples), the instruction timeline on that tab names
+  the instructions each template draws on.
 
 The panel scores in the background; the table lists the first 500 points.
 Statistics of a variable with fewer than two classes of enough traces (a

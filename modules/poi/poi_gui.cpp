@@ -5,6 +5,7 @@
 // CLI's poi.npz and stats.npz.
 
 #include "poi_result.h"
+#include "model_weights.h"
 
 #include "align.h"
 #include "analysis_registry.h"
@@ -664,6 +665,56 @@ void runPoiAnalysis(Workspace& ws) {
         range.s_count->setValue(static_cast<int>(tab_plot->viewEnd() - tab_plot->viewStart()));
     });
 
+    // Or iterations of the instruction timeline on this plot (Analyze ›
+    // Instruction Timeline, with "Iterations of" set): score only those, not
+    // the whole trace.
+    const std::shared_ptr<const InstructionTrack> track = tab_plot ? tab_plot->instructionTrack() : nullptr;
+    const int n_iter = track ? iterationCount(*track) : 0;
+    if (n_iter > 0) {
+        auto* sp_it0 = new QSpinBox;
+        auto* sp_it1 = new QSpinBox;
+        for (QSpinBox* sb : {sp_it0, sp_it1}) sb->setRange(0, n_iter - 1);
+        sp_it1->setValue(0);
+        auto* lbl_it = new QLabel;
+        auto* btn_it = new QPushButton("Use");
+        auto describe = [=] {
+            const int k0 = sp_it0->value(), k1 = std::max(sp_it0->value(), sp_it1->value());
+            QString t;
+            if (static_cast<int>(track->iteration_bit.size()) > k1)
+                t = k0 == k1 ? QString("bit %1").arg(track->iteration_bit[static_cast<size_t>(k0)])
+                             : QString("bits %1–%2").arg(track->iteration_bit[static_cast<size_t>(k0)])
+                                                    .arg(track->iteration_bit[static_cast<size_t>(k1)]);
+            double s0 = 0, s1 = 0;
+            if (iterationSampleSpan(*track, k0, k1, s0, s1))
+                t += QString("%1%2 samples").arg(t.isEmpty() ? "" : ", ")
+                         .arg(static_cast<qint64>(std::ceil(s1) - std::floor(s0)));
+            lbl_it->setText(t);
+        };
+        QObject::connect(sp_it0, qOverload<int>(&QSpinBox::valueChanged), &cfg, describe);
+        QObject::connect(sp_it1, qOverload<int>(&QSpinBox::valueChanged), &cfg, describe);
+        describe();
+        auto* row_it = new QHBoxLayout;
+        row_it->addWidget(new QLabel("from"));
+        row_it->addWidget(sp_it0);
+        row_it->addWidget(new QLabel("to"));
+        row_it->addWidget(sp_it1);
+        row_it->addWidget(lbl_it, 1);
+        row_it->addWidget(btn_it);
+        btn_it->setEnabled(btn_view->isEnabled());
+        btn_it->setToolTip("The samples of these iterations of the timeline on the plot (with the timeline's "
+                           "value lag): only they are scored.");
+        fl->addRow("Timeline iterations:", row_it);
+        QObject::connect(btn_it, &QPushButton::clicked, &cfg, [=] {
+            double s0 = 0, s1 = 0;
+            const int k0 = sp_it0->value(), k1 = std::max(sp_it0->value(), sp_it1->value());
+            if (!iterationSampleSpan(*track, k0, k1, s0, s1)) return;
+            const int64_t off = tab_plot->axisRawOffset();
+            const auto a = static_cast<int64_t>(std::floor(s0)), b = static_cast<int64_t>(std::ceil(s1));
+            range.s_first->setValue(static_cast<int>(std::max<int64_t>(0, a + off)));
+            range.s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
+        });
+    }
+
     DialogMemory mem("poi");
     mem.bind(le_targets, "targets");
     mem.bind(cb_kind, "kind");
@@ -753,6 +804,87 @@ void openPoiFile(Workspace& ws) {
     showPoiResult(ws, r, QFileInfo(p).fileName(), file ? fileSampleInterval(file->header()) : 0.0);
 }
 
+// A trs-cli ta profile model as a result tab: each variable's |PCA/LDA weight|
+// per sample (model_weights.h), with its points as bands, so the instruction
+// timeline on the tab names the instructions a component draws on.
+void showModelWeights(Workspace& ws, std::shared_ptr<const ModelWeights> w, const QString& title, double dt) {
+    auto curve_of = [w](int v) {
+        return v < 0 ? maxOverVariables(*w) : w->weight[static_cast<size_t>(v)];
+    };
+    PlotWidget* pw = ws.addResultTab(curve_of(-1), title, themeTraceColor(1), "|weight|");
+    pw->setTraceFilled(0, true);
+    if (w->keeps_positions) pw->setAxisMeta(dt, w->first_sample);
+    pw->resetView();
+
+    auto* cb_var = new QComboBox;
+    cb_var->addItem("all variables (largest)");
+    int fitted = 0;
+    for (size_t v = 0; v < w->names.size(); v++) {
+        if (w->weight[v].empty()) continue;
+        fitted++;
+        cb_var->addItem(QString("%1  (%2 points → %3 dims)")
+                            .arg(QString::fromStdString(w->names[v]))
+                            .arg(w->points[v].size()).arg(w->dims[v]),
+                        static_cast<int>(v));
+    }
+    cb_var->setToolTip("The weights of one variable's template, or the largest of any variable at each sample. "
+                       "A weight is the length of the point's row of the projection, scaled to the variable's "
+                       "largest: how much the template draws on that sample.");
+    QPointer<PlotWidget> ppw(pw);
+    auto show = [w, ppw, cb_var, curve_of] {
+        if (!ppw) return;
+        const int v = cb_var->currentData().isValid() ? cb_var->currentData().toInt() : -1;
+        ppw->replaceMemTrace(0, std::make_shared<std::vector<float>>(curve_of(v)));
+        std::vector<PlotWidget::PatternBand> bands;
+        if (v >= 0) {
+            const auto& pts = w->points[static_cast<size_t>(v)];
+            for (size_t i = 0; i < pts.size() && i < static_cast<size_t>(kMaxBands); i++)
+                bands.push_back({pts[i], pts[i] + 1, QString("#%1").arg(i + 1), themeTraceColor(3), true});
+        }
+        ppw->setPatternBands(bands);
+        ppw->update();
+    };
+    QObject::connect(cb_var, qOverload<int>(&QComboBox::currentIndexChanged), pw, show);
+    auto* lbl = new QLabel(QString("%1 of %2 variables fitted%3%4")
+                               .arg(fitted).arg(w->names.size())
+                               .arg(w->reduce.empty() ? QString() : QString(", reduce %1").arg(QString::fromStdString(w->reduce)))
+                               .arg(w->keeps_positions ? QString()
+                                                       : QString(", window samples (the pipeline moved them: "
+                                                                 "no instruction timeline)")));
+    ws.setResultToolbar(resultBar({cb_var, lbl, nullptr, makeFigureExportButton(pw, ws.window())}));
+}
+
+void openModelWeights(Workspace& ws) {
+    QWidget* const win = ws.window();
+    const QString p = ws.pickOpenFile(win, "Open a trs-cli template model", recentDir("npy"),
+                                      "trs-cli ta profile model (*.npz);;All files (*)");
+    if (p.isEmpty()) return;
+    updateRecentDir("npy", p);
+    // Read whole, then decoded: about three times the file.
+    if (!confirmMemory(win, QFileInfo(p).size() * 3, "Opening " + QFileInfo(p).fileName())) return;
+    const auto file = ws.activeTraces().file;
+    const double dt = file ? fileSampleInterval(file->header()) : 0.0;
+    auto w = std::make_shared<ModelWeights>();
+    auto err = std::make_shared<std::string>();
+    Workspace* wsp = &ws;
+    const QString title = QFileInfo(p).fileName();
+    ws.submitJob("Template model — " + title,
+        [w, err, path = p.toStdString()](JobContext&) {
+            try {
+                ta::ModelFile m;
+                if (!ta::loadModel(path, m, *err)) return false;
+                return modelWeights(m, *w, *err);
+            } catch (const std::bad_alloc&) {
+                *err = "not enough memory to read the model";
+                return false;
+            }
+        },
+        [wsp, win, w, err, title, dt](bool ok) {
+            if (!ok) { jobFailed(ok, win, "Template model", *err); return; }
+            showModelWeights(*wsp, w, title, dt);
+        });
+}
+
 const RegisterAnalysis reg_poi([] {
     AnalysisInfo a;
     a.id        = "points_of_interest";
@@ -772,6 +904,18 @@ const RegisterAnalysis reg_poi_open([] {
     a.tooltip   = "A poi.npz or stats.npz written by trs-cli ta poi (or saved here), as a result tab with its points.";
     a.order     = 200;
     a.run       = openPoiFile;
+    return a;
+}());
+
+const RegisterAnalysis reg_model_weights([] {
+    AnalysisInfo a;
+    a.id        = "template_model_weights";
+    a.menu      = AnalysisInfo::Menu::LoadResult;
+    a.menu_text = "trs-cli Template Model Weights (.npz)…";
+    a.tooltip   = "A model from trs-cli ta profile: per variable, how much its template (PCA, LDA or plain "
+                  "samples) draws on each sample, on the sample axis where the instruction timeline works.";
+    a.order     = 210;
+    a.run       = openModelWeights;
     return a;
 }());
 

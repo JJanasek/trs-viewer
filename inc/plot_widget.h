@@ -186,6 +186,13 @@ QColor instructionDiffColour(uint8_t diff);
 // list of another size counts as none, as for dep).
 bool instructionTrackHasSites(const InstructionTrack& t);
 bool instructionTrackHasIterations(const InstructionTrack& t);
+// The plot samples whose values belong to iterations k0..k1 (inclusive): from
+// the first instruction's start to the last one's end, shifted by value_lag
+// (the curve shows an instruction's values that much later). False when the
+// track has no iterations or none of them ran.
+bool iterationSampleSpan(const InstructionTrack& t, int k0, int k1, double& s0, double& s1);
+// The number of iterations the track knows (the highest + 1; 0 for none).
+int iterationCount(const InstructionTrack& t);
 
 // ---------------------------------------------------------------------------
 // PlotWidget

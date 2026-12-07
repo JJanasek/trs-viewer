@@ -743,3 +743,23 @@ TEST(DrawOnPlot, ClearDrawnRangeRemovesOnlyThatRange) {
     EXPECT_EQ(pw->cropRanges().size(), 1u);
     clearDrawnRange(nullptr, 0, 1);        // no plot: no crash
 }
+
+// The POI dialog's "Timeline iterations": the samples whose values belong to
+// iterations k0..k1, shifted by value_lag.
+TEST(InstructionTrack, IterationSampleSpan) {
+    InstructionTrack t;
+    t.instructions = {{0, 10}, {10, 20}, {20, 30}, {30, 40}};
+    double s0 = 0, s1 = 0;
+    EXPECT_FALSE(iterationSampleSpan(t, 0, 0, s0, s1));   // no iterations
+    EXPECT_EQ(iterationCount(t), 0);
+    t.iteration = {-1, 0, 0, 1};
+    t.value_lag = 2.5;
+    EXPECT_EQ(iterationCount(t), 2);
+    ASSERT_TRUE(iterationSampleSpan(t, 0, 0, s0, s1));
+    EXPECT_DOUBLE_EQ(s0, 12.5);
+    EXPECT_DOUBLE_EQ(s1, 32.5);
+    ASSERT_TRUE(iterationSampleSpan(t, 0, 1, s0, s1));
+    EXPECT_DOUBLE_EQ(s1, 42.5);
+    EXPECT_FALSE(iterationSampleSpan(t, 2, 3, s0, s1));   // none ran
+    EXPECT_FALSE(iterationSampleSpan(t, 1, 0, s0, s1));   // empty range
+}
