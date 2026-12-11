@@ -116,7 +116,7 @@ generates itself. Each scenario loops:
 | `ttest` | 1st order, 2nd order and dcor t-tests, then closes the results |
 | `average` | Average Trace |
 | `fft` | FFT of the average trace and of each trace, then Remove frequencies and the inverse FFT |
-| `cpa` | CPA with a Python leakage model |
+| `cpa` | CPA: built-in data and key-guess models, or a Python leakage model |
 | `snapshots` | 70 view changes past the undo limit, then undo |
 | `combined` | opens and closes a `.trslist` |
 | `cpa_top_curves` | CPA with less memory (pretended) than every curve needs: keeps the 10 strongest |

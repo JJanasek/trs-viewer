@@ -70,6 +70,10 @@ foreach(src ${TRS_MODULE_TESTS})
     get_filename_component(module ${dir} NAME)
     add_module_test(${name} ${module} ${src})
 endforeach()
+# The CPA model test also runs the model's Python (the embedded interpreter).
+if(TARGET test_cpa_model)
+    target_link_libraries(test_cpa_model PRIVATE trs-python)
+endif()
 
 add_trs_test(test_processing)
 add_trs_test(test_snr)

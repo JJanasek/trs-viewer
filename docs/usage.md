@@ -37,7 +37,7 @@ plot area stays pure white, so exported PNG/PDF figures sit cleanly on a page.
 ## Remembered settings
 
 The analysis dialogs remember their *method* settings from the last run: t-test
-grouping byte and |t|, SNR class mode and bytes, CPA hypothesis count, FFT
+grouping byte and |t|, SNR class mode and bytes, CPA leakage (data, part, key guess), FFT
 window/output options, Leakage vs Frequency STFT settings, and the
 cross-correlation method. Trace and sample ranges and "Apply last alignment
 shifts" are never remembered; they always start from the file that is open, so

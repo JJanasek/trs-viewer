@@ -23,7 +23,7 @@ analyses over the result — each in its own tab, several files at a time.
 | **[Alignment](features/alignment.md)** | Peak and cross-correlation alignment, including per-tile alignment |
 | **[Pattern alignment](features/patterns.md)** | Mark several regions, align each on its own (exact to the raw sample), test them side by side |
 | **[Welch t-test](features/ttest.md)** | TVLA leakage assessment, 1st and 2nd order (incl. bivariate), any-order distance correlation per sample and over windows, live progress, sanity check |
-| **[CPA](features/cpa.md)** | Correlation power analysis with a Python leakage model |
+| **[CPA](features/cpa.md)** | Correlation power analysis of data bytes or bits, directly or through a key guess (or a Python model) |
 | **[Average trace](features/average.md)** | Mean ± σ over a range of traces, all together or per t-test group, with the difference of means |
 | **[SNR](features/snr.md)** · **[Static SNR](features/static-snr.md)** | Per-sample signal-to-noise |
 | **[Points of interest](features/points-of-interest.md)** | SNR, SOST, SOSD, t, correlation or F per label variable, with the points chosen live and the instruction under each; the same statistics as `trs-cli ta poi` |

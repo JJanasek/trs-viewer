@@ -11,7 +11,7 @@
 | Qt | 6.x (5.x fallback) | Core · Gui · Widgets · Svg (the app icon is an SVG) |
 | OpenMP | any | Parallelises correlation computation |
 | Eigen3 | ≥ 3.3 (5.x too) | Linear algebra; downloaded by CMake if not installed |
-| Python3 | ≥ 3.8 | CPA leakage model evaluation |
+| Python3 | ≥ 3.8 | CPA models edited as Python, trs-cli class scripts |
 | NumPy | any | Required for CPA model I/O |
 | zlib | any | NPZ archives are ZIP containers |
 

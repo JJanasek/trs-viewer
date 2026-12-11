@@ -234,6 +234,34 @@ bool clickOk(QDialog* d) {
         if (auto* ok = bb->button(QDialogButtonBox::Ok)) { clickLater(ok); return true; }
     return false;
 }
+// The CPA dialog's leakage: a label by name (empty: Data bytes as they are),
+// bytes b0..b1, the unit and key guess by index, and Edit as Python. False
+// when a field is missing or the label isn't listed.
+bool setCpaLeakage(QDialog* d, const QString& label, int b0, int b1, int unit, int guess, bool python) {
+    auto* data = d->findChild<QComboBox*>("cpa_data");
+    auto* cu = d->findChild<QComboBox*>("cpa_unit");
+    auto* cg = d->findChild<QComboBox*>("cpa_guess");
+    auto* s0 = d->findChild<QSpinBox*>("cpa_byte_from");
+    auto* s1 = d->findChild<QSpinBox*>("cpa_byte_to");
+    auto* bits = d->findChild<QLineEdit*>("cpa_bits");
+    auto* py = d->findChild<QCheckBox*>("cpa_python");
+    if (!data || !cu || !cg || !s0 || !s1 || !bits || !py) return false;
+    if (!label.isEmpty()) {
+        int at = -1;
+        for (int i = 0; i < data->count(); i++)
+            if (data->itemText(i).startsWith(label + "  (")) at = i;
+        if (at < 0) return false;
+        data->setCurrentIndex(at);
+    }
+    cu->setCurrentIndex(unit);
+    cg->setCurrentIndex(guess);
+    bits->clear();
+    s0->setValue(b0);
+    s1->setValue(b1);
+    py->setChecked(python);
+    return true;
+}
+
 bool clickButton(QWidget* d, const QString& prefix) {
     if (auto* b = button(d, prefix)) { clickLater(b); return true; }
     std::fprintf(stderr, "no button '%s' in '%s'\n", qPrintable(prefix), qPrintable(d->windowTitle()));
@@ -430,11 +458,28 @@ struct GuiTestAccess {
         closeResultTabs();
     }
 
+    // The CPA dialog's model (each bit of data bytes 0..1: 16 rows), edited as Python first.
     void scenarioCpa() {
         useFileTab();
-        drv.onDialog("CPA — Configuration", [](QDialog* d) {
-            for (auto* sp : d->findChildren<QSpinBox*>())
-                if (sp->maximum() == 65536) sp->setValue(16);   // M
+        drv.onDialog("CPA — Configuration", [this](QDialog* d) {
+            auto* data = d->findChild<QComboBox*>("cpa_data");
+            auto* unit = d->findChild<QComboBox*>("cpa_unit");
+            auto* guess = d->findChild<QComboBox*>("cpa_guess");
+            auto* b0 = d->findChild<QSpinBox*>("cpa_byte_from");
+            auto* b1 = d->findChild<QSpinBox*>("cpa_byte_to");
+            auto* bits = d->findChild<QLineEdit*>("cpa_bits");
+            auto* py = d->findChild<QCheckBox*>("cpa_python");
+            if (!data || !unit || !guess || !b0 || !b1 || !bits || !py) {
+                drv.fail("the CPA dialog's leakage fields are missing");
+                return clickOk(d);
+            }
+            data->setCurrentIndex(0);
+            unit->setCurrentIndex(2);    // each bit
+            guess->setCurrentIndex(0);   // none
+            bits->clear();
+            b0->setValue(0);
+            b1->setValue(1);
+            py->setChecked(true);
             return clickOk(d);
         });
         drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) {
@@ -473,26 +518,36 @@ struct GuiTestAccess {
 
     // CPA with less memory free than every curve would need (pretended):
     // it keeps the strongest curves and shows them as curves, not a heatmap.
+    // Also the native model (no Python, no editor): an AES S-box key guess
+    // on data byte 0, 256 rows, named in the table.
     void scenarioCpaTopCurves() {
         drv.then([]() { qputenv("TRS_MEMORY_AVAILABLE_MB", "40"); });
-        drv.onDialog("CPA — Configuration", [](QDialog* d) {
-            for (auto* sp : d->findChildren<QSpinBox*>())
-                if (sp->maximum() == 65536) sp->setValue(256);   // M (remembered from earlier runs)
+        drv.onDialog("CPA — Configuration", [this](QDialog* d) {
+            auto* unit = d->findChild<QComboBox*>("cpa_unit");
+            auto* guess = d->findChild<QComboBox*>("cpa_guess");
+            auto* b0 = d->findChild<QSpinBox*>("cpa_byte_from");
+            auto* b1 = d->findChild<QSpinBox*>("cpa_byte_to");
+            auto* py = d->findChild<QCheckBox*>("cpa_python");
+            if (!unit || !guess || !b0 || !b1 || !py) {
+                drv.fail("the CPA dialog's leakage fields are missing");
+                return clickOk(d);
+            }
+            unit->setCurrentIndex(1);    // Hamming weight
+            guess->setCurrentIndex(2);   // AES S-box
+            b0->setValue(0);
+            b1->setValue(0);
+            py->setChecked(false);
             return clickOk(d);
-        });
-        drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) {
-            return clickButton(d, "Run  Test Model");
-        });
-        drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) {
-            QAbstractButton* run = button(d, "Run CPA");
-            if (!run || !run->isEnabled()) return false;
-            clickLater(run);
-            return true;
         });
         drv.onView("CPA  n=", [this](QWidget* d) {
             const auto plots = d->findChildren<PlotWidget*>();
             if (plots.isEmpty() || plots[0]->traceCount() != 10)
                 drv.fail(QString("expected the 10 strongest curves, got %1 plot(s)").arg(plots.size()));
+            const auto tables = d->findChildren<QTableWidget*>();
+            if (tables.isEmpty() || !tables[0]->item(0, 1)
+                || !tables[0]->item(0, 1)->text().startsWith("HW S(data[0]⊕k) k=0x"))
+                drv.fail(QString("the table doesn't name the rows: '%1'")
+                             .arg(tables.isEmpty() || !tables[0]->item(0, 1) ? QString() : tables[0]->item(0, 1)->text()));
             closeView(d);
             return true;
         });
@@ -729,9 +784,9 @@ struct GuiTestAccess {
 
         // CPA: the model finds the label through the offsets the editor lists
         useCaptureTab();
-        drv.onDialog("CPA — Configuration", [](QDialog* d) {
-            for (auto* sp : d->findChildren<QSpinBox*>())
-                if (sp->maximum() == 65536) sp->setValue(8);   // M: one per bit of the byte
+        drv.onDialog("CPA — Configuration", [this](QDialog* d) {
+            // Each bit of lam's byte 3 (8 rows), as Python to edit.
+            if (!setCpaLeakage(d, "lam", 3, 3, 2, 0, true)) drv.fail("can't set the CPA leakage to lam");
             return clickOk(d);
         });
         drv.onDialog("CPA — Leakage Model Editor", [this](QDialog* d) {
@@ -949,22 +1004,14 @@ struct GuiTestAccess {
         // CPA, with the model made from the label
         useSetTab();
         drv.onDialog("CPA — Configuration", [this](QDialog* d) {
-            auto* m = d->findChild<QComboBox*>("cpa_model");
-            if (!m || m->findText("lam: each bit") < 0) { drv.fail("no model from the label"); return false; }
-            m->setCurrentIndex(m->findText("lam: each bit"));
-            for (auto* sp : d->findChildren<QSpinBox*>())
-                if (sp->maximum() == 65536 && sp->value() != 256) drv.fail("the model didn't set M");
+            // Each bit of the whole label, natively: 256 rows named lam.b<i>.
+            auto* len = d->findChild<QSpinBox*>("cpa_length");
+            if (!setCpaLeakage(d, "lam", 0, 31, 2, 0, false) || !len || len->value() != 32)
+                drv.fail("can't set the CPA leakage to lam's 32 bytes");
             return clickOk(d);
         });
-        drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) { return clickButton(d, "Run  Test Model"); });
-        drv.onDialog("CPA — Leakage Model Editor", [](QDialog* d) {
-            QAbstractButton* run = button(d, "Run CPA");
-            if (!run || !run->isEnabled()) return false;
-            clickLater(run);
-            return true;
-        });
         drv.onView("CPA  n=", [this](QWidget* d) {
-            if (!d->windowTitle().contains("n=800") || !d->windowTitle().contains("best=h25"))
+            if (!d->windowTitle().contains("n=800") || !d->windowTitle().contains("best=lam.b25"))
                 drv.fail("CPA: " + d->windowTitle());
             closeView(d);
             return true;
