@@ -191,6 +191,7 @@ public:
     void onPlotModeChosen(QObject* context, std::function<void()> fn) override;
     bool activateTabOf(PlotWidget* plot) override;
     bool activateTraceTab(const std::shared_ptr<TrsFile>& file) override;
+    void openTracePath(const QString& path) override { openFile(path); }
     bool addStageWithEditor(const QString& id, const QJsonObject& initial) override;
 
 signals:

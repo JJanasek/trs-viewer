@@ -7,8 +7,10 @@
 // RegisterAnalysis entries at the end put it in the Analyze menu.
 
 #include "analysis_registry.h"
+#include "draw_on_plot.h"
 #include "figure_dialog.h"
 #include "gui_common.h"
+#include "movable_dialog.h"
 #include "plot_widget.h"
 #include "snr.h"
 #include "theme.h"
@@ -79,6 +81,13 @@ void runSnr(Workspace& ws) {
     QSpinBox* sp_count = range.count;
     QSpinBox* sp_s_first = range.s_first;
     QSpinBox* sp_s_count = range.s_count;
+    // "Draw on plot": drag the sample range on the main plot (raw samples, as the boxes).
+    fl->addRow(makeDrawOnPlotButton(ws, &cfg, file,
+        "Drag the region on the main plot — releasing the mouse sets First sample and Count.",
+        [s_first = range.s_first, s_count = range.s_count](int64_t a, int64_t b) {
+            s_first->setValue(static_cast<int>(a));
+            s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
+        }));
     QSpinBox* sp_tile = nullptr;
     QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count, &sp_tile);
 
@@ -111,9 +120,10 @@ void runSnr(Workspace& ws) {
 
     addOkCancel(fl, &cfg, "Run SNR");
     mem.restore();
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    if (cfg.exec() != QDialog::Accepted || !ws.returnToFile(file, win)) return;
+    // Shown non-modal (the plot takes the drawing). A job finishing or a tab
+    // switch meanwhile can make another tab the active one: carry on with the
+    // file the dialog was opened for.
+    if (execMovable(cfg) != QDialog::Accepted || !ws.returnToFile(file, win)) return;
     src = ws.activeTraces();   // the pipeline and alignment as they are now
     mem.save();
     const ShiftedReads reads = src.alignment.reads(chk_align->isChecked(), sp_tile ? sp_tile->value() : 0,
@@ -210,13 +220,21 @@ void runStaticSnr(Workspace& ws) {
     QSpinBox* sp_count = range.count;
     QSpinBox* sp_s_first = range.s_first;
     QSpinBox* sp_s_count = range.s_count;
+    // "Draw on plot": drag the sample range on the main plot (raw samples, as the boxes).
+    fl->addRow(makeDrawOnPlotButton(ws, &cfg, file,
+        "Drag the region on the main plot — releasing the mouse sets First sample and Count.",
+        [s_first = range.s_first, s_count = range.s_count](int64_t a, int64_t b) {
+            s_first->setValue(static_cast<int>(a));
+            s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
+        }));
     QSpinBox* sp_tile = nullptr;
     QCheckBox* chk_align = addAlignmentRows(fl, src.alignment, h.num_samples, sp_first, sp_count, &sp_tile);
 
     addOkCancel(fl, &cfg, "Run Static SNR");
-    // A job finishing while the dialog is open can make its result tab the
-    // active one: carry on with the file the dialog was opened for.
-    if (cfg.exec() != QDialog::Accepted || !ws.returnToFile(file, win)) return;
+    // Shown non-modal (the plot takes the drawing). A job finishing or a tab
+    // switch meanwhile can make another tab the active one: carry on with the
+    // file the dialog was opened for.
+    if (execMovable(cfg) != QDialog::Accepted || !ws.returnToFile(file, win)) return;
     src = ws.activeTraces();   // the pipeline and alignment as they are now
     const ShiftedReads reads = src.alignment.reads(chk_align->isChecked(), sp_tile ? sp_tile->value() : 0,
                                                    h.num_samples);

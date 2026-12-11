@@ -9,9 +9,11 @@
 
 #include "align.h"
 #include "analysis_registry.h"
+#include "draw_on_plot.h"
 #include "figure_dialog.h"
 #include "file_format.h"
 #include "gui_common.h"
+#include "movable_dialog.h"
 #include "plot_widget.h"
 #include "theme.h"
 
@@ -654,12 +656,20 @@ void runPoiAnalysis(Workspace& ws) {
     fl->addRow("Only where:", cb_require);
 
     // Start from what the plot shows, when it is a part of the trace.
-    PlotWidget* tab_plot = ws.activePlot();
+    const QPointer<PlotWidget> tab_plot = ws.activePlot();   // the tab can close while the dialog is up
     auto* btn_view = new QPushButton("Use the visible samples");
     btn_view->setEnabled(keepsSamplePositions(src.pipeline) && tab_plot && tab_plot->axisPositionsKnown());
     btn_view->setToolTip("The sample range the plot shows now: statistics of a whole long trace are large.");
     fl->addRow("", btn_view);
+    // Or drag it on the plot (raw samples, as the boxes).
+    fl->addRow("", makeDrawOnPlotButton(ws, &cfg, file,
+        "Drag the region on the main plot — releasing the mouse sets First sample and Count.",
+        [s_first = range.s_first, s_count = range.s_count](int64_t a, int64_t b) {
+            s_first->setValue(static_cast<int>(a));
+            s_count->setValue(static_cast<int>(std::max<int64_t>(1, b - a)));
+        }));
     QObject::connect(btn_view, &QPushButton::clicked, &cfg, [=] {
+        if (!tab_plot) return;
         const int64_t off = tab_plot->axisRawOffset();
         range.s_first->setValue(static_cast<int>(tab_plot->viewStart() + off));
         range.s_count->setValue(static_cast<int>(tab_plot->viewEnd() - tab_plot->viewStart()));
@@ -707,7 +717,7 @@ void runPoiAnalysis(Workspace& ws) {
         QObject::connect(btn_it, &QPushButton::clicked, &cfg, [=] {
             double s0 = 0, s1 = 0;
             const int k0 = sp_it0->value(), k1 = std::max(sp_it0->value(), sp_it1->value());
-            if (!iterationSampleSpan(*track, k0, k1, s0, s1)) return;
+            if (!tab_plot || !iterationSampleSpan(*track, k0, k1, s0, s1)) return;
             const int64_t off = tab_plot->axisRawOffset();
             const auto a = static_cast<int64_t>(std::floor(s0)), b = static_cast<int64_t>(std::ceil(s1));
             range.s_first->setValue(static_cast<int>(std::max<int64_t>(0, a + off)));
@@ -720,7 +730,8 @@ void runPoiAnalysis(Workspace& ws) {
     mem.bind(cb_kind, "kind");
     addOkCancel(fl, &cfg, "Compute");
     mem.restore();
-    if (cfg.exec() != QDialog::Accepted || !ws.returnToFile(file, win)) return;
+    // Non-modal, so the plot takes the drawing; Compute goes back to this file.
+    if (execMovable(cfg) != QDialog::Accepted || !ws.returnToFile(file, win)) return;
     src = ws.activeTraces();
     mem.save();
 

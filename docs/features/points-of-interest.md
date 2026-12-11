@@ -18,6 +18,7 @@ reading the traces again.
   sample trace with many variables is large (the memory needed is asked
   before running; it is worked out from the tab's header, and for a file read
   whole, such as an .npz, it includes the second copy the computation opens).
+  **Draw on plot →** sets the range by dragging it on the main plot.
   **Timeline iterations from … to … → Use** (shown when the plot has an
   [instruction timeline](instruction-timeline.md) with *Iterations of* set)
   takes the samples of those iterations instead, with the timeline's value

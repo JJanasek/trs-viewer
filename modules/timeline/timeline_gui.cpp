@@ -45,6 +45,9 @@
 #include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QTableWidget>
+#include <QScrollArea>
+#include <QScreen>
+#include <QGuiApplication>
 #include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -638,7 +641,16 @@ QString expandHome(QString p) {
 TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.window()), ws_(ws) {
     setWindowTitle("Instruction Timeline");
     setAttribute(Qt::WA_DeleteOnClose);
-    auto* top = new QVBoxLayout(this);
+    // Everything but the buttons scrolls: the settings are taller than a laptop screen.
+    auto* outer = new QVBoxLayout(this);
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* body = new QWidget;
+    auto* top = new QVBoxLayout(body);
+    top->setContentsMargins(0, 0, 0, 0);
+    scroll->setWidget(body);
+    outer->addWidget(scroll, 1);
     QSettings st = appSettings();
 
     // --- Where the timeline comes from ---
@@ -1074,6 +1086,7 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
                           "to show its best run, or an iteration's cell to show its run in that "
                           "iteration; right-click to copy the table. On the plot, Alt+Left/Right "
                           "goes to the same code in the previous or next iteration.");
+    tbl_rank_->setMinimumHeight(220);   // inside the scroll area it would shrink to nothing
     top->addWidget(tbl_rank_, 1);
 
     auto* bb = new QDialogButtonBox;
@@ -1083,7 +1096,7 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     auto* btn_remove = bb->addButton("Remove strip", QDialogButtonBox::ActionRole);
     addTableExportButtons(bb, tbl_rank_, this, "timeline");
     bb->addButton(QDialogButtonBox::Close);
-    top->addWidget(bb);
+    outer->addWidget(bb);
 
     rebuild_timer_ = new QTimer(this);
     rebuild_timer_->setSingleShot(true);
@@ -1313,7 +1326,15 @@ TimelineDialog::TimelineDialog(Workspace& ws, PlotWidget* plot) : QDialog(ws.win
     connect(this, &QDialog::finished, this, [this] { saveSettings(); });
     rank_tip_ = tbl_rank_->toolTip();
 
-    resize(720, 860);
+    {
+        // At most the screen's free area (the parent window's screen).
+        QSize sz(720, 860);
+        if (const QScreen* scr = ws.window() ? ws.window()->screen() : QGuiApplication::primaryScreen()) {
+            const QRect avail = scr->availableGeometry();
+            sz = sz.boundedTo(QSize(avail.width() - 40, avail.height() - 60));
+        }
+        resize(sz);
+    }
     attach(plot);
     syncTraceSpin();
     followCapture();
@@ -1666,9 +1687,18 @@ void TimelineDialog::emulate() {
                                  cb_target_->currentText(), native);
     };
     QString python_why;   // why the native emulator doesn't do it (Auto falls back to Python)
+    // Why the run goes to sca-sim-trace at all, for the message when it isn't set.
+    QString no_native =
+        "this trs-viewer was built without the built-in emulator (unicorn and capstone weren't found "
+        "when it was built: run tools/setup_native_emu.sh, then configure and build again)";
 #ifdef TRS_HAVE_NATIVE_EMU
     // Auto (the default) runs natively whenever the built-in emulator takes the run.
     const QString mode = cb_emulator_ && cb_emulator_->isEnabled() ? cb_emulator_->currentText() : QString();
+    if (cb_emulator_ && !cb_emulator_->isEnabled())
+        no_native = "the built-in emulator can't run here: " +
+                    cb_emulator_->toolTip().section(": ", 1, -1);   // set with the why when it was disabled
+    else if (mode == "Python")
+        no_native = "Emulator is set to Python (set it to Auto to use the built-in one)";
     if (mode == "Auto" || mode == "Native") {
         const QString out = outFor(true);
         // Native runs record values whenever asked: no sca-sim-trace to ask.
@@ -1700,6 +1730,7 @@ void TimelineDialog::emulate() {
                            : QString("%1 isn't a sca-sim-trace folder (no src/scasim/timeline.py).")
                                  .arg(scasimDir());
         if (!python_why.isEmpty()) text += "\n(The built-in emulator can't do this run: " + python_why + ")";
+        else text += "\n(It's needed because " + no_native + ".)";
         QMessageBox::information(this, "Instruction Timeline", text);
         return;
     }

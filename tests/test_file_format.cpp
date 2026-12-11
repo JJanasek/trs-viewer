@@ -266,6 +266,67 @@ TEST(BuiltinFormats, TrsKeepsAnIntegerCodingAndSaysWhatWasClamped) {
     EXPECT_EQ(r[3], 32767.0f);
 }
 
+// FFT › Spectra as traces: a window of an int16 file through FFT Magnitude,
+// written as float32 (spectra don't fit the capture's coding), with the data
+// bytes kept; each row is the FFT Magnitude of that trace's window.
+TEST(BuiltinFormats, TrsSpectraOfAWindowAsFloatTraces) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    TrsHeader h;
+    h.sample_type = SampleType::INT16;
+    h.data_length = 1;
+    const int n = 64;
+    const auto hdr = buildTrsHeader(h, 2, n, 1, true, true);
+    std::vector<int16_t> tr[2];
+    const QString in_path = dir.filePath("in.trs");
+    {
+        QFile f(in_path);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<qint64>(hdr.size()));
+        for (int t = 0; t < 2; t++) {
+            const uint8_t data = static_cast<uint8_t>(7 + t);
+            f.write(reinterpret_cast<const char*>(&data), 1);
+            for (int s = 0; s < n; s++)
+                tr[t].push_back(static_cast<int16_t>(20000 * std::sin(0.7 * s * (t + 1)) + 300 * (s % 5)));
+            f.write(reinterpret_cast<const char*>(tr[t].data()), n * 2);
+        }
+    }
+    TrsFile src;
+    std::string oerr;
+    ASSERT_TRUE(openTraceFile(src, in_path.toStdString(), oerr)) << oerr;
+
+    TraceExportRange range;
+    range.count = 2;
+    range.first_sample = 10;
+    range.num_samples = 40;
+    range.float_samples = true;
+    std::vector<std::shared_ptr<ITransform>> pl = {std::make_shared<FFTMagnitudeTransform>(WindowKind::Hann)};
+    const QString out_path = dir.filePath("spectra.trs");
+    QString err, note;
+    ASSERT_TRUE(exportAs("trs", out_path, src, range, pl, err, &note)) << err.toStdString();
+    EXPECT_TRUE(note.isEmpty()) << note.toStdString();   // nothing clamped
+    TrsFile back;
+    ASSERT_TRUE(openTraceFile(back, out_path.toStdString(), oerr)) << oerr;
+    EXPECT_EQ(back.header().sample_type, SampleType::FLOAT32);
+    ASSERT_EQ(back.header().num_traces, 2);
+    ASSERT_EQ(back.header().num_samples, 40 / 2 + 1);
+    for (int t = 0; t < 2; t++) {
+        std::vector<float> want(tr[t].begin() + 10, tr[t].begin() + 50);
+        FFTMagnitudeTransform fft(WindowKind::Hann);
+        ASSERT_EQ(fft.apply(want.data(), 40, 10), 21);
+        const auto got = row(back, t);
+        int fractional = 0;   // values int16 would have rounded
+        for (int b = 0; b < 21; b++) {
+            EXPECT_NEAR(got[b], want[b], 1e-3f * std::max(1.0f, std::fabs(want[b]))) << t << " " << b;
+            if (got[b] != std::round(got[b])) fractional++;
+        }
+        EXPECT_GT(fractional, 10);
+        const auto db = back.readData(t);
+        ASSERT_EQ(db.size(), 1u);
+        EXPECT_EQ(db[0], 7 + t);
+    }
+}
+
 // NaN has no integer: an integer-coded export writes 0 and counts it.
 TEST(BuiltinFormats, TrsIntegerCodingWritesNanAsZero) {
     QTemporaryDir dir;

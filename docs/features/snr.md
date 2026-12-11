@@ -15,6 +15,8 @@ Class labels are derived from one auxiliary data byte:
 
 The two S-box modes take a **key byte hypothesis** and label each trace by `S-box(data_byte ⊕ key)`, so a correct hypothesis produces a sharper SNR peak. Requires a file with per-trace data bytes.
 
+**First sample** and **Sample count** pick the part of the traces to use. Press **Draw on plot →** and drag across the region on the main plot to set both. The dialog doesn't block the main window, so the plot can be zoomed first; the drawn area is removed from the plot when the dialog closes.
+
 With an alignment on the tab, **Apply last alignment shifts** (on by default) reads every trace moved by its shift, as the t-test and CPA do. Traces the alignment discarded or doesn't cover are left out. A tiled alignment asks which tile.
 
 Accumulator memory is `2 × classes × samples × 8` bytes; the dialog estimates it up front and asks before allocating anything large.

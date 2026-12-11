@@ -27,8 +27,30 @@ The spectrum opens as a tab in the main window, like the t-test and other
 results: every plot tool works on it, **Tile Tabs** puts it next to another
 result (e.g. *Leakage vs Frequency*, to see which lines carry leakage), and
 its toolbar has **Detect spectral lines…**, **Remove frequencies…**,
-**Export .npy…** and **Export Figure…**. The tools' windows belong to the
-tab and close with it.
+**Spectra as traces…**, **Export .npy…** and **Export Figure…**. The tools'
+windows belong to the tab and close with it.
+
+## Spectra as traces
+
+**Spectra as traces…** saves each trace of the spectrum's range as its own
+magnitude spectrum of the chosen samples, in a new TRS file, and opens it as
+a trace tab. The data bytes and labels come along, so CPA, the t-test, SNR,
+Points of Interest and the rest run on it as on any capture, with frequency
+bins in place of samples: they show which frequencies of that region leak.
+
+- The same traces, sample range, pipeline and window function as the
+  spectrum; with **The average trace** and its alignment, the traces are
+  read as aligned.
+- One FFT per trace over the range's own length: **Zero-pad** and the
+  **Output** choice (dB, phase) only apply to the spectrum shown; the file
+  holds linear magnitudes, as the *FFT Magnitude* pipeline stage makes them.
+- Samples are written as float32, whatever the capture's coding: spectra
+  don't fit int8 or int16 samples.
+- The file has `traces × (samples / 2 + 1) × 4` bytes of samples.
+
+The *FFT Magnitude* pipeline stage does the same without a file, over the
+whole trace (or over each analysis's own sample range); the file is the way
+to fix the region once and work on its spectra like on any other traces.
 
 ## Remove frequencies
 
@@ -51,4 +73,6 @@ spectrum either side of it, as the *Spectral Excise* step does. The noise
 floor stays where it was and the result doesn't ring. The offset (0 Hz) is
 never touched.
 
-Unlike the *FFT Magnitude* pipeline transform — which replaces the traces themselves so downstream SCA runs in the frequency domain — this is a read-only measurement view.
+Unlike the *FFT Magnitude* pipeline transform, or **Spectra as traces**, which give
+traces in the frequency domain for the other analyses, Remove frequencies changes the signal
+in time.

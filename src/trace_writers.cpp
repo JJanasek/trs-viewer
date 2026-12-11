@@ -90,12 +90,14 @@ protected:
 class TrsTraceWriter : public SaveFileWriter {
 public:
     TrsTraceWriter(const QString& path, const TraceSetShape& shape)
-        : SaveFileWriter(path), shape_(shape), type_(shape.source ? shape.source->sample_type : SampleType::FLOAT32) {}
+        : SaveFileWriter(path), shape_(shape),
+          type_(shape.source && !shape.float_samples ? shape.source->sample_type : SampleType::FLOAT32) {}
 
     bool start(QString& err) {
         if (!create(err)) return false;
-        static const TrsHeader kNone{};
-        const auto hdr = buildTrsHeader(shape_.source ? *shape_.source : kNone, shape_.num_traces,
+        TrsHeader src = shape_.source ? *shape_.source : TrsHeader{};
+        src.sample_type = type_;   // the coding written, which float_samples can change
+        const auto hdr = buildTrsHeader(src, shape_.num_traces,
                                         shape_.num_samples, shape_.data_length,
                                         shape_.keeps_sample_positions, !shape_.processed);
         return put(hdr.data(), hdr.size(), err);

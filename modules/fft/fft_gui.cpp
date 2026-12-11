@@ -5,6 +5,7 @@
 #include "align.h"
 #include "analysis_registry.h"
 #include "fft_spectrum.h"
+#include "file_format.h"
 #include "figure_dialog.h"
 #include "freq_entry.h"
 #include "draw_on_plot.h"
@@ -21,6 +22,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -87,6 +89,56 @@ bool returnToSpectrumSource(Workspace& ws, QWidget* parent, const FftResultInfo&
 }
 
 void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<const FftResultInfo> info);
+
+// Each trace of the spectrum's range as its own magnitude spectrum, in a new
+// TRS file (data bytes and labels kept) opened as a trace tab: CPA, t-test,
+// SNR and the rest then run on the spectra. The same traces, sample window,
+// pipeline, shifts and window function as the spectrum; one FFT per trace of
+// the window's own length (no zero padding), magnitude (not dB).
+void saveSpectraAsTraces(Workspace& ws, QWidget* parent, const FftResultInfo& info) {
+    if (!info.file) return;
+    const FileFormatInfo* fmt = FileFormatRegistry::instance().find("trs");
+    if (!fmt || !fmt->create) {
+        QMessageBox::critical(parent, "Spectra as traces", "This build can't write TRS files.");
+        return;
+    }
+    auto pipeline = clonePipeline(info.pipeline);
+    pipeline.push_back(std::make_shared<FFTMagnitudeTransform>(static_cast<WindowKind>(info.window_mode)));
+    const int64_t bins = processedCountForRaw(pipeline, info.raw_ns);
+    const QString base = QFileInfo(QString::fromStdString(info.file->path())).completeBaseName();
+    QString path = ws.pickSaveFile(parent,
+        QString("Save %1 spectra of %2 bins as traces").arg(info.count).arg(bins),
+        recentDir("trs") + "/" + base + QString("_fft_%1_%2.trs").arg(info.s_first).arg(info.raw_ns),
+        "TRS files (*.trs)");
+    if (path.isEmpty()) return;
+    if (!path.endsWith(".trs", Qt::CaseInsensitive)) path += ".trs";
+    updateRecentDir("trs", path);
+
+    TraceExportRange range;
+    range.first_trace        = info.first;
+    range.count              = info.count;
+    range.shifts             = info.shifts;        // only the average-trace spectrum takes them
+    range.shifts_first_trace = info.shifts_first;
+    range.first_sample       = info.s_first;
+    range.num_samples        = info.raw_ns;
+    range.read_lo            = info.read_lo;
+    range.read_hi            = info.read_hi;
+    range.float_samples      = true;   // spectra don't fit an int8/int16 capture's coding
+    QString err, note;
+    int32_t n_written = 0;
+    {
+        ModalProgress prog(parent, "Writing the spectra…");
+        if (!exportTracesWith(*fmt, path, info.file.get(), range, pipeline, prog.fn(), err, &n_written, &note)) {
+            if (err != kExportCancelled) QMessageBox::critical(parent, "Spectra as traces", err);
+            return;
+        }
+    }
+    ws.openTracePath(path);
+    ws.showStatus(QString("%1 spectra of %2 bins (%3 window) written to %4%5")
+                      .arg(n_written).arg(bins).arg(info.window_name, QFileInfo(path).fileName(),
+                                                    note.isEmpty() ? QString() : " — " + note),
+                  10000);
+}
 
 // ---------------------------------------------------------------------------
 // Spectral line detection over an averaged spectrum.
@@ -714,7 +766,15 @@ void showFftResult(Workspace& ws, std::shared_ptr<FftResultInfo> info) {
                            "the inverse FFT without them, or remove them from every trace.");
     QObject::connect(btn_remove, &QPushButton::clicked, pw, [=]() { showRemoveFrequenciesDialog(*wsp, pw, info); });
 
-    wsp->setResultToolbar(resultBar({btn_lines, btn_remove, btn_exp_npy, btn_exp_pdf, nullptr}));
+    auto* btn_traces = new QPushButton("Spectra as traces…");
+    btn_traces->setToolTip(
+        "Save each trace's magnitude spectrum of this region as a new trace file (data bytes and "
+        "labels kept) and open it as a tab: CPA, t-test, SNR and the rest then run on the "
+        "frequency bins. Same traces, window and pipeline; no zero padding, not in dB.");
+    btn_traces->setEnabled(info->file != nullptr);
+    QObject::connect(btn_traces, &QPushButton::clicked, pw, [wsp, win, info]() { saveSpectraAsTraces(*wsp, win, *info); });
+
+    wsp->setResultToolbar(resultBar({btn_lines, btn_remove, btn_traces, btn_exp_npy, btn_exp_pdf, nullptr}));
 }
 
 void showRemoveFrequenciesDialog(Workspace& ws, PlotWidget* pw, std::shared_ptr<const FftResultInfo> info) {

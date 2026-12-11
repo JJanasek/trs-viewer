@@ -84,6 +84,7 @@ bool exportTracesWith(const FileFormatInfo& format, const QString& path, TrsFile
     shape.source      = &h;
     shape.keeps_sample_positions = keepsSamplePositions(pipeline);
     shape.processed   = !pipeline.empty();
+    shape.float_samples = range.float_samples;
     std::unique_ptr<TraceWriter> writer = format.create(path, shape, err);
     if (!writer) {
         if (err.isEmpty()) err = "Cannot write " + path;

@@ -41,6 +41,7 @@ struct TraceSetShape {
     const TrsHeader* source = nullptr;   // the file the traces come from: scale, names of the data fields
     bool keeps_sample_positions = true;  // sample i is still raw sample first + i (time axis holds)
     bool processed = false;              // a pipeline changed the values (value axis no longer holds)
+    bool float_samples = false;          // float32 samples whatever the source's coding (TRS)
 };
 
 // Receives an export's traces one at a time, in order.
@@ -115,6 +116,10 @@ struct TraceExportRange {
     // Raw samples a shifted read may take from ([lo, hi); hi <= lo: only the
     // window above, so a tile doesn't read its neighbour).
     int64_t read_lo = 0, read_hi = 0;
+    // Write float32 samples even when the source codes them as integers (a
+    // pipeline whose values don't fit them, such as spectra). TRS only: the
+    // other formats write float32 anyway.
+    bool float_samples = false;
 };
 
 // The built-in formats, added to `reg` by FileFormatRegistry::instance():

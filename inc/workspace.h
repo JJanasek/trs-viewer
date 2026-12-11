@@ -195,6 +195,10 @@ public:
     // it has been closed (returnToFile() is the one that tells the user).
     virtual bool activateTraceTab(const std::shared_ptr<TrsFile>& file) = 0;
 
+    // Opens the trace file at `path` in a new tab, as File › Open does (its
+    // errors are shown to the user).
+    virtual void openTracePath(const QString& path) = 0;
+
     // Opens the editor of pipeline stage `id` (transform_registry.h) and, if
     // the user accepts, appends the stage to the active trace tab's pipeline.
     // `initial` seeds the editor where it supports that: "spectral_excise"
